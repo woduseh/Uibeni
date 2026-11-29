@@ -1,7 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Uibeni",
-  "version": "0.1.0",
   "identifier": "studio.uimori.uibeni",
   "build": {
     "beforeDevCommand": "npm.cmd run dev:web",
