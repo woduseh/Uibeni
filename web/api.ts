@@ -1,0 +1,145 @@
+import { convertFileSrc, invoke } from '@tauri-apps/api/core';
+import { type UnlistenFn, listen } from '@tauri-apps/api/event';
+import type { CropRect, ExportReport, StudioSnapshot } from './types';
+
+export function isTauriRuntime(): boolean {
+  return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
+}
+
+export function resolveImageSrc(absPath: string | null): string | null {
+  if (!absPath) return null;
+  if (
+    absPath.startsWith('data:') ||
+    absPath.startsWith('http://') ||
+    absPath.startsWith('https://')
+  ) {
+    return absPath;
+  }
+  if (isTauriRuntime()) {
+    return convertFileSrc(absPath);
+  }
+  return absPath;
+}
+
+export async function getInitialWorkspace(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<string | null>('get_initial_workspace_cmd');
+}
+
+export async function pickAtelierFolder(): Promise<string | null> {
+  if (!isTauriRuntime()) return null;
+  return invoke<string | null>('pick_folder_cmd');
+}
+
+export async function subscribeAtelierChanges(
+  onChanged: (payload: { workspaceDir: string; changedPaths: string[] }) => void,
+): Promise<UnlistenFn | null> {
+  if (!isTauriRuntime()) return null;
+  return listen<{ workspaceDir: string; changedPaths: string[] }>('atelier:changed', (event) => {
+    onChanged(event.payload);
+  });
+}
+
+async function rpc<T>(method: string, params?: Record<string, unknown>): Promise<T> {
+  const request = params ? { method, params } : { method };
+  return invoke<T>('rpc_dispatch', { request });
+}
+
+export async function loadStudioSnapshot(workspaceDir: string): Promise<StudioSnapshot> {
+  return rpc<StudioSnapshot>('load_studio_snapshot', { workspace_dir: workspaceDir });
+}
+
+export async function stagePick(
+  workspaceDir: string,
+  slotId: string,
+  candidateId: string,
+): Promise<void> {
+  await rpc('stage_pick', {
+    workspace_dir: workspaceDir,
+    slot_id: slotId,
+    candidate_id: candidateId,
+  });
+}
+
+export async function lockPick(
+  workspaceDir: string,
+  slotId: string,
+  candidateId: string,
+): Promise<void> {
+  await rpc('lock_pick', {
+    workspace_dir: workspaceDir,
+    slot_id: slotId,
+    candidate_id: candidateId,
+  });
+}
+
+export async function unlockSlot(workspaceDir: string, slotId: string): Promise<void> {
+  await rpc('unlock_slot', {
+    workspace_dir: workspaceDir,
+    slot_id: slotId,
+  });
+}
+
+export async function setSlotCrop(
+  workspaceDir: string,
+  slotId: string,
+  crop: CropRect | null,
+): Promise<void> {
+  await rpc('set_crop', {
+    workspace_dir: workspaceDir,
+    slot_id: slotId,
+    crop,
+  });
+}
+
+export async function rejectCandidate(
+  workspaceDir: string,
+  slotId: string,
+  candidateId: string,
+): Promise<void> {
+  await rpc('review', {
+    workspace_dir: workspaceDir,
+    action: 'reject',
+    slot_id: slotId,
+    candidate_id: candidateId,
+  });
+}
+
+export async function rerollSlot(
+  workspaceDir: string,
+  slotId: string,
+  samplesPerSlot: number,
+  maxAnlas: number,
+): Promise<void> {
+  await rpc('review', {
+    workspace_dir: workspaceDir,
+    action: 'reroll',
+    slot_id: slotId,
+    samples_per_slot: samplesPerSlot,
+    max_anlas: maxAnlas,
+  });
+}
+
+export async function controlBatch(
+  workspaceDir: string,
+  action: 'pause' | 'resume' | 'cancel' | 'recover',
+  acknowledgeDiscard?: boolean,
+): Promise<Record<string, unknown>> {
+  return rpc<Record<string, unknown>>('batch', {
+    workspace_dir: workspaceDir,
+    action,
+    ...(acknowledgeDiscard !== undefined ? { acknowledge_discard: acknowledgeDiscard } : {}),
+  });
+}
+
+export async function exportAtelier(
+  workspaceDir: string,
+  includeStaged: boolean,
+  dryRun: boolean,
+): Promise<ExportReport> {
+  return rpc<ExportReport>('export', {
+    workspace_dir: workspaceDir,
+    include_staged: includeStaged,
+    dry_run: dryRun,
+  });
+}

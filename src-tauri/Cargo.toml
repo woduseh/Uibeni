@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[lib]
+name = "uibeni_app"
+path = "src/lib.rs"
+
 [[bin]]
 name = "uibeni-studio"
 path = "src/main.rs"
@@ -16,6 +20,8 @@ uibeni-core = { path = "../crates/uibeni-core" }
 tauri = { version = "2.5", features = ["protocol-asset"] }
 serde.workspace = true
 serde_json.workspace = true
+notify.workspace = true
+rfd.workspace = true
 
 [features]
 default = ["custom-protocol"]

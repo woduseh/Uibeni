@@ -4,15 +4,17 @@ use crate::{
     danbooru::{search_tags, validate_tags},
     error::{Result, UibeniError},
     export::{export_workspace, ExportOptions, ExportReport},
-    manifest::{load_manifest, SelectionState},
+    manifest::{load_manifest, SelectionState, SlotRole},
     novelai::NovelAiClient,
     planner::{resolve_slot_plan, SlotPlanSummary},
     profile::{
-        collect_effective_dependencies, estimate_slot_anlas, load_profile,
-        resolve_slot_profile_path, RenderProfile,
+        collect_effective_dependencies, estimate_slot_anlas, first_profile_static_ref_image,
+        load_profile, resolve_slot_profile_path, RenderProfile,
     },
     sheet::build_contact_sheet,
-    store::{AtelierStore, JobStatus, NewJobInput},
+    store::{
+        AtelierStore, CropRect, JobRecord, JobStatus, NewJobInput, QueueCounts, WorkerLeaseInfo,
+    },
     worker::{
         ensure_worker_spawned, random_seed_u64, run_worker_until_idle, save_candidate_and_complete,
         WorkerOptions,
@@ -830,4 +832,255 @@ fn launch_worker(
         }
         WorkerLauncher::None => Ok(false),
     }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioCandidateView {
+    pub id: String,
+    pub badge: String,
+    pub abs_path: String,
+    pub width: u32,
+    pub height: u32,
+    pub seed: u64,
+    pub backend: String,
+    pub created_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioSlotView {
+    pub id: String,
+    pub role: SlotRole,
+    pub profile: Option<String>,
+    pub output_rel_path: String,
+    pub depends_on: Vec<String>,
+    pub depth: usize,
+    pub is_anchor: bool,
+    pub estimated_anlas: u32,
+    pub selection: SelectionState,
+    pub crop: Option<CropRect>,
+    pub has_uncertain_job: bool,
+    pub active_job_status: Option<JobStatus>,
+    pub ref_image_path: Option<String>,
+    pub ref_label: Option<String>,
+    pub candidates: Vec<StudioCandidateView>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioQueueSummary {
+    pub paused: bool,
+    pub lease: Option<WorkerLeaseInfo>,
+    pub counts: QueueCounts,
+    pub recent_jobs: Vec<JobRecord>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StudioSnapshot {
+    pub workspace_dir: String,
+    pub workspace_name: String,
+    pub default_profile: Option<String>,
+    pub target_bot_dir: Option<String>,
+    pub total_slots: usize,
+    pub anchor_slots: usize,
+    pub empty_slots: usize,
+    pub staged_slots: usize,
+    pub locked_slots: usize,
+    pub uncertain_slots: usize,
+    pub estimated_anlas_total: u32,
+    pub queue: StudioQueueSummary,
+    pub slots: Vec<StudioSlotView>,
+}
+
+fn clean_display_path(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let raw = resolved.to_string_lossy().to_string();
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw
+    }
+}
+
+pub fn handle_studio_snapshot(workspace_dir: &Path) -> Result<StudioSnapshot> {
+    let manifest = load_manifest(workspace_dir)?;
+    let plan = resolve_slot_plan(&manifest)?;
+    let store_opt = AtelierStore::open_if_exists(workspace_dir)?;
+
+    let selections = match &store_opt {
+        Some(store) => store.list_selections()?,
+        None => BTreeMap::new(),
+    };
+    let all_jobs = match &store_opt {
+        Some(store) => store.list_jobs(None, None)?,
+        None => Vec::new(),
+    };
+    let queue_counts = match &store_opt {
+        Some(store) => store.queue_counts(None)?,
+        None => QueueCounts::default(),
+    };
+    let paused = match &store_opt {
+        Some(store) => store.is_paused()?,
+        None => false,
+    };
+    let lease = match &store_opt {
+        Some(store) => store.read_lease()?,
+        None => None,
+    };
+
+    let mut uncertain_by_slot: BTreeSet<String> = BTreeSet::new();
+    let mut active_job_by_slot: BTreeMap<String, JobStatus> = BTreeMap::new();
+    for job in &all_jobs {
+        if job.status == JobStatus::Uncertain {
+            uncertain_by_slot.insert(job.slot_id.clone());
+        }
+        if matches!(
+            job.status,
+            JobStatus::Running | JobStatus::Submitting | JobStatus::Queued | JobStatus::WaitingAnchor
+        ) {
+            active_job_by_slot
+                .entry(job.slot_id.clone())
+                .or_insert(job.status);
+        }
+    }
+
+    let mut profile_cache: BTreeMap<String, Option<RenderProfile>> = BTreeMap::new();
+    let mut slots = Vec::with_capacity(plan.slots.len());
+    let mut empty_slots = 0usize;
+    let mut staged_slots = 0usize;
+    let mut locked_slots = 0usize;
+    let mut uncertain_slots = 0usize;
+    let mut estimated_anlas_total = 0u32;
+
+    for slot in &plan.slots {
+        let sel_rec = selections.get(&slot.id);
+        let selection = sel_rec
+            .map(|s| s.state.clone())
+            .unwrap_or(SelectionState::Empty);
+        let crop = sel_rec.and_then(|s| s.crop.clone());
+
+        match selection {
+            SelectionState::Empty => empty_slots += 1,
+            SelectionState::Staged { .. } => staged_slots += 1,
+            SelectionState::Locked { .. } => locked_slots += 1,
+        }
+
+        let has_uncertain_job = uncertain_by_slot.contains(&slot.id);
+        if has_uncertain_job {
+            uncertain_slots += 1;
+        }
+
+        let mut profile_path_opt = slot.profile.clone();
+        let mut estimated_anlas = 0u32;
+        let mut loaded_profile: Option<&RenderProfile> = None;
+
+        if let Ok(p_path) = resolve_slot_profile_path(&manifest, slot, None) {
+            profile_path_opt = Some(p_path.clone());
+            if !profile_cache.contains_key(&p_path) {
+                let maybe = if workspace_dir.join(&p_path).is_file() {
+                    Some(load_profile(workspace_dir, &p_path)?)
+                } else {
+                    None
+                };
+                profile_cache.insert(p_path.clone(), maybe);
+            }
+            loaded_profile = profile_cache.get(&p_path).and_then(Option::as_ref);
+            if let Some(prof) = loaded_profile {
+                estimated_anlas = estimate_slot_anlas(prof, slot)?;
+                if matches!(selection, SelectionState::Empty) {
+                    estimated_anlas_total = estimated_anlas_total.saturating_add(estimated_anlas);
+                }
+            }
+        }
+
+        let mut ref_image_path = None;
+        let mut ref_label = None;
+        if let Some(store) = &store_opt {
+            for dep in &slot.depends_on {
+                if let Ok(Some((_, path))) = store.resolve_winner_file(dep) {
+                    ref_image_path = Some(clean_display_path(&path));
+                    ref_label = Some(dep.clone());
+                    break;
+                }
+            }
+        }
+        if ref_image_path.is_none() {
+            if let Some(prof) = loaded_profile {
+                if let Some(static_ref) = first_profile_static_ref_image(workspace_dir, prof, slot) {
+                    ref_label = static_ref
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(String::from);
+                    ref_image_path = Some(clean_display_path(&static_ref));
+                }
+            }
+        }
+
+        let candidates = if let Some(store) = &store_opt {
+            let rt_dir = store.runtime_dir();
+            store
+                .list_candidates(&slot.id, false)?
+                .into_iter()
+                .enumerate()
+                .map(|(idx, cand)| {
+                    let abs = rt_dir.join(&cand.file_rel_path);
+                    StudioCandidateView {
+                        id: cand.id,
+                        badge: format!("#{}", idx + 1),
+                        abs_path: clean_display_path(&abs),
+                        width: cand.width,
+                        height: cand.height,
+                        seed: cand.seed,
+                        backend: cand.backend,
+                        created_at: cand.created_at,
+                    }
+                })
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        slots.push(StudioSlotView {
+            id: slot.id.clone(),
+            role: slot.role,
+            profile: profile_path_opt,
+            output_rel_path: slot.output_rel_path.clone(),
+            depends_on: slot.depends_on.clone(),
+            depth: slot.depth,
+            is_anchor: slot.is_anchor,
+            estimated_anlas,
+            selection,
+            crop,
+            has_uncertain_job,
+            active_job_status: active_job_by_slot.get(&slot.id).copied(),
+            ref_image_path,
+            ref_label,
+            candidates,
+        });
+    }
+
+    let mut recent_jobs = all_jobs;
+    recent_jobs.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
+    recent_jobs.truncate(30);
+
+    Ok(StudioSnapshot {
+        workspace_dir: clean_display_path(workspace_dir),
+        workspace_name: manifest.name,
+        default_profile: manifest.default_profile,
+        target_bot_dir: manifest.target.map(|t| t.uifumi_bot_dir),
+        total_slots: slots.len(),
+        anchor_slots: plan.anchor_slots,
+        empty_slots,
+        staged_slots,
+        locked_slots,
+        uncertain_slots,
+        estimated_anlas_total,
+        queue: StudioQueueSummary {
+            paused,
+            lease,
+            counts: queue_counts,
+            recent_jobs,
+        },
+        slots,
+    })
 }

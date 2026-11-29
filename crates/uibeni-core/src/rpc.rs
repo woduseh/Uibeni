@@ -3,10 +3,11 @@ use crate::{
     error::Result,
     service::{
         handle_batch, handle_danbooru, handle_env, handle_export, handle_plan, handle_review,
-        BatchRequest, DanbooruRequest, EnvRequest, ExportRequest, PlanRequest, ReviewRequest,
-        WorkerLauncher,
+        handle_studio_snapshot, BatchRequest, DanbooruRequest, EnvRequest, ExportRequest,
+        PlanRequest, ReviewRequest, WorkerLauncher,
     },
     store::{AtelierStore, CropRect},
+    worker::ensure_worker_spawned,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -23,11 +24,19 @@ pub enum RpcRequest {
         #[serde(default)]
         slot_filter: Option<String>,
     },
+    LoadStudioSnapshot {
+        workspace_dir: String,
+    },
     Env(EnvRequest),
     Batch(BatchRequest),
     Review(ReviewRequest),
     Export(ExportRequest),
     Danbooru(DanbooruRequest),
+    StagePick {
+        workspace_dir: String,
+        slot_id: String,
+        candidate_id: String,
+    },
     LockPick {
         workspace_dir: String,
         slot_id: String,
@@ -42,6 +51,23 @@ pub enum RpcRequest {
         slot_id: String,
         crop: Option<CropRect>,
     },
+}
+
+impl RpcRequest {
+    pub fn workspace_dir(&self) -> Option<&str> {
+        match self {
+            Self::LoadPlan { workspace_dir, .. }
+            | Self::LoadStudioSnapshot { workspace_dir }
+            | Self::StagePick { workspace_dir, .. }
+            | Self::LockPick { workspace_dir, .. }
+            | Self::UnlockSlot { workspace_dir, .. }
+            | Self::SetCrop { workspace_dir, .. } => Some(workspace_dir.as_str()),
+            Self::Batch(req) => Some(req.workspace_dir.as_str()),
+            Self::Review(req) => Some(req.workspace_dir.as_str()),
+            Self::Export(req) => Some(req.workspace_dir.as_str()),
+            Self::Ping | Self::Env(_) | Self::Danbooru(_) => None,
+        }
+    }
 }
 
 pub fn dispatch_rpc(request: RpcRequest) -> Result<Value> {
@@ -63,6 +89,10 @@ pub fn dispatch_rpc(request: RpcRequest) -> Result<Value> {
             })?;
             Ok(serde_json::to_value(plan)?)
         }
+        RpcRequest::LoadStudioSnapshot { workspace_dir } => {
+            let snapshot = handle_studio_snapshot(Path::new(&workspace_dir))?;
+            Ok(serde_json::to_value(snapshot)?)
+        }
         RpcRequest::Env(req) => {
             let runtime = RuntimeConfig::load()?;
             handle_env(&req, &runtime)
@@ -77,16 +107,42 @@ pub fn dispatch_rpc(request: RpcRequest) -> Result<Value> {
         }
         RpcRequest::Export(req) => Ok(serde_json::to_value(handle_export(&req)?)?),
         RpcRequest::Danbooru(req) => handle_danbooru(&req),
+        RpcRequest::StagePick {
+            workspace_dir,
+            slot_id,
+            candidate_id,
+        } => {
+            let ws = Path::new(&workspace_dir);
+            let mut store = AtelierStore::open(ws)?;
+            let (selection, promoted) = store.stage_pick(&slot_id, &candidate_id)?;
+            let worker_started = if promoted > 0 && !store.is_paused()? {
+                ensure_worker_spawned(ws).unwrap_or(false)
+            } else {
+                false
+            };
+            Ok(json!({
+                "selection": selection,
+                "promoted_waiting_jobs": promoted,
+                "worker_started": worker_started,
+            }))
+        }
         RpcRequest::LockPick {
             workspace_dir,
             slot_id,
             candidate_id,
         } => {
-            let mut store = AtelierStore::open(Path::new(&workspace_dir))?;
+            let ws = Path::new(&workspace_dir);
+            let mut store = AtelierStore::open(ws)?;
             let (selection, promoted) = store.lock_pick(&slot_id, &candidate_id)?;
+            let worker_started = if promoted > 0 && !store.is_paused()? {
+                ensure_worker_spawned(ws).unwrap_or(false)
+            } else {
+                false
+            };
             Ok(json!({
                 "selection": selection,
                 "promoted_waiting_jobs": promoted,
+                "worker_started": worker_started,
             }))
         }
         RpcRequest::UnlockSlot {
@@ -106,5 +162,104 @@ pub fn dispatch_rpc(request: RpcRequest) -> Result<Value> {
             let selection = store.set_slot_crop(&slot_id, crop, false)?;
             Ok(json!({ "selection": selection }))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        comfyui::sha256_hex,
+        init_workspace,
+        store::{now_epoch_ms, CandidateRecord},
+        write_atomic,
+    };
+    use tempfile::tempdir;
+
+    #[test]
+    fn studio_snapshot_and_selection_crop_rpc_roundtrip() {
+        let dir = tempdir().unwrap();
+        init_workspace(dir.path(), "StudioRpcTest").unwrap();
+        let ws_str = dir.path().to_string_lossy().to_string();
+
+        let initial = dispatch_rpc(RpcRequest::LoadStudioSnapshot {
+            workspace_dir: ws_str.clone(),
+        })
+        .unwrap();
+        assert_eq!(initial["total_slots"], json!(9));
+        assert_eq!(initial["empty_slots"], json!(9));
+        assert!(!dir.path().join(".uibeni").exists());
+
+        let store = AtelierStore::open(dir.path()).unwrap();
+        let rel = "candidates/Char_Home_default/cand_a.png";
+        write_atomic(&store.runtime_dir().join(rel), b"png-placeholder").unwrap();
+        store
+            .insert_candidate_standalone(&CandidateRecord {
+                id: "cand_a".into(),
+                slot_id: "Char_Home_default".into(),
+                job_id: None,
+                backend: "novelai".into(),
+                profile_path: "profiles/nai-v45-ref.yaml".into(),
+                file_rel_path: rel.into(),
+                sha256: sha256_hex(b"png-placeholder"),
+                width: 832,
+                height: 1216,
+                seed: 7,
+                rejected: false,
+                meta: json!({}),
+                created_at: now_epoch_ms(),
+            })
+            .unwrap();
+        drop(store);
+
+        dispatch_rpc(RpcRequest::StagePick {
+            workspace_dir: ws_str.clone(),
+            slot_id: "Char_Home_default".into(),
+            candidate_id: "cand_a".into(),
+        })
+        .unwrap();
+
+        dispatch_rpc(RpcRequest::LockPick {
+            workspace_dir: ws_str.clone(),
+            slot_id: "Char_Home_default".into(),
+            candidate_id: "cand_a".into(),
+        })
+        .unwrap();
+
+        dispatch_rpc(RpcRequest::SetCrop {
+            workspace_dir: ws_str.clone(),
+            slot_id: "Char_Home_default".into(),
+            crop: Some(CropRect {
+                x: 0.1,
+                y: 0.05,
+                w: 0.8,
+                h: 0.8,
+            }),
+        })
+        .unwrap();
+
+        let snap = dispatch_rpc(RpcRequest::LoadStudioSnapshot {
+            workspace_dir: ws_str.clone(),
+        })
+        .unwrap();
+        assert_eq!(snap["locked_slots"], json!(1));
+        let slots = snap["slots"].as_array().unwrap();
+        let smile = slots
+            .iter()
+            .find(|s| s["id"] == "Char_Home_smile")
+            .unwrap();
+        assert_eq!(smile["ref_label"], json!("Char_Home_default"));
+        assert!(smile["ref_image_path"].as_str().unwrap().ends_with("cand_a.png"));
+
+        dispatch_rpc(RpcRequest::UnlockSlot {
+            workspace_dir: ws_str,
+            slot_id: "Char_Home_default".into(),
+        })
+        .unwrap();
+        let store = AtelierStore::open(dir.path()).unwrap();
+        assert!(matches!(
+            store.get_selection("Char_Home_default").unwrap().state,
+            crate::manifest::SelectionState::Staged { .. }
+        ));
     }
 }
