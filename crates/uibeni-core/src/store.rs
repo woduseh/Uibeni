@@ -765,6 +765,35 @@ impl AtelierStore {
         Ok((self.get_selection(slot_id)?, promoted))
     }
 
+    pub fn lock_all_staged(&mut self) -> Result<(Vec<SelectionRecord>, usize)> {
+        let selections = self.list_selections()?;
+        let staged_ids: Vec<String> = selections
+            .values()
+            .filter(|rec| matches!(rec.state, SelectionState::Staged { .. }))
+            .map(|rec| rec.slot_id.clone())
+            .collect();
+        if staged_ids.is_empty() {
+            return Ok((Vec::new(), 0));
+        }
+
+        let now = now_epoch_ms();
+        let tx = self.conn.transaction()?;
+        tx.execute(
+            "UPDATE selections
+             SET state = 'locked', updated_by = 'user', updated_at = ?1
+             WHERE state = 'staged' AND candidate_id IS NOT NULL",
+            params![now],
+        )?;
+        let promoted = promote_waiting_in_tx(&tx, now)?;
+        tx.commit()?;
+
+        let mut updated = Vec::with_capacity(staged_ids.len());
+        for slot_id in staged_ids {
+            updated.push(self.get_selection(&slot_id)?);
+        }
+        Ok((updated, promoted))
+    }
+
     pub fn unlock_slot(&mut self, slot_id: &str) -> Result<SelectionRecord> {
         let current = self.get_selection(slot_id)?;
         let now = now_epoch_ms();

@@ -73,6 +73,14 @@ export async function lockPick(
   });
 }
 
+export async function lockAllStaged(
+  workspaceDir: string,
+): Promise<{ locked_count: number; promoted_waiting_jobs: number }> {
+  return rpc<{ locked_count: number; promoted_waiting_jobs: number }>('lock_all_staged', {
+    workspace_dir: workspaceDir,
+  });
+}
+
 export async function unlockSlot(workspaceDir: string, slotId: string): Promise<void> {
   await rpc('unlock_slot', {
     workspace_dir: workspaceDir,

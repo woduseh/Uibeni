@@ -9,10 +9,11 @@ use std::{
 };
 use uibeni_core::{
     config::{clear_novelai_token, resolve_novelai_token, set_novelai_token, RuntimeConfig},
-    init_workspace,
+    init_workspace_with_options,
     service::{handle_plan, resolve_candidate_id_or_badge, PlanRequest, WorkerLauncher},
     store::{AtelierStore, CropRect},
     worker::{ensure_worker_spawned, run_worker_until_idle, WorkerOptions},
+    InitPreset,
 };
 
 #[derive(Parser)]
@@ -28,6 +29,10 @@ enum Command {
         dir: PathBuf,
         #[arg(long, default_value = "uibeni-atelier")]
         name: String,
+        #[arg(long)]
+        target: Option<String>,
+        #[arg(long, default_value = "hybrid")]
+        preset: String,
     },
     Plan {
         dir: PathBuf,
@@ -56,8 +61,10 @@ enum Command {
     },
     Lock {
         dir: PathBuf,
-        slot_id: String,
-        candidate_id: String,
+        #[arg(long)]
+        all_staged: bool,
+        slot_id: Option<String>,
+        candidate_id: Option<String>,
         #[arg(long)]
         crop: Option<String>,
     },
@@ -90,8 +97,16 @@ fn main() -> ExitCode {
 
 fn run(cli: Cli) -> Result<(), String> {
     match cli.command {
-        Command::Init { dir, name } => {
-            let manifest_path = init_workspace(&dir, &name).map_err(|e| e.to_string())?;
+        Command::Init {
+            dir,
+            name,
+            target,
+            preset,
+        } => {
+            let parsed_preset = InitPreset::parse(&preset).map_err(|e| e.to_string())?;
+            let manifest_path =
+                init_workspace_with_options(&dir, &name, target.as_deref(), parsed_preset)
+                    .map_err(|e| e.to_string())?;
             println!("initialized uibeni atelier: {}", manifest_path.display());
             Ok(())
         }
@@ -221,11 +236,36 @@ fn run(cli: Cli) -> Result<(), String> {
         },
         Command::Lock {
             dir,
+            all_staged,
             slot_id,
             candidate_id,
             crop,
         } => {
             let mut store = AtelierStore::open(&dir).map_err(|e| e.to_string())?;
+            if all_staged {
+                let (selections, promoted) = store.lock_all_staged().map_err(|e| e.to_string())?;
+                let worker_started =
+                    if promoted > 0 && !store.is_paused().map_err(|e| e.to_string())? {
+                        ensure_worker_spawned(&dir).map_err(|e| e.to_string())?
+                    } else {
+                        false
+                    };
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "locked_count": selections.len(),
+                        "selections": selections,
+                        "promoted_waiting_jobs": promoted,
+                        "worker_started": worker_started,
+                    }))
+                    .unwrap_or_default()
+                );
+                return Ok(());
+            }
+            let slot_id = slot_id
+                .ok_or_else(|| "missing <SLOT_ID> (or pass --all-staged)".to_string())?;
+            let candidate_id = candidate_id
+                .ok_or_else(|| "missing <CANDIDATE_ID> (or pass --all-staged)".to_string())?;
             let resolved_cid = resolve_candidate_id_or_badge(&store, &slot_id, &candidate_id)
                 .map_err(|e| e.to_string())?;
             let (mut selection, promoted) = store

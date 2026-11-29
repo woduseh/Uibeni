@@ -202,13 +202,13 @@ submitting ──▶ running (ComfyUI prompt_id 수신 / NAI 응답 대기)
 
 ## 5. 비전 컨택트 시트 & 2단 선별 (`staged` / `locked`)
 
-1. **고속 비교 컨택트 시트 합성**:
-   - `uibeni_review(action="contact_sheet")` 호출 시 Rust 코어가 슬롯의 기준 앵커 이미지(`REF`, 존재 시)를 좌측에 두고, 후보 이미지들(`#1`, `#2`, `#3`, `#4`...)에 번호 배지를 그려 1장의 경량 WebP 시트(`.uibeni/sheets/<slot_id>.webp`)로 합성해 경로를 반환한다.
-   - 멀티모달 에이전트는 수십 장의 개별 파일 대신 컨택트 시트 1장만 읽어 표정 적합도·손가락/작화 붕괴·`REF` 대비 외형/복장 일관성을 저비용으로 판정한다.
+1. **고속 비교 컨택트 시트 & 다중 슬롯 메가 시트 합성**:
+   - `uibeni_review(action="contact_sheet")` 호출 시 단일 `slot_id`이면 개별 시트(`.uibeni/sheets/<slot_id>.webp`)를, `slot_ids` 지정 또는 `slot_id` 생략 시 페이지당 최대 8슬롯(조절 가능)을 행 단위로 묶은 **다중 슬롯 메가 컨택트 시트**(`.uibeni/sheets/mega_<hash>_p<N>.webp`)를 합성한다.
+   - 멀티모달 에이전트는 수십 장의 개별 파일 대신 메가 시트 1~2장만 읽어 `REF` 일관성·작화 붕괴·감정 간 변별력을 한눈에 판정하고, `uibeni_review(action="decide")` 1회 호출로 다중 슬롯 가승인(`picks`)·정규화 크롭(`crops`)·폐기(`rejects`)·일괄 리롤(`reroll_slots`)을 원자적으로 처리한다.
 2. **2단 선별 상태 불변식**:
    - `empty`: 미선정
    - `staged { candidate_id }`: 에이전트가 1차 선별해 추천 꽂아둔 상태(재검수·교체 가능)
-   - `locked { candidate_id }`: 사용자가 스튜디오나 CLI로 최종 잠근 상태. **에이전트 MCP는 `locked` 슬롯의 선별을 변경하거나 덮어쓸 수 없다.**
+   - `locked { candidate_id }`: 사용자가 스튜디오(`가승인 전체 잠금` 포함)나 CLI(`uibeni lock <dir> --all-staged`)로 최종 잠근 상태. **에이전트 MCP는 `locked` 슬롯의 선별을 변경하거나 덮어쓸 수 없다.**
 
 ---
 
@@ -221,7 +221,7 @@ submitting ──▶ running (ComfyUI prompt_id 수신 / NAI 응답 대기)
 | `uibeni_env` | 백엔드 상태·계정·설치 모델 점검 | `action`: `status` \| `inspect_comfyui`, `node_classes?` → NAI 등급·잔여 Anlas·V5 게이지, ComfyUI VRAM·체크포인트·UNet·텍스트 인코더·LoRA·업스케일러(V1/V3 스키마)·요청 노드 스키마 |
 | `uibeni_plan` | 매니페스트 검증·슬롯 전개·비용 추정 | `workspace_dir`, `profile?`, `slot_filter?` → 슬롯 목록, 앵커 DAG 차수, 미완성 슬롯 수, 예상 유료 Anlas |
 | `uibeni_batch` | 배치 큐 실행·제어·불확실 복구 | `workspace_dir`, `action`: `enqueue` \| `status` \| `pause` \| `resume` \| `cancel` \| `recover`, `profile?`, `slot_ids?`, `samples_per_slot?`, `max_anlas?`(기본 `0`), `max_images?`, `wait_ms?`(소량 샘플 즉시 대기) |
-| `uibeni_review` | 후보 조회·비교 시트 합성·가승인·리롤 | `workspace_dir`, `action`: `summary` \| `contact_sheet` \| `stage_pick` \| `reject` \| `reroll` (`locked` 슬롯 보호) |
+| `uibeni_review` | 후보 조회·메가 시트 합성·일괄 판정(`decide`) | `workspace_dir`, `action`: `summary` \| `contact_sheet`(단건/다중 메가 시트) \| `decide`(`picks`·`crops`·`rejects`·`reroll_slots` 일괄 처리) \| `stage_pick` \| `reject` \| `reroll` (`locked` 슬롯 보호) |
 | `uibeni_export` | 후처리 WebP 배포 + 봇 카탈로그 반환 | `workspace_dir`, `include_staged?`, `dry_run?` → 크롭·리사이즈·메타 제거·WebP 배포 결과 + `axes_summary`·`uifumi_lorebook_block` 포함 슬롯 카탈로그 |
 | `danbooru_tag` | 오프라인 Danbooru 태그 검색·검증 | `action`: `search` \| `validate`, `query?`, `tags?`, `category?`, `limit?` |
 

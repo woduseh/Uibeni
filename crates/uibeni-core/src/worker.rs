@@ -2,11 +2,11 @@ use crate::{
     comfyui::{sha256_hex, ComfyUiClient},
     config::RuntimeConfig,
     error::{Result, UibeniError},
-    manifest::load_manifest,
+    manifest::{load_manifest, MANIFEST_FILENAME},
     novelai::{
         build_novelai_request, encode_image_as_png, normalize_nai_reference_canvas, NovelAiClient,
     },
-    planner::{resolve_slot_plan, ResolvedSlot},
+    planner::{resolve_slot_plan, ResolvedSlot, SlotPlanSummary},
     profile::{
         load_profile, resolve_comfyui_spec, resolve_novelai_spec, ImageBindingRef, RenderProfile,
         ResolvedComfyValue, NOVELAI_DEFAULT_JITTER_MIN_MS,
@@ -19,6 +19,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
+    collections::HashMap,
     env, fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -27,7 +28,7 @@ use std::{
         Arc,
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::{Duration, Instant, UNIX_EPOCH},
 };
 
 #[derive(Debug, Clone)]
@@ -163,6 +164,92 @@ fn resolve_uibeni_cli_bin() -> Result<PathBuf> {
     Ok(current)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+struct FileStamp {
+    modified_ns: u128,
+    len: u64,
+}
+
+fn file_stamp(path: &Path) -> Option<FileStamp> {
+    let meta = fs::metadata(path).ok()?;
+    let modified_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    Some(FileStamp {
+        modified_ns,
+        len: meta.len(),
+    })
+}
+
+#[derive(Default)]
+struct WorkerSessionCache {
+    plan_entry: Option<(Option<FileStamp>, SlotPlanSummary)>,
+    profiles: HashMap<String, (Option<FileStamp>, RenderProfile)>,
+    nai_ref_canvases: HashMap<(PathBuf, Option<FileStamp>), Arc<Vec<u8>>>,
+    nai_img2img_pngs: HashMap<(PathBuf, Option<FileStamp>), Arc<Vec<u8>>>,
+}
+
+impl WorkerSessionCache {
+    fn get_or_load_plan(&mut self, workspace_dir: &Path) -> Result<&SlotPlanSummary> {
+        let stamp = file_stamp(&workspace_dir.join(MANIFEST_FILENAME));
+        let needs_reload = match &self.plan_entry {
+            Some((cached_stamp, _)) => *cached_stamp != stamp,
+            None => true,
+        };
+        if needs_reload {
+            let manifest = load_manifest(workspace_dir)?;
+            let plan = resolve_slot_plan(&manifest)?;
+            self.plan_entry = Some((stamp, plan));
+        }
+        Ok(&self.plan_entry.as_ref().expect("plan populated").1)
+    }
+
+    fn get_or_load_profile(
+        &mut self,
+        workspace_dir: &Path,
+        profile_path: &str,
+    ) -> Result<RenderProfile> {
+        let full = workspace_dir.join(profile_path);
+        let stamp = file_stamp(&full);
+        if let Some((cached_stamp, profile)) = self.profiles.get(profile_path) {
+            if *cached_stamp == stamp {
+                return Ok(profile.clone());
+            }
+        }
+        let loaded = load_profile(workspace_dir, profile_path)?;
+        self.profiles
+            .insert(profile_path.to_string(), (stamp, loaded.clone()));
+        Ok(loaded)
+    }
+
+    fn get_or_normalize_nai_ref(&mut self, path: &Path) -> Result<Arc<Vec<u8>>> {
+        let stamp = file_stamp(path);
+        let key = (path.to_path_buf(), stamp);
+        if let Some(cached) = self.nai_ref_canvases.get(&key) {
+            return Ok(Arc::clone(cached));
+        }
+        let raw_bytes = fs::read(path)?;
+        let canvas_png = Arc::new(normalize_nai_reference_canvas(&raw_bytes)?);
+        self.nai_ref_canvases.insert(key, Arc::clone(&canvas_png));
+        Ok(canvas_png)
+    }
+
+    fn get_or_encode_nai_img2img(&mut self, path: &Path) -> Result<Arc<Vec<u8>>> {
+        let stamp = file_stamp(path);
+        let key = (path.to_path_buf(), stamp);
+        if let Some(cached) = self.nai_img2img_pngs.get(&key) {
+            return Ok(Arc::clone(cached));
+        }
+        let raw_bytes = fs::read(path)?;
+        let encoded = Arc::new(encode_image_as_png(&raw_bytes)?);
+        self.nai_img2img_pngs.insert(key, Arc::clone(&encoded));
+        Ok(encoded)
+    }
+}
+
 pub fn run_worker_until_idle(
     workspace_dir: &Path,
     runtime: &RuntimeConfig,
@@ -190,6 +277,7 @@ pub fn run_worker_until_idle(
     );
 
     let mut last_nai_finished: Option<Instant> = None;
+    let mut cache = WorkerSessionCache::default();
 
     while let Some(job) = store.claim_next_queued_job()? {
         report.processed += 1;
@@ -200,6 +288,7 @@ pub fn run_worker_until_idle(
             options,
             &job,
             &mut last_nai_finished,
+            &mut cache,
         ) {
             Ok(()) => report.completed += 1,
             Err(UibeniError::Backend {
@@ -235,33 +324,33 @@ fn execute_single_job(
     options: &WorkerOptions,
     job: &JobRecord,
     last_nai_finished: &mut Option<Instant>,
+    cache: &mut WorkerSessionCache,
 ) -> Result<()> {
-    let manifest = load_manifest(workspace_dir)?;
-    let plan = resolve_slot_plan(&manifest)?;
-    let slot = plan
+    let slot = cache
+        .get_or_load_plan(workspace_dir)?
         .slots
         .iter()
         .find(|s| s.id == job.slot_id)
+        .cloned()
         .ok_or_else(|| {
             UibeniError::NotFound(format!("slot '{}' not found in manifest", job.slot_id))
         })?;
-    let profile = load_profile(workspace_dir, &job.profile_path)?;
+    let profile = cache.get_or_load_profile(workspace_dir, &job.profile_path)?;
 
     match profile {
-        RenderProfile::Novelai(nai_profile) => {
-            execute_novelai_job(
-                workspace_dir,
-                store,
-                runtime,
-                options,
-                job,
-                slot,
-                &nai_profile,
-                last_nai_finished,
-            )
-        }
+        RenderProfile::Novelai(nai_profile) => execute_novelai_job(
+            workspace_dir,
+            store,
+            runtime,
+            options,
+            job,
+            &slot,
+            &nai_profile,
+            last_nai_finished,
+            cache,
+        ),
         RenderProfile::Comfyui(comfy_profile) => {
-            execute_comfyui_job(workspace_dir, store, runtime, job, slot, &comfy_profile)
+            execute_comfyui_job(workspace_dir, store, runtime, job, &slot, &comfy_profile)
         }
     }
 }
@@ -276,6 +365,7 @@ fn execute_novelai_job(
     slot: &ResolvedSlot,
     profile: &crate::profile::NovelAiProfile,
     last_nai_finished: &mut Option<Instant>,
+    cache: &mut WorkerSessionCache,
 ) -> Result<()> {
     let token = runtime.novelai_token.clone().ok_or_else(|| UibeniError::Backend {
         backend: "novelai",
@@ -300,20 +390,23 @@ fn execute_novelai_job(
     let mut normalized_refs = Vec::with_capacity(spec.references.len());
     for r in &spec.references {
         let path = resolve_image_binding_path(workspace_dir, store, &r.source)?;
-        let raw_bytes = fs::read(&path)?;
-        let canvas_png = normalize_nai_reference_canvas(&raw_bytes)?;
-        normalized_refs.push(canvas_png);
+        normalized_refs.push(cache.get_or_normalize_nai_ref(&path)?);
     }
 
     let img2img_png = if let Some(ref i2i) = spec.img2img {
         let path = resolve_image_binding_path(workspace_dir, store, &i2i.source)?;
-        let raw_bytes = fs::read(&path)?;
-        Some(encode_image_as_png(&raw_bytes)?)
+        Some(cache.get_or_encode_nai_img2img(&path)?)
     } else {
         None
     };
 
-    let payload = build_novelai_request(&spec, job.seed, &normalized_refs, img2img_png.as_deref());
+    let ref_slices: Vec<&[u8]> = normalized_refs.iter().map(|b| b.as_slice()).collect();
+    let payload = build_novelai_request(
+        &spec,
+        job.seed,
+        &ref_slices,
+        img2img_png.as_deref().map(Vec::as_slice),
+    );
     let client = NovelAiClient::new(runtime.novelai_url.clone(), token, spec.timeout_ms);
 
     let output = client.generate_image(&payload, || store.mark_job_submitting(&job.id));

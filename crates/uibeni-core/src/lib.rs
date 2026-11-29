@@ -14,7 +14,7 @@ pub mod store;
 pub mod worker;
 
 use crate::{
-    error::Result,
+    error::{Result, UibeniError},
     manifest::{parse_manifest, MANIFEST_FILENAME},
     planner::resolve_slot_plan,
 };
@@ -22,6 +22,29 @@ use std::{
     fs,
     path::{Path, PathBuf},
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum InitPreset {
+    #[default]
+    Hybrid,
+    NaiV45,
+    NaiV5,
+    ComfyAnimaIlxl,
+}
+
+impl InitPreset {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "hybrid" | "" => Ok(Self::Hybrid),
+            "nai-v45" | "nai_v45" | "v45" => Ok(Self::NaiV45),
+            "nai-v5" | "nai_v5" | "v5" => Ok(Self::NaiV5),
+            "comfy-anima-ilxl" | "comfy_anima_ilxl" | "comfy" => Ok(Self::ComfyAnimaIlxl),
+            other => Err(UibeniError::Manifest(format!(
+                "unknown init preset '{other}' (expected hybrid|nai-v45|nai-v5|comfy-anima-ilxl)"
+            ))),
+        }
+    }
+}
 
 const STARTER_NAI_V45_PROFILE: &str = r#"backend: novelai
 model: nai-diffusion-4-5-full
@@ -33,11 +56,17 @@ sampler: k_euler_ancestral
 noise_schedule: karras
 jitter_min_ms: 1500
 jitter_max_ms: 3500
-base_caption: "1girl, solo, upper body, {{outfit_tags}}, {{emotion_tags}}, masterpiece, best quality"
-negative_prompt: "lowres, bad anatomy, bad hands, text, error, missing fingers, cropped, worst quality, low quality, blurry"
+base_caption: "best quality, very aesthetic, absurdres, upper body, {{outfit_tags}}, {{emotion_tags}}, crisp anime illustration"
+negative_prompt: "lowres, bad anatomy, bad hands, extra digits, fewer digits, text, error, missing fingers, cropped, worst quality, low quality, blurry, watermark, signature, multiple views"
+characters:
+  - prompt: "1girl, solo, {{outfit_tags}}, {{emotion_tags}}"
+    negative_prompt: "bad hands, deformed fingers, distorted face"
+    position:
+      x: 0.5
+      y: 0.5
 reference_images:
   - source: "{{anchor}}"
-    strength: 0.65
+    strength: 0.6
     secondary_strength: 0.0
     information_extracted: 1.0
     description: "character&style"
@@ -54,46 +83,672 @@ sampler: k_euler_ancestral
 noise_schedule: karras
 jitter_min_ms: 1500
 jitter_max_ms: 3500
-base_caption: "1girl, solo, upper body, {{outfit_tags}}, {{emotion_tags}}, masterpiece, best quality"
-negative_prompt: "lowres, bad anatomy, bad hands, text, error, missing fingers, cropped, worst quality, low quality, blurry"
+base_caption: "best quality, very aesthetic, absurdres, upper body, {{outfit_tags}}, {{emotion_tags}}, crisp anime illustration"
+negative_prompt: "lowres, bad anatomy, bad hands, extra digits, fewer digits, text, error, missing fingers, cropped, worst quality, low quality, blurry, watermark, signature, multiple views"
+characters:
+  - prompt: "1girl, solo, {{outfit_tags}}, {{emotion_tags}}"
+    negative_prompt: "bad hands, deformed fingers, distorted face"
+    position:
+      x: 0.5
+      y: 0.5
 "#;
 
-const STARTER_COMFY_PROFILE: &str = r#"backend: comfyui
-workflow: workflows/anima-ilxl-api.json
+const STARTER_COMFY_ANCHOR_PROFILE: &str = r#"backend: comfyui
+workflow: workflows/anima_ilxl_anchor.json
+output_node: "@title(IL로 다듬은 이미지 저장)"
 timeout_ms: 300000
-poll_interval_ms: 1000
+poll_interval_ms: 800
 bindings:
-  "6.inputs.text": "masterpiece, {{outfit_natural}}, {{emotion_natural}}"
-  "12.inputs.text": "1girl, solo, {{outfit_tags}}, {{emotion_tags}}"
-  "3.inputs.seed": "@seed"
+  "@title(아니마 긍정 프롬프트).inputs.text": "newest, year 2024, masterpiece, best quality, score_7, highres, absurdres, 1girl, solo, {{outfit_tags}}, {{emotion_tags}}. A refined high-resolution anime character illustration, {{outfit_natural}}, {{emotion_natural}}."
+  "@title(IL 긍정 프롬프트).inputs.text": "masterpiece, best quality, amazing quality, very aesthetic, absurdres, newest, general, 1girl, solo, {{outfit_tags}}, {{emotion_tags}}, crisp eyes, detailed hair"
+  "@title(Anima KSampler).inputs.seed": "@seed"
+  "@title(ILXL KSampler).inputs.seed": "@seed+1"
 "#;
 
-const STARTER_COMFY_WORKFLOW: &str = r#"{
-  "3": {
-    "class_type": "KSampler",
-    "inputs": {
-      "seed": 0,
-      "steps": 24,
-      "cfg": 5.5,
-      "sampler_name": "euler_ancestral",
-      "scheduler": "karras",
-      "denoise": 1.0
+const STARTER_COMFY_EMOTION_PROFILE: &str = r#"backend: comfyui
+workflow: workflows/anima_ilxl_emotion.json
+output_node: "@title(IL로 다듬은 이미지 저장)"
+timeout_ms: 300000
+poll_interval_ms: 800
+bindings:
+  "@title(앵커 이미지 로드).inputs.image": "{{anchor}}"
+  "@title(아니마 긍정 프롬프트).inputs.text": "newest, year 2024, masterpiece, best quality, score_7, highres, absurdres, 1girl, solo, {{outfit_tags}}, {{emotion_tags}}. A refined high-resolution anime character illustration, {{outfit_natural}}, {{emotion_natural}}."
+  "@title(IL 긍정 프롬프트).inputs.text": "masterpiece, best quality, amazing quality, very aesthetic, absurdres, newest, general, 1girl, solo, {{outfit_tags}}, {{emotion_tags}}, crisp eyes, detailed hair"
+  "@title(Anima KSampler).inputs.seed": "@seed"
+  "@title(ILXL KSampler).inputs.seed": "@seed+1"
+"#;
+
+const STARTER_COMFY_ANCHOR_WORKFLOW: &str = r#"{
+  "last_node_id": 130,
+  "last_link_id": 180,
+  "version": 0.4,
+  "nodes": [
+    {
+      "id": 46,
+      "type": "UNETLoader",
+      "mode": 0,
+      "inputs": [
+        { "name": "unet_name", "type": "COMBO", "widget": { "name": "unet_name" }, "link": null },
+        { "name": "weight_dtype", "type": "COMBO", "widget": { "name": "weight_dtype" }, "link": null }
+      ],
+      "outputs": [{ "name": "MODEL", "type": "MODEL", "links": [169] }],
+      "widgets_values": ["anima_aestheticV11.safetensors", "default"]
+    },
+    {
+      "id": 120,
+      "type": "LoraLoaderModelOnly",
+      "mode": 0,
+      "inputs": [
+        { "name": "model", "type": "MODEL", "link": 169 },
+        { "name": "lora_name", "type": "COMBO", "widget": { "name": "lora_name" }, "link": null },
+        { "name": "strength_model", "type": "FLOAT", "widget": { "name": "strength_model" }, "link": null }
+      ],
+      "outputs": [{ "name": "MODEL", "type": "MODEL", "links": [175] }],
+      "widgets_values": ["Anima\\anima-turbo-lora-v0.2.safetensors", 1.0]
+    },
+    {
+      "id": 47,
+      "type": "ModelSamplingAuraFlow",
+      "mode": 0,
+      "inputs": [
+        { "name": "model", "type": "MODEL", "link": 175 },
+        { "name": "shift", "type": "FLOAT", "widget": { "name": "shift" }, "link": null }
+      ],
+      "outputs": [{ "name": "MODEL", "type": "MODEL", "links": [40] }],
+      "widgets_values": [8]
+    },
+    {
+      "id": 39,
+      "type": "CLIPLoader",
+      "mode": 0,
+      "inputs": [
+        { "name": "clip_name", "type": "COMBO", "widget": { "name": "clip_name" }, "link": null },
+        { "name": "type", "type": "COMBO", "widget": { "name": "type" }, "link": null },
+        { "name": "device", "type": "COMBO", "widget": { "name": "device" }, "link": null }
+      ],
+      "outputs": [{ "name": "CLIP", "type": "CLIP", "links": [44, 114] }],
+      "widgets_values": ["qwen_3_06b_base.safetensors", "stable_diffusion", "default"]
+    },
+    {
+      "id": 40,
+      "type": "VAELoader",
+      "mode": 0,
+      "inputs": [
+        { "name": "vae_name", "type": "COMBO", "widget": { "name": "vae_name" }, "link": null }
+      ],
+      "outputs": [{ "name": "VAE", "type": "VAE", "links": [72] }],
+      "widgets_values": ["qwen_image_vae.safetensors"]
+    },
+    {
+      "id": 45,
+      "type": "CLIPTextEncode",
+      "mode": 0,
+      "title": "아니마 긍정 프롬프트",
+      "inputs": [
+        { "name": "clip", "type": "CLIP", "link": 44 },
+        { "name": "text", "type": "STRING", "widget": { "name": "text" }, "link": null }
+      ],
+      "outputs": [{ "name": "CONDITIONING", "type": "CONDITIONING", "links": [41] }],
+      "widgets_values": [""]
+    },
+    {
+      "id": 87,
+      "type": "CLIPTextEncode",
+      "mode": 0,
+      "title": "아니마 부정 프롬프트",
+      "inputs": [
+        { "name": "clip", "type": "CLIP", "link": 114 },
+        { "name": "text", "type": "STRING", "widget": { "name": "text" }, "link": null }
+      ],
+      "outputs": [{ "name": "CONDITIONING", "type": "CONDITIONING", "links": [116] }],
+      "widgets_values": ["worst quality, low quality, score_1, score_2, score_3, lowres, blurry, bad anatomy, bad hands, extra digits, fewer digits, watermark, signature, text, multiple views, multiple girls, nsfw"]
+    },
+    {
+      "id": 119,
+      "type": "EmptyLatentImage",
+      "mode": 0,
+      "inputs": [
+        { "name": "width", "type": "INT", "widget": { "name": "width" }, "link": null },
+        { "name": "height", "type": "INT", "widget": { "name": "height" }, "link": null },
+        { "name": "batch_size", "type": "INT", "widget": { "name": "batch_size" }, "link": null }
+      ],
+      "outputs": [{ "name": "LATENT", "type": "LATENT", "links": [168] }],
+      "widgets_values": [832, 1216, 1]
+    },
+    {
+      "id": 44,
+      "type": "KSampler",
+      "mode": 0,
+      "title": "Anima KSampler",
+      "inputs": [
+        { "name": "model", "type": "MODEL", "link": 40 },
+        { "name": "positive", "type": "CONDITIONING", "link": 41 },
+        { "name": "negative", "type": "CONDITIONING", "link": 116 },
+        { "name": "latent_image", "type": "LATENT", "link": 168 },
+        { "name": "seed", "type": "INT", "widget": { "name": "seed" }, "link": null },
+        { "name": "steps", "type": "INT", "widget": { "name": "steps" }, "link": null },
+        { "name": "cfg", "type": "FLOAT", "widget": { "name": "cfg" }, "link": null },
+        { "name": "sampler_name", "type": "COMBO", "widget": { "name": "sampler_name" }, "link": null },
+        { "name": "scheduler", "type": "COMBO", "widget": { "name": "scheduler" }, "link": null },
+        { "name": "denoise", "type": "FLOAT", "widget": { "name": "denoise" }, "link": null }
+      ],
+      "outputs": [{ "name": "LATENT", "type": "LATENT", "links": [73] }],
+      "widgets_values": [1001, "randomize", 8, 1.0, "gradient_estimation", "simple", 1.0]
+    },
+    {
+      "id": 63,
+      "type": "VAEDecode",
+      "mode": 0,
+      "inputs": [
+        { "name": "samples", "type": "LATENT", "link": 73 },
+        { "name": "vae", "type": "VAE", "link": 72 }
+      ],
+      "outputs": [{ "name": "IMAGE", "type": "IMAGE", "links": [132] }],
+      "widgets_values": []
+    },
+    {
+      "id": 95,
+      "type": "UpscaleModelLoader",
+      "mode": 0,
+      "inputs": [
+        { "name": "model_name", "type": "COMBO", "widget": { "name": "model_name" }, "link": null }
+      ],
+      "outputs": [{ "name": "UPSCALE_MODEL", "type": "UPSCALE_MODEL", "links": [131] }],
+      "widgets_values": ["2x-AnimeSharpV4_Fast_RCAN_PU.safetensors"]
+    },
+    {
+      "id": 94,
+      "type": "ImageUpscaleWithModel",
+      "mode": 0,
+      "inputs": [
+        { "name": "upscale_model", "type": "UPSCALE_MODEL", "link": 131 },
+        { "name": "image", "type": "IMAGE", "link": 132 }
+      ],
+      "outputs": [{ "name": "IMAGE", "type": "IMAGE", "links": [179] }],
+      "widgets_values": []
+    },
+    {
+      "id": 130,
+      "type": "ImageScaleToTotalPixels",
+      "mode": 0,
+      "inputs": [
+        { "name": "image", "type": "IMAGE", "link": 179 },
+        { "name": "upscale_method", "type": "COMBO", "widget": { "name": "upscale_method" }, "link": null },
+        { "name": "megapixels", "type": "FLOAT", "widget": { "name": "megapixels" }, "link": null },
+        { "name": "resolution_steps", "type": "INT", "widget": { "name": "resolution_steps" }, "link": null }
+      ],
+      "outputs": [{ "name": "IMAGE", "type": "IMAGE", "links": [180] }],
+      "widgets_values": ["lanczos", 1.35, 1]
+    },
+    {
+      "id": 67,
+      "type": "CheckpointLoaderSimple",
+      "mode": 0,
+      "inputs": [
+        { "name": "ckpt_name", "type": "COMBO", "widget": { "name": "ckpt_name" }, "link": null }
+      ],
+      "outputs": [
+        { "name": "MODEL", "type": "MODEL", "links": [78] },
+        { "name": "CLIP", "type": "CLIP", "links": [80, 136] },
+        { "name": "VAE", "type": "VAE", "links": [121, 134] }
+      ],
+      "widgets_values": ["rinFlanimeIllustrious_v30.safetensors"]
+    },
+    {
+      "id": 68,
+      "type": "LoraLoaderModelOnly",
+      "mode": 0,
+      "inputs": [
+        { "name": "model", "type": "MODEL", "link": 78 },
+        { "name": "lora_name", "type": "COMBO", "widget": { "name": "lora_name" }, "link": null },
+        { "name": "strength_model", "type": "FLOAT", "widget": { "name": "strength_model" }, "link": null }
+      ],
+      "outputs": [{ "name": "MODEL", "type": "MODEL", "links": [178] }],
+      "widgets_values": ["ILXL\\dmd2_sdxl_4step_lora.safetensors", 1.0]
+    },
+    {
+      "id": 91,
+      "type": "CLIPTextEncode",
+      "mode": 0,
+      "title": "IL 긍정 프롬프트",
+      "inputs": [
+        { "name": "clip", "type": "CLIP", "link": 136 },
+        { "name": "text", "type": "STRING", "widget": { "name": "text" }, "link": null }
+      ],
+      "outputs": [{ "name": "CONDITIONING", "type": "CONDITIONING", "links": [126] }],
+      "widgets_values": [""]
+    },
+    {
+      "id": 70,
+      "type": "CLIPTextEncode",
+      "mode": 0,
+      "title": "IL 부정 프롬프트",
+      "inputs": [
+        { "name": "clip", "type": "CLIP", "link": 80 },
+        { "name": "text", "type": "STRING", "widget": { "name": "text" }, "link": null }
+      ],
+      "outputs": [{ "name": "CONDITIONING", "type": "CONDITIONING", "links": [106] }],
+      "widgets_values": ["nsfw, worst quality, low quality, lowres, bad anatomy, bad hands, extra digits, fewer digits, blurry, watermark, signature, multiple views"]
+    },
+    {
+      "id": 82,
+      "type": "VAEEncode",
+      "mode": 0,
+      "inputs": [
+        { "name": "pixels", "type": "IMAGE", "link": 180 },
+        { "name": "vae", "type": "VAE", "link": 134 }
+      ],
+      "outputs": [{ "name": "LATENT", "type": "LATENT", "links": [155] }],
+      "widgets_values": []
+    },
+    {
+      "id": 80,
+      "type": "KSampler",
+      "mode": 0,
+      "title": "ILXL KSampler",
+      "inputs": [
+        { "name": "model", "type": "MODEL", "link": 178 },
+        { "name": "positive", "type": "CONDITIONING", "link": 126 },
+        { "name": "negative", "type": "CONDITIONING", "link": 106 },
+        { "name": "latent_image", "type": "LATENT", "link": 155 },
+        { "name": "seed", "type": "INT", "widget": { "name": "seed" }, "link": null },
+        { "name": "steps", "type": "INT", "widget": { "name": "steps" }, "link": null },
+        { "name": "cfg", "type": "FLOAT", "widget": { "name": "cfg" }, "link": null },
+        { "name": "sampler_name", "type": "COMBO", "widget": { "name": "sampler_name" }, "link": null },
+        { "name": "scheduler", "type": "COMBO", "widget": { "name": "scheduler" }, "link": null },
+        { "name": "denoise", "type": "FLOAT", "widget": { "name": "denoise" }, "link": null }
+      ],
+      "outputs": [{ "name": "LATENT", "type": "LATENT", "links": [152] }],
+      "widgets_values": [1002, "randomize", 4, 1.0, "lcm", "simple", 0.25]
+    },
+    {
+      "id": 79,
+      "type": "VAEDecode",
+      "mode": 0,
+      "inputs": [
+        { "name": "samples", "type": "LATENT", "link": 152 },
+        { "name": "vae", "type": "VAE", "link": 121 }
+      ],
+      "outputs": [{ "name": "IMAGE", "type": "IMAGE", "links": [163] }],
+      "widgets_values": []
+    },
+    {
+      "id": 107,
+      "type": "SaveImage",
+      "mode": 0,
+      "title": "IL로 다듬은 이미지 저장",
+      "inputs": [
+        { "name": "images", "type": "IMAGE", "link": 163 },
+        { "name": "filename_prefix", "type": "STRING", "widget": { "name": "filename_prefix" }, "link": null }
+      ],
+      "outputs": [],
+      "widgets_values": ["uibeni/anchor"]
     }
-  },
-  "6": {
-    "class_type": "CLIPTextEncode",
-    "inputs": {
-      "text": ""
-    }
-  },
-  "12": {
-    "class_type": "CLIPTextEncode",
-    "inputs": {
-      "text": ""
-    }
-  }
+  ],
+  "links": [
+    [40, 47, 0, 44, 0, "MODEL"],
+    [41, 45, 0, 44, 1, "CONDITIONING"],
+    [44, 39, 0, 45, 0, "CLIP"],
+    [72, 40, 0, 63, 1, "VAE"],
+    [73, 44, 0, 63, 0, "LATENT"],
+    [78, 67, 0, 68, 0, "MODEL"],
+    [80, 67, 1, 70, 0, "CLIP"],
+    [106, 70, 0, 80, 2, "CONDITIONING"],
+    [114, 39, 0, 87, 0, "CLIP"],
+    [116, 87, 0, 44, 2, "CONDITIONING"],
+    [121, 67, 2, 79, 1, "VAE"],
+    [126, 91, 0, 80, 1, "CONDITIONING"],
+    [131, 95, 0, 94, 0, "UPSCALE_MODEL"],
+    [132, 63, 0, 94, 1, "IMAGE"],
+    [134, 67, 2, 82, 1, "VAE"],
+    [136, 67, 1, 91, 0, "CLIP"],
+    [152, 80, 0, 79, 0, "LATENT"],
+    [155, 82, 0, 80, 3, "LATENT"],
+    [163, 79, 0, 107, 0, "IMAGE"],
+    [168, 119, 0, 44, 3, "LATENT"],
+    [169, 46, 0, 120, 0, "MODEL"],
+    [175, 120, 0, 47, 0, "MODEL"],
+    [178, 68, 0, 80, 0, "MODEL"],
+    [179, 94, 0, 130, 0, "IMAGE"],
+    [180, 130, 0, 82, 0, "IMAGE"]
+  ]
 }
 "#;
+
+const STARTER_COMFY_EMOTION_WORKFLOW: &str = r#"{
+  "last_node_id": 210,
+  "last_link_id": 210,
+  "version": 0.4,
+  "nodes": [
+    {
+      "id": 46,
+      "type": "UNETLoader",
+      "mode": 0,
+      "inputs": [
+        { "name": "unet_name", "type": "COMBO", "widget": { "name": "unet_name" }, "link": null },
+        { "name": "weight_dtype", "type": "COMBO", "widget": { "name": "weight_dtype" }, "link": null }
+      ],
+      "outputs": [{ "name": "MODEL", "type": "MODEL", "links": [169] }],
+      "widgets_values": ["anima_aestheticV11.safetensors", "default"]
+    },
+    {
+      "id": 120,
+      "type": "LoraLoaderModelOnly",
+      "mode": 0,
+      "inputs": [
+        { "name": "model", "type": "MODEL", "link": 169 },
+        { "name": "lora_name", "type": "COMBO", "widget": { "name": "lora_name" }, "link": null },
+        { "name": "strength_model", "type": "FLOAT", "widget": { "name": "strength_model" }, "link": null }
+      ],
+      "outputs": [{ "name": "MODEL", "type": "MODEL", "links": [175] }],
+      "widgets_values": ["Anima\\anima-turbo-lora-v0.2.safetensors", 1.0]
+    },
+    {
+      "id": 47,
+      "type": "ModelSamplingAuraFlow",
+      "mode": 0,
+      "inputs": [
+        { "name": "model", "type": "MODEL", "link": 175 },
+        { "name": "shift", "type": "FLOAT", "widget": { "name": "shift" }, "link": null }
+      ],
+      "outputs": [{ "name": "MODEL", "type": "MODEL", "links": [40] }],
+      "widgets_values": [8]
+    },
+    {
+      "id": 39,
+      "type": "CLIPLoader",
+      "mode": 0,
+      "inputs": [
+        { "name": "clip_name", "type": "COMBO", "widget": { "name": "clip_name" }, "link": null },
+        { "name": "type", "type": "COMBO", "widget": { "name": "type" }, "link": null },
+        { "name": "device", "type": "COMBO", "widget": { "name": "device" }, "link": null }
+      ],
+      "outputs": [{ "name": "CLIP", "type": "CLIP", "links": [44, 114] }],
+      "widgets_values": ["qwen_3_06b_base.safetensors", "stable_diffusion", "default"]
+    },
+    {
+      "id": 40,
+      "type": "VAELoader",
+      "mode": 0,
+      "inputs": [
+        { "name": "vae_name", "type": "COMBO", "widget": { "name": "vae_name" }, "link": null }
+      ],
+      "outputs": [{ "name": "VAE", "type": "VAE", "links": [72, 204] }],
+      "widgets_values": ["qwen_image_vae.safetensors"]
+    },
+    {
+      "id": 200,
+      "type": "LoadImage",
+      "mode": 0,
+      "title": "앵커 이미지 로드",
+      "inputs": [
+        { "name": "image", "type": "COMBO", "widget": { "name": "image" }, "link": null }
+      ],
+      "outputs": [
+        { "name": "IMAGE", "type": "IMAGE", "links": [201] },
+        { "name": "MASK", "type": "MASK", "links": [] }
+      ],
+      "widgets_values": ["example.png"]
+    },
+    {
+      "id": 201,
+      "type": "ImageScale",
+      "mode": 0,
+      "inputs": [
+        { "name": "image", "type": "IMAGE", "link": 201 },
+        { "name": "upscale_method", "type": "COMBO", "widget": { "name": "upscale_method" }, "link": null },
+        { "name": "width", "type": "INT", "widget": { "name": "width" }, "link": null },
+        { "name": "height", "type": "INT", "widget": { "name": "height" }, "link": null },
+        { "name": "crop", "type": "COMBO", "widget": { "name": "crop" }, "link": null }
+      ],
+      "outputs": [{ "name": "IMAGE", "type": "IMAGE", "links": [202] }],
+      "widgets_values": ["lanczos", 832, 1216, "center"]
+    },
+    {
+      "id": 202,
+      "type": "VAEEncode",
+      "mode": 0,
+      "inputs": [
+        { "name": "pixels", "type": "IMAGE", "link": 202 },
+        { "name": "vae", "type": "VAE", "link": 204 }
+      ],
+      "outputs": [{ "name": "LATENT", "type": "LATENT", "links": [203] }],
+      "widgets_values": []
+    },
+    {
+      "id": 45,
+      "type": "CLIPTextEncode",
+      "mode": 0,
+      "title": "아니마 긍정 프롬프트",
+      "inputs": [
+        { "name": "clip", "type": "CLIP", "link": 44 },
+        { "name": "text", "type": "STRING", "widget": { "name": "text" }, "link": null }
+      ],
+      "outputs": [{ "name": "CONDITIONING", "type": "CONDITIONING", "links": [41] }],
+      "widgets_values": [""]
+    },
+    {
+      "id": 87,
+      "type": "CLIPTextEncode",
+      "mode": 0,
+      "title": "아니마 부정 프롬프트",
+      "inputs": [
+        { "name": "clip", "type": "CLIP", "link": 114 },
+        { "name": "text", "type": "STRING", "widget": { "name": "text" }, "link": null }
+      ],
+      "outputs": [{ "name": "CONDITIONING", "type": "CONDITIONING", "links": [116] }],
+      "widgets_values": ["worst quality, low quality, score_1, score_2, score_3, lowres, blurry, bad anatomy, bad hands, extra digits, fewer digits, watermark, signature, text, multiple views, multiple girls, nsfw"]
+    },
+    {
+      "id": 44,
+      "type": "KSampler",
+      "mode": 0,
+      "title": "Anima KSampler",
+      "inputs": [
+        { "name": "model", "type": "MODEL", "link": 40 },
+        { "name": "positive", "type": "CONDITIONING", "link": 41 },
+        { "name": "negative", "type": "CONDITIONING", "link": 116 },
+        { "name": "latent_image", "type": "LATENT", "link": 203 },
+        { "name": "seed", "type": "INT", "widget": { "name": "seed" }, "link": null },
+        { "name": "steps", "type": "INT", "widget": { "name": "steps" }, "link": null },
+        { "name": "cfg", "type": "FLOAT", "widget": { "name": "cfg" }, "link": null },
+        { "name": "sampler_name", "type": "COMBO", "widget": { "name": "sampler_name" }, "link": null },
+        { "name": "scheduler", "type": "COMBO", "widget": { "name": "scheduler" }, "link": null },
+        { "name": "denoise", "type": "FLOAT", "widget": { "name": "denoise" }, "link": null }
+      ],
+      "outputs": [{ "name": "LATENT", "type": "LATENT", "links": [73] }],
+      "widgets_values": [1001, "randomize", 8, 1.0, "gradient_estimation", "simple", 0.64]
+    },
+    {
+      "id": 63,
+      "type": "VAEDecode",
+      "mode": 0,
+      "inputs": [
+        { "name": "samples", "type": "LATENT", "link": 73 },
+        { "name": "vae", "type": "VAE", "link": 72 }
+      ],
+      "outputs": [{ "name": "IMAGE", "type": "IMAGE", "links": [132] }],
+      "widgets_values": []
+    },
+    {
+      "id": 95,
+      "type": "UpscaleModelLoader",
+      "mode": 0,
+      "inputs": [
+        { "name": "model_name", "type": "COMBO", "widget": { "name": "model_name" }, "link": null }
+      ],
+      "outputs": [{ "name": "UPSCALE_MODEL", "type": "UPSCALE_MODEL", "links": [131] }],
+      "widgets_values": ["2x-AnimeSharpV4_Fast_RCAN_PU.safetensors"]
+    },
+    {
+      "id": 94,
+      "type": "ImageUpscaleWithModel",
+      "mode": 0,
+      "inputs": [
+        { "name": "upscale_model", "type": "UPSCALE_MODEL", "link": 131 },
+        { "name": "image", "type": "IMAGE", "link": 132 }
+      ],
+      "outputs": [{ "name": "IMAGE", "type": "IMAGE", "links": [179] }],
+      "widgets_values": []
+    },
+    {
+      "id": 130,
+      "type": "ImageScaleToTotalPixels",
+      "mode": 0,
+      "inputs": [
+        { "name": "image", "type": "IMAGE", "link": 179 },
+        { "name": "upscale_method", "type": "COMBO", "widget": { "name": "upscale_method" }, "link": null },
+        { "name": "megapixels", "type": "FLOAT", "widget": { "name": "megapixels" }, "link": null },
+        { "name": "resolution_steps", "type": "INT", "widget": { "name": "resolution_steps" }, "link": null }
+      ],
+      "outputs": [{ "name": "IMAGE", "type": "IMAGE", "links": [180] }],
+      "widgets_values": ["lanczos", 1.35, 1]
+    },
+    {
+      "id": 67,
+      "type": "CheckpointLoaderSimple",
+      "mode": 0,
+      "inputs": [
+        { "name": "ckpt_name", "type": "COMBO", "widget": { "name": "ckpt_name" }, "link": null }
+      ],
+      "outputs": [
+        { "name": "MODEL", "type": "MODEL", "links": [78] },
+        { "name": "CLIP", "type": "CLIP", "links": [80, 136] },
+        { "name": "VAE", "type": "VAE", "links": [121, 134] }
+      ],
+      "widgets_values": ["rinFlanimeIllustrious_v30.safetensors"]
+    },
+    {
+      "id": 68,
+      "type": "LoraLoaderModelOnly",
+      "mode": 0,
+      "inputs": [
+        { "name": "model", "type": "MODEL", "link": 78 },
+        { "name": "lora_name", "type": "COMBO", "widget": { "name": "lora_name" }, "link": null },
+        { "name": "strength_model", "type": "FLOAT", "widget": { "name": "strength_model" }, "link": null }
+      ],
+      "outputs": [{ "name": "MODEL", "type": "MODEL", "links": [178] }],
+      "widgets_values": ["ILXL\\dmd2_sdxl_4step_lora.safetensors", 1.0]
+    },
+    {
+      "id": 91,
+      "type": "CLIPTextEncode",
+      "mode": 0,
+      "title": "IL 긍정 프롬프트",
+      "inputs": [
+        { "name": "clip", "type": "CLIP", "link": 136 },
+        { "name": "text", "type": "STRING", "widget": { "name": "text" }, "link": null }
+      ],
+      "outputs": [{ "name": "CONDITIONING", "type": "CONDITIONING", "links": [126] }],
+      "widgets_values": [""]
+    },
+    {
+      "id": 70,
+      "type": "CLIPTextEncode",
+      "mode": 0,
+      "title": "IL 부정 프롬프트",
+      "inputs": [
+        { "name": "clip", "type": "CLIP", "link": 80 },
+        { "name": "text", "type": "STRING", "widget": { "name": "text" }, "link": null }
+      ],
+      "outputs": [{ "name": "CONDITIONING", "type": "CONDITIONING", "links": [106] }],
+      "widgets_values": ["nsfw, worst quality, low quality, lowres, bad anatomy, bad hands, extra digits, fewer digits, blurry, watermark, signature, multiple views"]
+    },
+    {
+      "id": 82,
+      "type": "VAEEncode",
+      "mode": 0,
+      "inputs": [
+        { "name": "pixels", "type": "IMAGE", "link": 180 },
+        { "name": "vae", "type": "VAE", "link": 134 }
+      ],
+      "outputs": [{ "name": "LATENT", "type": "LATENT", "links": [155] }],
+      "widgets_values": []
+    },
+    {
+      "id": 80,
+      "type": "KSampler",
+      "mode": 0,
+      "title": "ILXL KSampler",
+      "inputs": [
+        { "name": "model", "type": "MODEL", "link": 178 },
+        { "name": "positive", "type": "CONDITIONING", "link": 126 },
+        { "name": "negative", "type": "CONDITIONING", "link": 106 },
+        { "name": "latent_image", "type": "LATENT", "link": 155 },
+        { "name": "seed", "type": "INT", "widget": { "name": "seed" }, "link": null },
+        { "name": "steps", "type": "INT", "widget": { "name": "steps" }, "link": null },
+        { "name": "cfg", "type": "FLOAT", "widget": { "name": "cfg" }, "link": null },
+        { "name": "sampler_name", "type": "COMBO", "widget": { "name": "sampler_name" }, "link": null },
+        { "name": "scheduler", "type": "COMBO", "widget": { "name": "scheduler" }, "link": null },
+        { "name": "denoise", "type": "FLOAT", "widget": { "name": "denoise" }, "link": null }
+      ],
+      "outputs": [{ "name": "LATENT", "type": "LATENT", "links": [152] }],
+      "widgets_values": [1002, "randomize", 4, 1.0, "lcm", "simple", 0.25]
+    },
+    {
+      "id": 79,
+      "type": "VAEDecode",
+      "mode": 0,
+      "inputs": [
+        { "name": "samples", "type": "LATENT", "link": 152 },
+        { "name": "vae", "type": "VAE", "link": 121 }
+      ],
+      "outputs": [{ "name": "IMAGE", "type": "IMAGE", "links": [163] }],
+      "widgets_values": []
+    },
+    {
+      "id": 107,
+      "type": "SaveImage",
+      "mode": 0,
+      "title": "IL로 다듬은 이미지 저장",
+      "inputs": [
+        { "name": "images", "type": "IMAGE", "link": 163 },
+        { "name": "filename_prefix", "type": "STRING", "widget": { "name": "filename_prefix" }, "link": null }
+      ],
+      "outputs": [],
+      "widgets_values": ["uibeni/emotion"]
+    }
+  ],
+  "links": [
+    [40, 47, 0, 44, 0, "MODEL"],
+    [41, 45, 0, 44, 1, "CONDITIONING"],
+    [44, 39, 0, 45, 0, "CLIP"],
+    [72, 40, 0, 63, 1, "VAE"],
+    [73, 44, 0, 63, 0, "LATENT"],
+    [78, 67, 0, 68, 0, "MODEL"],
+    [80, 67, 1, 70, 0, "CLIP"],
+    [106, 70, 0, 80, 2, "CONDITIONING"],
+    [114, 39, 0, 87, 0, "CLIP"],
+    [116, 87, 0, 44, 2, "CONDITIONING"],
+    [121, 67, 2, 79, 1, "VAE"],
+    [126, 91, 0, 80, 1, "CONDITIONING"],
+    [131, 95, 0, 94, 0, "UPSCALE_MODEL"],
+    [132, 63, 0, 94, 1, "IMAGE"],
+    [134, 67, 2, 82, 1, "VAE"],
+    [136, 67, 1, 91, 0, "CLIP"],
+    [152, 80, 0, 79, 0, "LATENT"],
+    [155, 82, 0, 80, 3, "LATENT"],
+    [163, 79, 0, 107, 0, "IMAGE"],
+    [169, 46, 0, 120, 0, "MODEL"],
+    [175, 120, 0, 47, 0, "MODEL"],
+    [178, 68, 0, 80, 0, "MODEL"],
+    [179, 94, 0, 130, 0, "IMAGE"],
+    [180, 130, 0, 82, 0, "IMAGE"],
+    [201, 200, 0, 201, 0, "IMAGE"],
+    [202, 201, 0, 202, 0, "IMAGE"],
+    [203, 202, 0, 44, 3, "LATENT"],
+    [204, 40, 0, 202, 1, "VAE"]
+  ]
+}
+"#;
+
+// YAML 1.2 Core Schema: only `true`/`false` are booleans, so unquoted `y: 0.5` or `id: no`/`on` stay strings.
+pub fn from_yaml_str<T: serde::de::DeserializeOwned>(raw: &str) -> Result<T> {
+    let options = serde_saphyr::options! {
+        strict_booleans: true,
+    };
+    Ok(serde_saphyr::from_str_with_options(raw, options)?)
+}
 
 pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {
@@ -116,6 +771,15 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 pub fn init_workspace(dir: &Path, name: &str) -> Result<PathBuf> {
+    init_workspace_with_options(dir, name, None, InitPreset::Hybrid)
+}
+
+pub fn init_workspace_with_options(
+    dir: &Path,
+    name: &str,
+    target_bot_dir: Option<&str>,
+    preset: InitPreset,
+) -> Result<PathBuf> {
     fs::create_dir_all(dir.join("profiles"))?;
     fs::create_dir_all(dir.join("workflows"))?;
     fs::create_dir_all(dir.join("refs"))?;
@@ -125,20 +789,115 @@ pub fn init_workspace(dir: &Path, name: &str) -> Result<PathBuf> {
     } else {
         name.trim()
     };
+    let target_dir = target_bot_dir
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("../works/bots/sample-bot");
+
+    let (default_profile, rules_yaml) = match preset {
+        InitPreset::ComfyAnimaIlxl => (
+            "profiles/comfy-emotion.yaml",
+            r#"rules:
+  - name: anchor-defaults
+    role: inline
+    profile: profiles/comfy-anchor.yaml
+    id_template: "Char_{{outfit.id}}_default"
+    matrix:
+      outfit: all
+    vars:
+      outfit_tags: "{{outfit.tags}}"
+      outfit_natural: "{{outfit.natural}}"
+      emotion_tags: "calm neutral expression, gentle gaze"
+      emotion_natural: "a calm neutral expression looking gently toward the viewer"
+
+  - name: derived-emotions
+    role: inline
+    profile: profiles/comfy-emotion.yaml
+    id_template: "Char_{{outfit.id}}_{{emotion.id}}"
+    matrix:
+      outfit: all
+      emotion:
+        exclude: [default]
+    vars:
+      outfit_tags: "{{outfit.tags}}"
+      outfit_natural: "{{outfit.natural}}"
+      emotion_tags: "{{emotion.tags}}"
+      emotion_natural: "{{emotion.natural}}"
+      anchor: "@winner(Char_{{outfit.id}}_default)"
+
+  - name: main-icon
+    role: icon
+    profile: profiles/comfy-emotion.yaml
+    id_template: "Char_Main_Icon"
+    vars:
+      outfit_tags: "navy blazer school uniform, upper body portrait"
+      outfit_natural: "close-up head-and-shoulders portrait in a navy blazer school uniform"
+      emotion_tags: "gentle smile, looking at viewer"
+      emotion_natural: "a warm gentle smile looking straight at the viewer"
+      anchor: "@winner(Char_School_default)"
+"#,
+        ),
+        InitPreset::NaiV5 => (
+            "profiles/nai-v5.yaml",
+            r#"rules:
+  - name: main-emotions
+    role: inline
+    id_template: "Char_{{outfit.id}}_{{emotion.id}}"
+    matrix:
+      outfit: all
+      emotion: all
+    vars:
+      outfit_tags: "{{outfit.tags}}"
+      outfit_natural: "{{outfit.natural}}"
+      emotion_tags: "{{emotion.tags}}"
+      emotion_natural: "{{emotion.natural}}"
+      anchor: "@winner(Char_{{outfit.id}}_default)"
+
+  - name: main-icon
+    role: icon
+    id_template: "Char_Main_Icon"
+    vars:
+      emotion_tags: "gentle smile, upper body portrait"
+"#,
+        ),
+        InitPreset::Hybrid | InitPreset::NaiV45 => (
+            "profiles/nai-v45-ref.yaml",
+            r#"rules:
+  - name: main-emotions
+    role: inline
+    id_template: "Char_{{outfit.id}}_{{emotion.id}}"
+    matrix:
+      outfit: all
+      emotion: all
+    vars:
+      outfit_tags: "{{outfit.tags}}"
+      outfit_natural: "{{outfit.natural}}"
+      emotion_tags: "{{emotion.tags}}"
+      emotion_natural: "{{emotion.natural}}"
+      anchor: "@winner(Char_{{outfit.id}}_default)"
+
+  - name: main-icon
+    role: icon
+    id_template: "Char_Main_Icon"
+    vars:
+      emotion_tags: "gentle smile, upper body portrait"
+"#,
+        ),
+    };
 
     let manifest_yaml = format!(
         r#"version: 1
 name: "{safe_name}"
-default_profile: profiles/nai-v45-ref.yaml
+default_profile: {default_profile}
 
 target:
-  uifumi_bot_dir: ../works/bots/sample-bot
+  uifumi_bot_dir: "{target_dir}"
   assets_subdir: assets/other/image
   icon_path: assets/icon/image/main.png
   format:
     kind: webp_lossy
-    quality: 88
-  max_dimension: 1216
+    quality: 86
+  max_dimension: 1280
 
 axes:
   outfit:
@@ -168,26 +927,7 @@ axes:
         tags: "deep blush, averting gaze, flustered"
         natural: "deeply blushing and averting her gaze in embarrassment"
 
-rules:
-  - name: main-emotions
-    role: inline
-    id_template: "Char_{{{{outfit.id}}}}_{{{{emotion.id}}}}"
-    matrix:
-      outfit: all
-      emotion: all
-    vars:
-      outfit_tags: "{{{{outfit.tags}}}}"
-      outfit_natural: "{{{{outfit.natural}}}}"
-      emotion_tags: "{{{{emotion.tags}}}}"
-      emotion_natural: "{{{{emotion.natural}}}}"
-      anchor: "@winner(Char_{{{{outfit.id}}}}_default)"
-
-  - name: main-icon
-    role: icon
-    id_template: "Char_Main_Icon"
-    vars:
-      emotion_tags: "gentle smile, upper body portrait"
-"#
+{rules_yaml}"#
     );
 
     let parsed = parse_manifest(&manifest_yaml)?;
@@ -199,8 +939,10 @@ rules:
     let starter_files = [
         ("profiles/nai-v45-ref.yaml", STARTER_NAI_V45_PROFILE),
         ("profiles/nai-v5.yaml", STARTER_NAI_V5_PROFILE),
-        ("profiles/comfy-anima-ilxl.yaml", STARTER_COMFY_PROFILE),
-        ("workflows/anima-ilxl-api.json", STARTER_COMFY_WORKFLOW),
+        ("profiles/comfy-anchor.yaml", STARTER_COMFY_ANCHOR_PROFILE),
+        ("profiles/comfy-emotion.yaml", STARTER_COMFY_EMOTION_PROFILE),
+        ("workflows/anima_ilxl_anchor.json", STARTER_COMFY_ANCHOR_WORKFLOW),
+        ("workflows/anima_ilxl_emotion.json", STARTER_COMFY_EMOTION_WORKFLOW),
     ];
     for (rel, content) in starter_files {
         let target = dir.join(rel);
@@ -233,8 +975,10 @@ mod tests {
         assert!(dir.path().join("refs").is_dir());
         assert!(dir.path().join("profiles/nai-v45-ref.yaml").is_file());
         assert!(dir.path().join("profiles/nai-v5.yaml").is_file());
-        assert!(dir.path().join("profiles/comfy-anima-ilxl.yaml").is_file());
-        assert!(dir.path().join("workflows/anima-ilxl-api.json").is_file());
+        assert!(dir.path().join("profiles/comfy-anchor.yaml").is_file());
+        assert!(dir.path().join("profiles/comfy-emotion.yaml").is_file());
+        assert!(dir.path().join("workflows/anima_ilxl_anchor.json").is_file());
+        assert!(dir.path().join("workflows/anima_ilxl_emotion.json").is_file());
 
         let manifest = load_manifest(dir.path()).unwrap();
         let plan = resolve_slot_plan(&manifest).unwrap();
@@ -244,6 +988,24 @@ mod tests {
 
         load_profile(dir.path(), "profiles/nai-v45-ref.yaml").unwrap();
         load_profile(dir.path(), "profiles/nai-v5.yaml").unwrap();
-        load_profile(dir.path(), "profiles/comfy-anima-ilxl.yaml").unwrap();
+        load_profile(dir.path(), "profiles/comfy-anchor.yaml").unwrap();
+        load_profile(dir.path(), "profiles/comfy-emotion.yaml").unwrap();
+
+        let comfy_dir = tempdir().unwrap();
+        init_workspace_with_options(
+            comfy_dir.path(),
+            "Comfy Pilot",
+            Some("../../works/bots/demo"),
+            InitPreset::ComfyAnimaIlxl,
+        )
+        .unwrap();
+        let comfy_manifest = load_manifest(comfy_dir.path()).unwrap();
+        assert_eq!(
+            comfy_manifest.default_profile.as_deref(),
+            Some("profiles/comfy-emotion.yaml")
+        );
+        let comfy_plan = resolve_slot_plan(&comfy_manifest).unwrap();
+        assert_eq!(comfy_plan.total_slots, 9);
+        assert_eq!(comfy_plan.anchor_slots, 2);
     }
 }

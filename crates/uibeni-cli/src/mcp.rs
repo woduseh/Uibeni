@@ -215,20 +215,52 @@ pub fn tool_definitions() -> Value {
         },
         {
             "name": "uibeni_review",
-            "description": "슬롯별 후보 현황 조회, REF+#1..#N 비교 컨택트 시트 WebP 합성, 가승인(staged)·폐기·리롤 예약을 수행합니다(locked 슬롯 보호).",
+            "description": "슬롯별 후보 현황 조회, 단건/다중 슬롯 메가 컨택트 시트 WebP 합성, 일괄 판정(decide: 가승인·크롭·폐기·리롤 1회 호출 처리)을 수행합니다(locked 슬롯 보호).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "workspace_dir": { "type": "string" },
-                    "action": { "type": "string", "enum": ["summary", "contact_sheet", "stage_pick", "reject", "reroll"] },
-                    "slot_id": { "type": "string" },
+                    "action": { "type": "string", "enum": ["summary", "contact_sheet", "stage_pick", "reject", "reroll", "decide"] },
+                    "slot_id": { "type": "string", "description": "단일 슬롯 ID (contact_sheet에서 생략 시 메가 시트 모드)" },
+                    "slot_ids": { "type": "array", "items": { "type": "string" }, "description": "메가 컨택트 시트 대상 슬롯 목록" },
+                    "slot_filter": { "type": "string", "description": "메가 컨택트 시트 대상 슬롯 부분 문자열 필터" },
+                    "max_slots_per_sheet": { "type": "integer", "minimum": 1, "maximum": 16, "description": "메가 시트 1장당 최대 슬롯 행 수(기본 8)" },
                     "candidate_id": { "type": "string", "description": "후보 ID 또는 컨택트 시트 배지(#1, #2...)" },
                     "candidate_ids": { "type": "array", "items": { "type": "string" } },
                     "include_rejected": { "type": "boolean" },
                     "samples_per_slot": { "type": "integer", "minimum": 1 },
                     "max_anlas": { "type": "integer", "minimum": 0 },
                     "wait_ms": { "type": "integer", "minimum": 0, "maximum": 120000 },
-                    "profile": { "type": "string" }
+                    "profile": { "type": "string" },
+                    "picks": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "description": "decide 전용: slot_id -> 후보 ID 또는 #배지 일괄 가승인 맵"
+                    },
+                    "crops": {
+                        "type": "object",
+                        "additionalProperties": {
+                            "type": "object",
+                            "properties": {
+                                "x": { "type": "number" },
+                                "y": { "type": "number" },
+                                "w": { "type": "number" },
+                                "h": { "type": "number" }
+                            },
+                            "required": ["x", "y", "w", "h"]
+                        },
+                        "description": "decide 전용: slot_id -> 정규화 크롭(0..1) 맵"
+                    },
+                    "rejects": {
+                        "type": "object",
+                        "additionalProperties": { "type": "array", "items": { "type": "string" } },
+                        "description": "decide 전용: slot_id -> 폐기할 후보 ID/#배지 배열 맵"
+                    },
+                    "reroll_slots": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "decide 전용: 일괄 리롤할 슬롯 ID 목록"
+                    }
                 },
                 "required": ["workspace_dir", "action"]
             }

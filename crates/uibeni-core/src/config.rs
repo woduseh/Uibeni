@@ -140,7 +140,7 @@ pub fn load_app_config_from(path: &Path) -> Result<AppConfig> {
         return Ok(AppConfig::default());
     }
     let raw = fs::read_to_string(path)?;
-    let mut cfg: AppConfig = serde_saphyr::from_str(&raw)?;
+    let mut cfg: AppConfig = crate::from_yaml_str(&raw)?;
     cfg.comfyui_url = validate_http_base_url(&cfg.comfyui_url)?;
     cfg.novelai_url = validate_http_base_url(&cfg.novelai_url)?;
     if let Some(ref env_name) = cfg.comfyui_auth_env {

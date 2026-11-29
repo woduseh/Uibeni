@@ -233,13 +233,7 @@ reference_images:
             workspace_dir: ws.to_string_lossy().to_string(),
             action: "contact_sheet".into(),
             slot_id: Some("Hina_default".into()),
-            candidate_id: None,
-            candidate_ids: None,
-            include_rejected: None,
-            samples_per_slot: None,
-            max_anlas: None,
-            wait_ms: None,
-            profile: None,
+            ..Default::default()
         },
         &runtime,
         &fast_worker_launcher(),
@@ -251,22 +245,46 @@ reference_images:
     let staged = handle_review(
         &ReviewRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            action: "stage_pick".into(),
-            slot_id: Some("Hina_default".into()),
-            candidate_id: Some("#1".into()),
-            candidate_ids: None,
-            include_rejected: None,
-            samples_per_slot: None,
-            max_anlas: None,
-            wait_ms: None,
-            profile: None,
+            action: "decide".into(),
+            picks: Some(std::collections::BTreeMap::from([(
+                "Hina_default".into(),
+                "#1".into(),
+            )])),
+            crops: Some(std::collections::BTreeMap::from([(
+                "Hina_default".into(),
+                uibeni_core::store::CropRect {
+                    x: 0.0,
+                    y: 0.05,
+                    w: 1.0,
+                    h: 0.8,
+                },
+            )])),
+            ..Default::default()
         },
         &runtime,
         &fast_worker_launcher(),
     )
     .unwrap();
+    assert_eq!(staged["staged_count"], json!(1));
+    assert_eq!(staged["cropped_count"], json!(1));
     assert_eq!(staged["promoted_waiting_jobs"], json!(1));
     assert_eq!(gen_hits.load(Ordering::SeqCst), 2);
+
+    let mega = handle_review(
+        &ReviewRequest {
+            workspace_dir: ws.to_string_lossy().to_string(),
+            action: "contact_sheet".into(),
+            max_slots_per_sheet: Some(4),
+            ..Default::default()
+        },
+        &runtime,
+        &fast_worker_launcher(),
+    )
+    .unwrap();
+    assert_eq!(mega["total_slots"], json!(2));
+    assert_eq!(mega["page_count"], json!(1));
+    let mega_path = mega["sheets"][0]["sheet_path"].as_str().unwrap();
+    assert!(fs::metadata(mega_path).unwrap().len() > 100);
 
     let payloads = captured_payloads.lock().unwrap();
     assert_eq!(payloads.len(), 2);

@@ -80,13 +80,42 @@ pub enum SlotRole {
     Reference,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AxisSelector {
     #[default]
     All,
     Include(Vec<String>),
     Exclude(Vec<String>),
+}
+
+impl<'de> Deserialize<'de> for AxisSelector {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Tagged {
+            All,
+            Include(Vec<String>),
+            Exclude(Vec<String>),
+        }
+
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Repr {
+            List(Vec<String>),
+            Tagged(Tagged),
+        }
+
+        match Repr::deserialize(deserializer)? {
+            Repr::List(items) => Ok(Self::Include(items)),
+            Repr::Tagged(Tagged::All) => Ok(Self::All),
+            Repr::Tagged(Tagged::Include(items)) => Ok(Self::Include(items)),
+            Repr::Tagged(Tagged::Exclude(items)) => Ok(Self::Exclude(items)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -139,7 +168,7 @@ pub fn load_manifest(workspace_dir: &Path) -> Result<StudioManifest> {
 }
 
 pub fn parse_manifest(yaml: &str) -> Result<StudioManifest> {
-    let manifest: StudioManifest = serde_saphyr::from_str(yaml)?;
+    let manifest: StudioManifest = crate::from_yaml_str(yaml)?;
     validate_manifest(&manifest)?;
     Ok(manifest)
 }
@@ -209,4 +238,56 @@ pub fn sanitize_workspace_rel_path(rel_path: &str) -> Result<String> {
         )));
     }
     Ok(parts.join("/"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::profile::{parse_profile_str, RenderProfile};
+
+    #[test]
+    fn yaml_12_strict_booleans_and_shorthand_axis_list() {
+        let manifest_yaml = r#"
+version: 1
+name: yaml12-test
+axes:
+  flag:
+    - id: on
+      fields: { label: "active" }
+    - id: no
+      fields: { label: "refusal" }
+    - id: off
+      fields: { label: "idle" }
+rules:
+  - id_template: "Char_{{flag.id}}"
+    matrix:
+      flag: [on, no]
+"#;
+        let manifest = parse_manifest(manifest_yaml).unwrap();
+        assert_eq!(manifest.axes["flag"].len(), 3);
+        assert_eq!(manifest.axes["flag"][0].id, "on");
+        assert_eq!(manifest.axes["flag"][1].id, "no");
+        assert_eq!(
+            manifest.rules[0].matrix["flag"],
+            AxisSelector::Include(vec!["on".into(), "no".into()])
+        );
+
+        let profile_yaml = r#"
+backend: novelai
+model: nai-diffusion-5-full
+base_caption: "1girl"
+characters:
+  - prompt: "girl, silver hair"
+    position:
+      x: 0.5
+      y: 0.5
+"#;
+        let profile = parse_profile_str(profile_yaml).unwrap();
+        let RenderProfile::Novelai(nai) = profile else {
+            panic!("expected novelai profile");
+        };
+        let pos = nai.characters[0].position.as_ref().unwrap();
+        assert_eq!(pos.x, 0.5);
+        assert_eq!(pos.y, 0.5);
+    }
 }

@@ -19,19 +19,20 @@ NovelAI(V4.5/V5)와 ComfyUI(Anima·Illustrious/ILXL 등)를 연계해 Uimori·Ui
 ## CLI 사용법
 
 ```powershell
-# 새 평문 에셋 공방 폴더 초기화 (스타터 프로필·워크플로 포함)
-.\target\debug\uibeni.exe init .\my-atelier --name "히나노 화실"
+# 새 평문 에셋 공방 폴더 초기화 (실전 프리셋: hybrid | nai-v45 | nai-v5 | comfy-anima-ilxl)
+.\target\release\uibeni.exe init .\my-atelier --name "히나노 화실" --target "..\works\bots\fujimiya-hinano" --preset hybrid
 
 # 매니페스트 정적 검증 및 슬롯·앵커 DAG·예상 비용 미리보기
-.\target\debug\uibeni.exe plan .\my-atelier
-.\target\debug\uibeni.exe plan .\my-atelier --json
+.\target\release\uibeni.exe plan .\my-atelier
+.\target\release\uibeni.exe plan .\my-atelier --json
 
 # NovelAI Persistent 토큰을 Windows 자격 증명 관리자(WinCred)에 안전 저장/조회
-"pst-..." | .\target\debug\uibeni.exe auth set-novelai-token --stdin
-.\target\debug\uibeni.exe auth status
+"pst-..." | .\target\release\uibeni.exe auth set-novelai-token --stdin
+.\target\release\uibeni.exe auth status
 
-# 사용자 최종 잠금(locked, 배지 #1 및 선택적 정규화 크롭 지원) 및 해제
+# 사용자 최종 잠금(단건 배지/크롭 또는 가승인 일괄 잠금) 및 해제
 .\target\release\uibeni.exe lock .\my-atelier Char_Home_default "#1" --crop 0.0,0.02,1.0,0.687
+.\target\release\uibeni.exe lock .\my-atelier --all-staged
 .\target\release\uibeni.exe unlock .\my-atelier Char_Home_default
 
 # MCP 도구를 CLI/스크립트에서 직접 호출 (--args - 로 stdin JSON 전달 가능)

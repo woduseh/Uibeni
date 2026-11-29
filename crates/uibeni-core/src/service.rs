@@ -11,7 +11,7 @@ use crate::{
         collect_effective_dependencies, estimate_slot_anlas, first_profile_static_ref_image,
         load_profile, resolve_comfyui_output_node, resolve_slot_profile_path, RenderProfile,
     },
-    sheet::build_contact_sheet,
+    sheet::{build_contact_sheet, build_mega_contact_sheets},
     store::{
         AtelierStore, CropRect, JobRecord, JobStatus, NewJobInput, QueueCounts, WorkerLeaseInfo,
     },
@@ -79,12 +79,18 @@ pub struct BatchRequest {
     pub acknowledge_discard: Option<bool>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReviewRequest {
     pub workspace_dir: String,
     pub action: String,
     #[serde(default)]
     pub slot_id: Option<String>,
+    #[serde(default)]
+    pub slot_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub slot_filter: Option<String>,
+    #[serde(default)]
+    pub max_slots_per_sheet: Option<usize>,
     #[serde(default)]
     pub candidate_id: Option<String>,
     #[serde(default)]
@@ -99,6 +105,14 @@ pub struct ReviewRequest {
     pub wait_ms: Option<u64>,
     #[serde(default)]
     pub profile: Option<String>,
+    #[serde(default)]
+    pub picks: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub crops: Option<BTreeMap<String, CropRect>>,
+    #[serde(default)]
+    pub rejects: Option<BTreeMap<String, Vec<String>>>,
+    #[serde(default)]
+    pub reroll_slots: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -687,13 +701,71 @@ pub fn handle_review(
             }))
         }
         "contact_sheet" => {
-            let slot_id = req.slot_id.as_deref().ok_or_else(|| {
-                UibeniError::Manifest("contact_sheet requires 'slot_id'".to_string())
-            })?;
+            let include_rejected = req.include_rejected.unwrap_or(false);
+            if let Some(slot_id) = req
+                .slot_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if req.slot_ids.as_ref().map(|v| v.is_empty()).unwrap_or(true) {
+                    let report = build_contact_sheet(ws, slot_id, include_rejected)?;
+                    return Ok(serde_json::to_value(report)?);
+                }
+            }
+
+            let target_ids: Vec<String> = if let Some(ref ids) = req.slot_ids {
+                if ids.is_empty() {
+                    return Err(UibeniError::Manifest(
+                        "slot_ids must not be empty when specified".to_string(),
+                    ));
+                }
+                ids.clone()
+            } else {
+                let manifest = load_manifest(ws)?;
+                let plan = resolve_slot_plan(&manifest)?;
+                let store = AtelierStore::open(ws)?;
+                let selections = store.list_selections()?;
+                let counts = store.candidate_counts_by_slot()?;
+                let needle = req
+                    .slot_filter
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
+
+                let mut unconfirmed = Vec::new();
+                let mut all_with_candidates = Vec::new();
+                for slot in &plan.slots {
+                    if let Some(ref f) = needle {
+                        if !slot.id.to_ascii_lowercase().contains(f) {
+                            continue;
+                        }
+                    }
+                    if counts.get(&slot.id).copied().unwrap_or(0) == 0 && !include_rejected {
+                        continue;
+                    }
+                    all_with_candidates.push(slot.id.clone());
+                    let is_locked = selections
+                        .get(&slot.id)
+                        .map(|s| matches!(s.state, SelectionState::Locked { .. }))
+                        .unwrap_or(false);
+                    if !is_locked {
+                        unconfirmed.push(slot.id.clone());
+                    }
+                }
+                if !unconfirmed.is_empty() {
+                    unconfirmed
+                } else {
+                    all_with_candidates
+                }
+            };
+
+            let max_per_sheet = req.max_slots_per_sheet.unwrap_or(8);
             let report =
-                build_contact_sheet(ws, slot_id, req.include_rejected.unwrap_or(false))?;
+                build_mega_contact_sheets(ws, &target_ids, include_rejected, max_per_sheet)?;
             Ok(serde_json::to_value(report)?)
         }
+        "decide" => handle_review_decide(ws, req, runtime, launcher),
         "stage_pick" => {
             let slot_id = req.slot_id.as_deref().ok_or_else(|| {
                 UibeniError::Manifest("stage_pick requires 'slot_id'".to_string())
@@ -768,9 +840,109 @@ pub fn handle_review(
             batch_enqueue(ws, &batch_req, runtime, launcher)
         }
         other => Err(UibeniError::Manifest(format!(
-            "unsupported uibeni_review action '{other}' (expected summary|contact_sheet|stage_pick|reject|reroll)"
+            "unsupported uibeni_review action '{other}' (expected summary|contact_sheet|stage_pick|reject|reroll|decide)"
         ))),
     }
+}
+
+fn handle_review_decide(
+    ws: &Path,
+    req: &ReviewRequest,
+    runtime: &RuntimeConfig,
+    launcher: &WorkerLauncher,
+) -> Result<Value> {
+    let mut store = AtelierStore::open(ws)?;
+    let mut rejected_count = 0usize;
+    let mut staged_count = 0usize;
+    let mut cropped_count = 0usize;
+    let mut promoted_waiting_jobs = 0usize;
+    let mut selections = BTreeMap::new();
+
+    if let Some(ref rejects) = req.rejects {
+        for (slot_id, raw_ids) in rejects {
+            if raw_ids.is_empty() {
+                continue;
+            }
+            let mut resolved = Vec::with_capacity(raw_ids.len());
+            for raw in raw_ids {
+                resolved.push(resolve_candidate_id_or_badge(&store, slot_id, raw)?);
+            }
+            rejected_count += store.reject_candidates(slot_id, &resolved, true)?;
+        }
+    }
+
+    if let Some(ref picks) = req.picks {
+        for (slot_id, raw_cid) in picks {
+            let resolved_cid = resolve_candidate_id_or_badge(&store, slot_id, raw_cid)?;
+            let (sel, promoted) = store.stage_pick(slot_id, &resolved_cid)?;
+            staged_count += 1;
+            promoted_waiting_jobs += promoted;
+            selections.insert(slot_id.clone(), sel);
+        }
+    }
+
+    if let Some(ref crops) = req.crops {
+        for (slot_id, rect) in crops {
+            let sel = store.set_slot_crop(slot_id, Some(rect.clone()), true)?;
+            cropped_count += 1;
+            selections.insert(slot_id.clone(), sel);
+        }
+    }
+
+    let reroll_list: Vec<String> = req
+        .reroll_slots
+        .as_deref()
+        .unwrap_or(&[])
+        .iter()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+
+    if !reroll_list.is_empty() {
+        for slot_id in &reroll_list {
+            store.clear_staged_for_reroll(slot_id)?;
+        }
+        drop(store);
+
+        let batch_req = BatchRequest {
+            workspace_dir: req.workspace_dir.clone(),
+            action: "enqueue".to_string(),
+            profile: req.profile.clone(),
+            slot_ids: Some(reroll_list),
+            samples_per_slot: Some(req.samples_per_slot.unwrap_or(1).max(1)),
+            max_anlas: Some(req.max_anlas.unwrap_or(0)),
+            max_images: Some(DEFAULT_MAX_IMAGES),
+            wait_ms: req.wait_ms,
+            batch_id: None,
+            acknowledge_discard: None,
+        };
+        let reroll_batch = batch_enqueue(ws, &batch_req, runtime, launcher)?;
+        return Ok(json!({
+            "staged_count": staged_count,
+            "cropped_count": cropped_count,
+            "rejected_count": rejected_count,
+            "promoted_waiting_jobs": promoted_waiting_jobs,
+            "worker_started": reroll_batch.get("worker_started").cloned().unwrap_or(json!(false)),
+            "reroll_batch": reroll_batch,
+            "selections": selections,
+        }));
+    }
+
+    let worker_started = if promoted_waiting_jobs > 0 && !store.is_paused()? {
+        launch_worker(ws, runtime, launcher)?
+    } else {
+        false
+    };
+
+    Ok(json!({
+        "staged_count": staged_count,
+        "cropped_count": cropped_count,
+        "rejected_count": rejected_count,
+        "promoted_waiting_jobs": promoted_waiting_jobs,
+        "worker_started": worker_started,
+        "reroll_batch": Value::Null,
+        "selections": selections,
+    }))
 }
 
 pub fn handle_export(req: &ExportRequest) -> Result<ExportReport> {

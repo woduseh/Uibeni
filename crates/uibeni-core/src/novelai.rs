@@ -326,10 +326,10 @@ pub fn encode_image_as_png(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(out.into_inner())
 }
 
-pub fn build_novelai_request(
+pub fn build_novelai_request<B: AsRef<[u8]>>(
     spec: &ResolvedNovelAiSpec,
     seed: u64,
-    normalized_reference_pngs: &[Vec<u8>],
+    normalized_reference_pngs: &[B],
     img2img_png: Option<&[u8]>,
 ) -> Value {
     let use_coords = !spec.characters.is_empty()

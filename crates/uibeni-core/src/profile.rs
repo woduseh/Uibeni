@@ -313,13 +313,13 @@ pub fn load_profile(workspace_dir: &Path, rel_path: &str) -> Result<RenderProfil
     let raw = fs::read_to_string(&full).map_err(|err| {
         UibeniError::Profile(format!("failed to read profile '{}': {err}", full.display()))
     })?;
-    let profile: RenderProfile = serde_saphyr::from_str(&raw)?;
+    let profile: RenderProfile = crate::from_yaml_str(&raw)?;
     validate_profile(workspace_dir, &profile)?;
     Ok(profile)
 }
 
 pub fn parse_profile_str(yaml: &str) -> Result<RenderProfile> {
-    let profile: RenderProfile = serde_saphyr::from_str(yaml)?;
+    let profile: RenderProfile = crate::from_yaml_str(yaml)?;
     validate_profile_structure(&profile)?;
     Ok(profile)
 }

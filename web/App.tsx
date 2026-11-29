@@ -20,6 +20,7 @@ import {
   getInitialWorkspace,
   isTauriRuntime,
   loadStudioSnapshot,
+  lockAllStaged,
   lockPick,
   pickAtelierFolder,
   rejectCandidate,
@@ -333,6 +334,42 @@ export function App() {
     },
     [tauriMode, snapshot.workspace_dir, refreshWorkspace],
   );
+
+  const handleLockAllStaged = useCallback(async () => {
+    if (snapshot.staged_slots === 0) return;
+    setBusy(true);
+    setErrorMessage(null);
+    try {
+      if (tauriMode) {
+        const res = await lockAllStaged(snapshot.workspace_dir);
+        await refreshWorkspace(snapshot.workspace_dir, true);
+        setStatusMessage(`가승인 ${res.locked_count}개 슬롯을 한 번에 최종 잠금(locked)했어요.`);
+      } else {
+        const count = snapshot.staged_slots;
+        setSnapshot((prev) =>
+          recalcSnapshot({
+            ...prev,
+            slots: prev.slots.map((s) =>
+              s.selection.state === 'staged'
+                ? {
+                    ...s,
+                    selection: {
+                      state: 'locked',
+                      candidate_id: s.selection.candidate_id,
+                    },
+                  }
+                : s,
+            ),
+          }),
+        );
+        setStatusMessage(`가승인 ${count}개 슬롯을 한 번에 최종 잠금(locked)했어요.`);
+      }
+    } catch (err) {
+      setErrorMessage(String(err));
+    } finally {
+      setBusy(false);
+    }
+  }, [tauriMode, snapshot.workspace_dir, snapshot.staged_slots, refreshWorkspace]);
 
   const handleUnlock = useCallback(
     async (slot: StudioSlotView) => {
@@ -780,17 +817,31 @@ export function App() {
           </button>
         </div>
 
-        <button
-          type="button"
-          className="btn-primary header-export-btn"
-          onClick={() => {
-            setExportReport(null);
-            setExportOpen(true);
-          }}
-        >
-          <Download size={16} />
-          <span>배포하기</span>
-        </button>
+        <div className="header-actions">
+          {snapshot.staged_slots > 0 && (
+            <button
+              type="button"
+              className="btn-secondary header-lock-all-btn"
+              disabled={busy}
+              onClick={() => void handleLockAllStaged()}
+              title="AI 가승인(staged) 상태인 모든 슬롯을 한 번에 최종 잠금(locked)합니다"
+            >
+              <Lock size={15} />
+              <span>가승인 전체 잠금 ({snapshot.staged_slots})</span>
+            </button>
+          )}
+          <button
+            type="button"
+            className="btn-primary header-export-btn"
+            onClick={() => {
+              setExportReport(null);
+              setExportOpen(true);
+            }}
+          >
+            <Download size={16} />
+            <span>배포하기</span>
+          </button>
+        </div>
       </header>
 
       <section className="toolbar-strip" aria-label="슬롯 필터 및 제어">

@@ -42,6 +42,9 @@ pub enum RpcRequest {
         slot_id: String,
         candidate_id: String,
     },
+    LockAllStaged {
+        workspace_dir: String,
+    },
     UnlockSlot {
         workspace_dir: String,
         slot_id: String,
@@ -60,6 +63,7 @@ impl RpcRequest {
             | Self::LoadStudioSnapshot { workspace_dir }
             | Self::StagePick { workspace_dir, .. }
             | Self::LockPick { workspace_dir, .. }
+            | Self::LockAllStaged { workspace_dir }
             | Self::UnlockSlot { workspace_dir, .. }
             | Self::SetCrop { workspace_dir, .. } => Some(workspace_dir.as_str()),
             Self::Batch(req) => Some(req.workspace_dir.as_str()),
@@ -141,6 +145,22 @@ pub fn dispatch_rpc(request: RpcRequest) -> Result<Value> {
             };
             Ok(json!({
                 "selection": selection,
+                "promoted_waiting_jobs": promoted,
+                "worker_started": worker_started,
+            }))
+        }
+        RpcRequest::LockAllStaged { workspace_dir } => {
+            let ws = Path::new(&workspace_dir);
+            let mut store = AtelierStore::open(ws)?;
+            let (selections, promoted) = store.lock_all_staged()?;
+            let worker_started = if promoted > 0 && !store.is_paused()? {
+                ensure_worker_spawned(ws).unwrap_or(false)
+            } else {
+                false
+            };
+            Ok(json!({
+                "locked_count": selections.len(),
+                "selections": selections,
                 "promoted_waiting_jobs": promoted,
                 "worker_started": worker_started,
             }))
@@ -252,7 +272,7 @@ mod tests {
         assert!(smile["ref_image_path"].as_str().unwrap().ends_with("cand_a.png"));
 
         dispatch_rpc(RpcRequest::UnlockSlot {
-            workspace_dir: ws_str,
+            workspace_dir: ws_str.clone(),
             slot_id: "Char_Home_default".into(),
         })
         .unwrap();
@@ -260,6 +280,18 @@ mod tests {
         assert!(matches!(
             store.get_selection("Char_Home_default").unwrap().state,
             crate::manifest::SelectionState::Staged { .. }
+        ));
+        drop(store);
+
+        let lock_all = dispatch_rpc(RpcRequest::LockAllStaged {
+            workspace_dir: ws_str,
+        })
+        .unwrap();
+        assert_eq!(lock_all["locked_count"], json!(1));
+        let store = AtelierStore::open(dir.path()).unwrap();
+        assert!(matches!(
+            store.get_selection("Char_Home_default").unwrap().state,
+            crate::manifest::SelectionState::Locked { .. }
         ));
     }
 }
