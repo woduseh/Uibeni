@@ -1,0 +1,10 @@
+target/
+node_modules/
+dist/
+.tmp/
+.tmp-*/
+*.log
+.DS_Store
+Thumbs.db
+src-tauri/gen/
+.uibeni/

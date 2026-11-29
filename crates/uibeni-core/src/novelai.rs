@@ -1,0 +1,586 @@
+use crate::{
+    error::{Result, UibeniError},
+    profile::{ResolvedNovelAiCharacter, ResolvedNovelAiSpec},
+};
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use image::{imageops::FilterType, DynamicImage, GenericImageView, ImageFormat, Rgb, RgbImage};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::{
+    io::{Cursor, Read},
+    time::Duration,
+};
+use ureq::{
+    tls::{RootCerts, TlsConfig, TlsProvider},
+    Agent,
+};
+
+const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_SUBSCRIPTION_BYTES: u64 = 512 * 1024;
+const NOVELAI_TIERS: [&str; 4] = ["Paper", "Tablet", "Scroll", "Opus"];
+
+// https://docs.novelai.net/en/image/multiplecharacters (2026-11-20): V4/V4.5 snap to a 5x5 grid.
+const V4_GRID: [f64; 5] = [0.1, 0.3, 0.5, 0.7, 0.9];
+
+// https://image.novelai.net/docs/doc.json (2026-11-20): director_reference_images must be
+// 1024x1536, 1536x1024, or 1472x1472 with black padding to fit.
+const NOVELAI_REFERENCE_CANVASES: [(u32, u32); 3] = [(1024, 1536), (1536, 1024), (1472, 1472)];
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NovelAiAnlasBalance {
+    pub subscription: u64,
+    pub purchased: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NovelAiV5Usage {
+    pub percent: f64,
+    pub seconds_until_next_percent: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct NovelAiAccountStatus {
+    pub tier: Option<String>,
+    pub active: bool,
+    pub anlas: Option<NovelAiAnlasBalance>,
+    pub usage: Option<NovelAiV5Usage>,
+}
+
+#[derive(Debug, Clone)]
+pub struct NovelAiImageOutput {
+    pub bytes: Vec<u8>,
+    pub ext: String,
+    pub width: u32,
+    pub height: u32,
+}
+
+pub struct NovelAiClient {
+    agent: Agent,
+    base_url: String,
+    token: String,
+}
+
+impl NovelAiClient {
+    pub fn new(base_url: String, token: String, timeout_ms: u64) -> Self {
+        let tls_config = TlsConfig::builder()
+            .provider(TlsProvider::NativeTls)
+            .root_certs(RootCerts::PlatformVerifier)
+            .build();
+        let config = Agent::config_builder()
+            .tls_config(tls_config)
+            .http_status_as_error(false)
+            .max_redirects(0)
+            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_global(Some(Duration::from_millis(timeout_ms.max(1_000))))
+            .build();
+        Self {
+            agent: config.into(),
+            base_url: base_url.trim_end_matches('/').to_string(),
+            token,
+        }
+    }
+
+    pub fn fetch_subscription(&self) -> Result<NovelAiAccountStatus> {
+        let url = format!("{}/user/subscription", self.base_url);
+        let resp = self
+            .agent
+            .get(&url)
+            .header("Authorization", &format!("Bearer {}", self.token))
+            .call()
+            .map_err(|err| UibeniError::Backend {
+                backend: "novelai",
+                code: "NOVELAI_UNREACHABLE".to_string(),
+                message: err.to_string(),
+                uncertain: false,
+            })?;
+
+        let status = resp.status().as_u16();
+        let body = resp
+            .into_body()
+            .with_config()
+            .limit(MAX_SUBSCRIPTION_BYTES)
+            .read_to_vec()
+            .map_err(|err| UibeniError::Backend {
+                backend: "novelai",
+                code: "NOVELAI_RESPONSE_INVALID".to_string(),
+                message: err.to_string(),
+                uncertain: false,
+            })?;
+
+        if !(200..300).contains(&status) {
+            return Err(http_rejection(status, &body, false));
+        }
+
+        let parsed: Value = serde_json::from_slice(&body).map_err(|err| UibeniError::Backend {
+            backend: "novelai",
+            code: "NOVELAI_RESPONSE_INVALID".to_string(),
+            message: err.to_string(),
+            uncertain: false,
+        })?;
+        parse_subscription_json(&parsed)
+    }
+
+    pub fn generate_image<F>(&self, payload: &Value, before_send: F) -> Result<NovelAiImageOutput>
+    where
+        F: FnOnce() -> Result<()>,
+    {
+        let url = format!("{}/ai/generate-image", self.base_url);
+        let json_bytes = serde_json::to_vec(payload)?;
+
+        before_send()?;
+
+        let resp = self
+            .agent
+            .post(&url)
+            .header("Authorization", &format!("Bearer {}", self.token))
+            .header("Content-Type", "application/json")
+            .send(&json_bytes)
+            .map_err(|err| {
+                let preconnect = matches!(
+                    err,
+                    ureq::Error::HostNotFound | ureq::Error::ConnectionFailed
+                );
+                UibeniError::Backend {
+                    backend: "novelai",
+                    code: if preconnect {
+                        "NOVELAI_UNREACHABLE".to_string()
+                    } else {
+                        "NOVELAI_RESULT_UNCERTAIN".to_string()
+                    },
+                    message: err.to_string(),
+                    uncertain: !preconnect,
+                }
+            })?;
+
+        let status = resp.status().as_u16();
+        let body = resp
+            .into_body()
+            .with_config()
+            .limit(MAX_RESPONSE_BYTES)
+            .read_to_vec()
+            .map_err(|err| UibeniError::Backend {
+                backend: "novelai",
+                code: "NOVELAI_RESULT_UNCERTAIN".to_string(),
+                message: err.to_string(),
+                uncertain: true,
+            })?;
+
+        if !(200..300).contains(&status) {
+            return Err(http_rejection(status, &body, status >= 500));
+        }
+
+        unpack_novelai_image_response(&body)
+    }
+}
+
+fn http_rejection(status: u16, body: &[u8], uncertain: bool) -> UibeniError {
+    let code = match status {
+        401 | 403 => "NOVELAI_UNAUTHORIZED",
+        402 => "NOVELAI_ANLAS_INSUFFICIENT",
+        429 => "NOVELAI_BUSY",
+        s if s >= 500 => "NOVELAI_RESULT_UNCERTAIN",
+        _ => "NOVELAI_REQUEST_REJECTED",
+    };
+    let detail = serde_json::from_slice::<Value>(body)
+        .ok()
+        .and_then(|v| v.get("message").and_then(Value::as_str).map(String::from))
+        .unwrap_or_else(|| format!("HTTP {status}"));
+    UibeniError::Backend {
+        backend: "novelai",
+        code: code.to_string(),
+        message: detail.chars().take(300).collect(),
+        uncertain,
+    }
+}
+
+pub fn parse_subscription_json(body: &Value) -> Result<NovelAiAccountStatus> {
+    let Some(obj) = body.as_object() else {
+        return Err(UibeniError::Backend {
+            backend: "novelai",
+            code: "NOVELAI_RESPONSE_INVALID".to_string(),
+            message: "subscription payload is not an object".to_string(),
+            uncertain: false,
+        });
+    };
+    let tier = obj
+        .get("tier")
+        .and_then(Value::as_u64)
+        .and_then(|idx| NOVELAI_TIERS.get(idx as usize))
+        .map(|s| (*s).to_string());
+    let active = obj.get("active").and_then(Value::as_bool).unwrap_or(false);
+
+    let anlas = obj.get("trainingStepsLeft").and_then(Value::as_object).and_then(|ts| {
+        let fixed = ts.get("fixedTrainingStepsLeft").and_then(Value::as_u64);
+        let purchased = ts.get("purchasedTrainingSteps").and_then(Value::as_u64);
+        if fixed.is_none() && purchased.is_none() {
+            None
+        } else {
+            Some(NovelAiAnlasBalance {
+                subscription: fixed.unwrap_or(0),
+                purchased: purchased.unwrap_or(0),
+            })
+        }
+    });
+
+    let usage = obj.get("usage").and_then(Value::as_object).and_then(|u| {
+        let pct = u.get("percent").and_then(Value::as_f64)?;
+        let is_neg = u.get("isNegative").and_then(Value::as_bool).unwrap_or(false);
+        let secs = u.get("timeUntilNextPercent").and_then(Value::as_u64).unwrap_or(0);
+        Some(NovelAiV5Usage {
+            percent: if is_neg { -pct.abs() } else { pct },
+            seconds_until_next_percent: secs,
+        })
+    });
+
+    Ok(NovelAiAccountStatus {
+        tier,
+        active,
+        anlas,
+        usage,
+    })
+}
+
+fn snap_center(model: &str, value: f64) -> f64 {
+    if model.starts_with("nai-diffusion-5") {
+        (value.clamp(0.1, 0.9) * 100.0).round() / 100.0
+    } else {
+        V4_GRID
+            .iter()
+            .copied()
+            .min_by(|a, b| (a - value).abs().total_cmp(&(b - value).abs()))
+            .unwrap_or(0.5)
+    }
+}
+
+fn build_char_captions(
+    model: &str,
+    characters: &[ResolvedNovelAiCharacter],
+    is_negative: bool,
+) -> Vec<Value> {
+    characters
+        .iter()
+        .map(|ch| {
+            let (x, y) = match &ch.position {
+                Some(pos) => (snap_center(model, pos.x), snap_center(model, pos.y)),
+                None => (0.5, 0.5),
+            };
+            json!({
+                "char_caption": if is_negative { &ch.negative_prompt } else { &ch.prompt },
+                "centers": [{ "x": x, "y": y }],
+            })
+        })
+        .collect()
+}
+
+pub fn normalize_nai_reference_canvas(bytes: &[u8]) -> Result<Vec<u8>> {
+    let img = image::load_from_memory(bytes)
+        .map_err(|err| UibeniError::Codec(format!("failed to decode reference image: {err}")))?;
+    let (src_w, src_h) = img.dimensions();
+    if src_w == 0 || src_h == 0 {
+        return Err(UibeniError::Codec("reference image has zero dimensions".to_string()));
+    }
+    let ratio = f64::from(src_w) / f64::from(src_h);
+    let (canvas_w, canvas_h) = NOVELAI_REFERENCE_CANVASES
+        .iter()
+        .copied()
+        .min_by(|&(w1, h1), &(w2, h2)| {
+            let d1 = ((f64::from(w1) / f64::from(h1)) / ratio).ln().abs();
+            let d2 = ((f64::from(w2) / f64::from(h2)) / ratio).ln().abs();
+            d1.total_cmp(&d2)
+        })
+        .unwrap_or((1024, 1536));
+
+    let scale = (f64::from(canvas_w) / f64::from(src_w)).min(f64::from(canvas_h) / f64::from(src_h));
+    let target_w = ((f64::from(src_w) * scale).round() as u32).clamp(1, canvas_w);
+    let target_h = ((f64::from(src_h) * scale).round() as u32).clamp(1, canvas_h);
+    let resized = img.resize_exact(target_w, target_h, FilterType::Lanczos3).to_rgba8();
+
+    let mut canvas = RgbImage::from_pixel(canvas_w, canvas_h, Rgb([0, 0, 0]));
+    let offset_x = (canvas_w - target_w) / 2;
+    let offset_y = (canvas_h - target_h) / 2;
+
+    for y in 0..target_h {
+        for x in 0..target_w {
+            let px = resized.get_pixel(x, y).0;
+            let a = u16::from(px[3]);
+            let r = ((u16::from(px[0]) * a) / 255) as u8;
+            let g = ((u16::from(px[1]) * a) / 255) as u8;
+            let b = ((u16::from(px[2]) * a) / 255) as u8;
+            canvas.put_pixel(offset_x + x, offset_y + y, Rgb([r, g, b]));
+        }
+    }
+
+    let mut out = Cursor::new(Vec::new());
+    DynamicImage::ImageRgb8(canvas)
+        .write_to(&mut out, ImageFormat::Png)
+        .map_err(|err| UibeniError::Codec(format!("failed to encode reference PNG: {err}")))?;
+    Ok(out.into_inner())
+}
+
+pub fn encode_image_as_png(bytes: &[u8]) -> Result<Vec<u8>> {
+    let img = image::load_from_memory(bytes)
+        .map_err(|err| UibeniError::Codec(format!("failed to decode img2img source: {err}")))?;
+    let mut out = Cursor::new(Vec::new());
+    img.write_to(&mut out, ImageFormat::Png)
+        .map_err(|err| UibeniError::Codec(format!("failed to encode img2img PNG: {err}")))?;
+    Ok(out.into_inner())
+}
+
+pub fn build_novelai_request(
+    spec: &ResolvedNovelAiSpec,
+    seed: u64,
+    normalized_reference_pngs: &[Vec<u8>],
+    img2img_png: Option<&[u8]>,
+) -> Value {
+    let use_coords = !spec.characters.is_empty()
+        && spec.characters.iter().all(|c| c.position.is_some());
+    let mut params = serde_json::Map::new();
+    params.insert("params_version".into(), json!(3));
+    params.insert("width".into(), json!(spec.width));
+    params.insert("height".into(), json!(spec.height));
+    params.insert("scale".into(), json!(spec.scale));
+    params.insert("sampler".into(), json!(spec.sampler));
+    params.insert("steps".into(), json!(spec.steps));
+    params.insert("seed".into(), json!(seed));
+    params.insert("n_samples".into(), json!(1));
+    params.insert("ucPreset".into(), json!(0));
+    params.insert("qualityToggle".into(), json!(true));
+    params.insert("noise_schedule".into(), json!(spec.noise_schedule));
+    params.insert("cfg_rescale".into(), json!(spec.cfg_rescale));
+    params.insert("dynamic_thresholding".into(), json!(false));
+    params.insert("legacy".into(), json!(false));
+    params.insert("add_original_image".into(), json!(false));
+    params.insert("prefer_brownian".into(), json!(true));
+    params.insert("deliberate_euler_ancestral_bug".into(), json!(false));
+    params.insert("negative_prompt".into(), json!(spec.negative_prompt));
+    params.insert(
+        "v4_prompt".into(),
+        json!({
+            "caption": {
+                "base_caption": spec.base_caption,
+                "char_captions": build_char_captions(&spec.model, &spec.characters, false),
+            },
+            "use_coords": use_coords,
+            "use_order": true,
+        }),
+    );
+    params.insert(
+        "v4_negative_prompt".into(),
+        json!({
+            "caption": {
+                "base_caption": spec.negative_prompt,
+                "char_captions": build_char_captions(&spec.model, &spec.characters, true),
+            },
+            "legacy_uc": false,
+        }),
+    );
+
+    let action = if let (Some(i2i_spec), Some(png_bytes)) = (&spec.img2img, img2img_png) {
+        params.insert("image".into(), json!(B64.encode(png_bytes)));
+        params.insert("strength".into(), json!(i2i_spec.strength));
+        params.insert("noise".into(), json!(i2i_spec.noise));
+        params.insert("extra_noise_seed".into(), json!(seed));
+        "img2img"
+    } else {
+        "generate"
+    };
+
+    if !normalized_reference_pngs.is_empty() {
+        let images_b64: Vec<String> = normalized_reference_pngs
+            .iter()
+            .map(|b| B64.encode(b))
+            .collect();
+        let descs: Vec<Value> = spec
+            .references
+            .iter()
+            .take(normalized_reference_pngs.len())
+            .map(|r| {
+                json!({
+                    "caption": {
+                        "base_caption": r.description,
+                        "char_captions": [],
+                    },
+                    "legacy_uc": false,
+                })
+            })
+            .collect();
+        let info_extracted: Vec<f64> = spec
+            .references
+            .iter()
+            .take(normalized_reference_pngs.len())
+            .map(|r| r.information_extracted)
+            .collect();
+        let strengths: Vec<f64> = spec
+            .references
+            .iter()
+            .take(normalized_reference_pngs.len())
+            .map(|r| r.strength)
+            .collect();
+        let secondary: Vec<f64> = spec
+            .references
+            .iter()
+            .take(normalized_reference_pngs.len())
+            .map(|r| r.secondary_strength)
+            .collect();
+
+        params.insert("director_reference_images".into(), json!(images_b64));
+        params.insert("director_reference_descriptions".into(), json!(descs));
+        params.insert(
+            "director_reference_information_extracted".into(),
+            json!(info_extracted),
+        );
+        params.insert("director_reference_strength_values".into(), json!(strengths));
+        params.insert(
+            "director_reference_secondary_strength_values".into(),
+            json!(secondary),
+        );
+    }
+
+    json!({
+        "input": spec.base_caption,
+        "model": spec.model,
+        "action": action,
+        "parameters": Value::Object(params),
+    })
+}
+
+pub fn detect_image_ext(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        return Some("png");
+    }
+    if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return Some("webp");
+    }
+    if bytes.len() >= 3 && bytes[0] == 0xFF && bytes[1] == 0xD8 && bytes[2] == 0xFF {
+        return Some("jpg");
+    }
+    None
+}
+
+pub fn unpack_novelai_image_response(bytes: &[u8]) -> Result<NovelAiImageOutput> {
+    if let Some(ext) = detect_image_ext(bytes) {
+        let img = image::load_from_memory(bytes).map_err(|err| UibeniError::Backend {
+            backend: "novelai",
+            code: "NOVELAI_IMAGE_INVALID".to_string(),
+            message: err.to_string(),
+            uncertain: false,
+        })?;
+        let (width, height) = img.dimensions();
+        return Ok(NovelAiImageOutput {
+            bytes: bytes.to_vec(),
+            ext: ext.to_string(),
+            width,
+            height,
+        });
+    }
+
+    let cursor = Cursor::new(bytes);
+    let mut archive = zip::ZipArchive::new(cursor).map_err(|err| UibeniError::Backend {
+        backend: "novelai",
+        code: "NOVELAI_RESPONSE_INVALID".to_string(),
+        message: format!("expected image or zip archive: {err}"),
+        uncertain: false,
+    })?;
+
+    let mut names: Vec<String> = (0..archive.len())
+        .filter_map(|idx| archive.by_index(idx).ok().map(|f| f.name().to_string()))
+        .filter(|name| {
+            let lower = name.to_ascii_lowercase();
+            lower.ends_with(".png")
+                || lower.ends_with(".webp")
+                || lower.ends_with(".jpg")
+                || lower.ends_with(".jpeg")
+        })
+        .collect();
+    names.sort();
+
+    for name in names {
+        let mut entry = archive.by_name(&name).map_err(|err| UibeniError::Backend {
+            backend: "novelai",
+            code: "NOVELAI_RESPONSE_INVALID".to_string(),
+            message: err.to_string(),
+            uncertain: false,
+        })?;
+        let mut image_bytes = Vec::new();
+        entry.read_to_end(&mut image_bytes)?;
+        if let Some(ext) = detect_image_ext(&image_bytes) {
+            if let Ok(img) = image::load_from_memory(&image_bytes) {
+                let (width, height) = img.dimensions();
+                return Ok(NovelAiImageOutput {
+                    bytes: image_bytes,
+                    ext: ext.to_string(),
+                    width,
+                    height,
+                });
+            }
+        }
+    }
+
+    Err(UibeniError::Backend {
+        backend: "novelai",
+        code: "NOVELAI_IMAGE_INVALID".to_string(),
+        message: "zip archive contained no valid image".to_string(),
+        uncertain: false,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use image::Rgba;
+
+    fn make_png(w: u32, h: u32) -> Vec<u8> {
+        let img = image::RgbaImage::from_pixel(w, h, Rgba([120, 180, 220, 255]));
+        let mut out = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(img)
+            .write_to(&mut out, ImageFormat::Png)
+            .unwrap();
+        out.into_inner()
+    }
+
+    #[test]
+    fn normalizes_reference_images_to_official_novelai_canvases() {
+        let portrait = normalize_nai_reference_canvas(&make_png(400, 600)).unwrap();
+        assert_eq!(image::load_from_memory(&portrait).unwrap().dimensions(), (1024, 1536));
+
+        let landscape = normalize_nai_reference_canvas(&make_png(800, 500)).unwrap();
+        assert_eq!(image::load_from_memory(&landscape).unwrap().dimensions(), (1536, 1024));
+
+        let square = normalize_nai_reference_canvas(&make_png(512, 512)).unwrap();
+        assert_eq!(image::load_from_memory(&square).unwrap().dimensions(), (1472, 1472));
+    }
+
+    #[test]
+    fn parses_subscription_payload() {
+        let parsed = parse_subscription_json(&json!({
+            "tier": 3,
+            "active": true,
+            "trainingStepsLeft": {
+                "fixedTrainingStepsLeft": 10000,
+                "purchasedTrainingSteps": 250
+            },
+            "usage": {
+                "percent": 12.5,
+                "isNegative": false,
+                "timeUntilNextPercent": 420
+            }
+        }))
+        .unwrap();
+        assert_eq!(parsed.tier.as_deref(), Some("Opus"));
+        assert!(parsed.active);
+        assert_eq!(
+            parsed.anlas,
+            Some(NovelAiAnlasBalance {
+                subscription: 10000,
+                purchased: 250
+            })
+        );
+        assert_eq!(
+            parsed.usage,
+            Some(NovelAiV5Usage {
+                percent: 12.5,
+                seconds_until_next_percent: 420
+            })
+        );
+    }
+}

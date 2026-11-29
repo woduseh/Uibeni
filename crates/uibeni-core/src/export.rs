@@ -1,0 +1,493 @@
+use crate::{
+    error::{Result, UibeniError},
+    manifest::{
+        load_manifest, sanitize_workspace_rel_path, ExportFormat, SelectionState, SlotRole,
+    },
+    planner::resolve_slot_plan,
+    store::{AtelierStore, CropRect},
+    write_atomic,
+};
+use image::{imageops::FilterType, DynamicImage, GenericImageView, ImageFormat};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    io::Cursor,
+    path::{Path, PathBuf},
+};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExportOptions {
+    #[serde(default)]
+    pub include_staged: bool,
+    #[serde(default)]
+    pub dry_run: bool,
+    #[serde(default)]
+    pub slot_ids: Option<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportedAssetItem {
+    pub slot_id: String,
+    pub role: SlotRole,
+    pub selection_state: String,
+    pub candidate_id: String,
+    pub output_rel_path: String,
+    pub asset_stem: String,
+    pub format: String,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CatalogInlineAsset {
+    pub slot_id: String,
+    pub asset_stem: String,
+    pub output_rel_path: String,
+    pub img_tag: String,
+    pub vars: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SlotCatalog {
+    pub workspace_name: String,
+    pub inline_assets: Vec<CatalogInlineAsset>,
+    pub icon_asset: Option<String>,
+    pub missing_slots: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExportReport {
+    pub dry_run: bool,
+    pub include_staged: bool,
+    pub target_bot_dir: String,
+    pub exported_count: usize,
+    pub skipped_empty_count: usize,
+    pub skipped_staged_count: usize,
+    pub items: Vec<ExportedAssetItem>,
+    pub catalog: SlotCatalog,
+}
+
+pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result<ExportReport> {
+    let manifest = load_manifest(workspace_dir)?;
+    let target = manifest.target.as_ref().ok_or_else(|| {
+        UibeniError::Export("uibeni.yaml has no 'target' section configured".to_string())
+    })?;
+    let target_bot_dir = resolve_target_dir(workspace_dir, &target.uifumi_bot_dir);
+    let plan = resolve_slot_plan(&manifest)?;
+
+    let store = AtelierStore::open(workspace_dir)?;
+    let selections = store.list_selections()?;
+    let slot_filter: Option<BTreeSet<&str>> = options
+        .slot_ids
+        .as_ref()
+        .map(|ids| ids.iter().map(String::as_str).collect());
+
+    let mut items = Vec::new();
+    let mut inline_assets = Vec::new();
+    let mut icon_asset = None;
+    let mut missing_slots = Vec::new();
+    let mut skipped_empty_count = 0usize;
+    let mut skipped_staged_count = 0usize;
+
+    for slot in &plan.slots {
+        if let Some(ref filter) = slot_filter {
+            if !filter.contains(slot.id.as_str()) {
+                continue;
+            }
+        }
+
+        let norm_output = validate_export_output_path(&slot.output_rel_path)?;
+        let sel_rec = selections.get(&slot.id);
+        let (sel_label, candidate_id, crop) = match sel_rec.map(|s| &s.state) {
+            Some(SelectionState::Locked { candidate_id }) => {
+                ("locked", candidate_id.clone(), sel_rec.and_then(|s| s.crop.clone()))
+            }
+            Some(SelectionState::Staged { candidate_id }) if options.include_staged => {
+                ("staged", candidate_id.clone(), sel_rec.and_then(|s| s.crop.clone()))
+            }
+            Some(SelectionState::Staged { .. }) => {
+                skipped_staged_count += 1;
+                missing_slots.push(slot.id.clone());
+                continue;
+            }
+            _ => {
+                skipped_empty_count += 1;
+                missing_slots.push(slot.id.clone());
+                continue;
+            }
+        };
+
+        let cand = store.get_candidate(&candidate_id)?.ok_or_else(|| {
+            UibeniError::NotFound(format!(
+                "selected candidate '{candidate_id}' for slot '{}' not found",
+                slot.id
+            ))
+        })?;
+        let src_path = store.runtime_dir().join(&cand.file_rel_path);
+        let raw_bytes = fs::read(&src_path).map_err(|err| {
+            UibeniError::Export(format!(
+                "failed to read candidate '{}': {err}",
+                src_path.display()
+            ))
+        })?;
+
+        let (encoded_bytes, out_w, out_h, fmt_label) = process_and_encode_image(
+            &raw_bytes,
+            crop.as_ref(),
+            target.max_dimension,
+            &norm_output,
+            &target.format,
+        )?;
+
+        if !options.dry_run {
+            let dest_path = target_bot_dir.join(norm_output.replace('/', std::path::MAIN_SEPARATOR_STR));
+            write_atomic(&dest_path, &encoded_bytes)?;
+        }
+
+        let asset_stem = Path::new(&norm_output)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or(&slot.id)
+            .to_string();
+
+        match slot.role {
+            SlotRole::Inline => {
+                inline_assets.push(CatalogInlineAsset {
+                    slot_id: slot.id.clone(),
+                    asset_stem: asset_stem.clone(),
+                    output_rel_path: norm_output.clone(),
+                    img_tag: format!("<img src=\"{asset_stem}\">"),
+                    vars: slot.vars.clone(),
+                });
+            }
+            SlotRole::Icon => {
+                icon_asset = Some(norm_output.clone());
+            }
+            SlotRole::Reference => {}
+        }
+
+        items.push(ExportedAssetItem {
+            slot_id: slot.id.clone(),
+            role: slot.role,
+            selection_state: sel_label.to_string(),
+            candidate_id,
+            output_rel_path: norm_output,
+            asset_stem,
+            format: fmt_label,
+            width: out_w,
+            height: out_h,
+            bytes: encoded_bytes.len(),
+        });
+    }
+
+    Ok(ExportReport {
+        dry_run: options.dry_run,
+        include_staged: options.include_staged,
+        target_bot_dir: target_bot_dir.to_string_lossy().to_string(),
+        exported_count: items.len(),
+        skipped_empty_count,
+        skipped_staged_count,
+        items,
+        catalog: SlotCatalog {
+            workspace_name: manifest.name,
+            inline_assets,
+            icon_asset,
+            missing_slots,
+        },
+    })
+}
+
+fn resolve_target_dir(workspace_dir: &Path, raw: &str) -> PathBuf {
+    let p = PathBuf::from(raw.trim());
+    if p.is_absolute() {
+        p
+    } else {
+        workspace_dir.join(p)
+    }
+}
+
+fn validate_export_output_path(output_rel_path: &str) -> Result<String> {
+    let norm = sanitize_workspace_rel_path(output_rel_path)?;
+    if !norm.starts_with("assets/") && !norm.starts_with("refs/") {
+        return Err(UibeniError::Export(format!(
+            "refusing to write outside assets/ or refs/: '{norm}'"
+        )));
+    }
+    let lower = norm.to_ascii_lowercase();
+    if !(lower.ends_with(".webp") || lower.ends_with(".png")) {
+        return Err(UibeniError::Export(format!(
+            "unsupported export output extension for '{norm}' (expected .webp or .png)"
+        )));
+    }
+    Ok(norm)
+}
+
+pub fn process_and_encode_image(
+    raw_bytes: &[u8],
+    crop: Option<&CropRect>,
+    max_dimension: Option<u32>,
+    output_rel_path: &str,
+    default_format: &ExportFormat,
+) -> Result<(Vec<u8>, u32, u32, String)> {
+    let mut img = image::load_from_memory(raw_bytes)
+        .map_err(|err| UibeniError::Codec(format!("failed to decode image for export: {err}")))?;
+
+    if let Some(rect) = crop {
+        rect.validate()?;
+        let (w, h) = img.dimensions();
+        let x = ((rect.x * f64::from(w)).floor() as u32).min(w.saturating_sub(1));
+        let y = ((rect.y * f64::from(h)).floor() as u32).min(h.saturating_sub(1));
+        let cw = ((rect.w * f64::from(w)).round() as u32).clamp(1, w.saturating_sub(x));
+        let ch = ((rect.h * f64::from(h)).round() as u32).clamp(1, h.saturating_sub(y));
+        img = img.crop_imm(x, y, cw, ch);
+    }
+
+    if let Some(max_dim) = max_dimension {
+        let (w, h) = img.dimensions();
+        if max_dim > 0 && (w > max_dim || h > max_dim) {
+            img = img.resize(max_dim, max_dim, FilterType::Lanczos3);
+        }
+    }
+
+    let rgba = img.to_rgba8();
+    let (out_w, out_h) = rgba.dimensions();
+    let has_alpha = rgba.pixels().any(|p| p.0[3] < 255);
+
+    let lower = output_rel_path.to_ascii_lowercase();
+    if lower.ends_with(".png") {
+        let clean_img = if has_alpha {
+            DynamicImage::ImageRgba8(rgba)
+        } else {
+            DynamicImage::ImageRgb8(DynamicImage::ImageRgba8(rgba).to_rgb8())
+        };
+        let mut buf = Cursor::new(Vec::new());
+        clean_img
+            .write_to(&mut buf, ImageFormat::Png)
+            .map_err(|err| UibeniError::Codec(format!("PNG encode failed: {err}")))?;
+        return Ok((buf.into_inner(), out_w, out_h, "png".to_string()));
+    }
+
+    let (lossless, quality, label) = match default_format {
+        ExportFormat::WebpLossless => (true, 75.0f32, "webp_lossless".to_string()),
+        ExportFormat::WebpLossy { quality } => (
+            false,
+            f32::from(*quality),
+            format!("webp_lossy(q={quality})"),
+        ),
+        ExportFormat::Png => (false, 88.0f32, "webp_lossy(q=88)".to_string()),
+    };
+
+    let encoded = if has_alpha || lossless {
+        let encoder = webp::Encoder::from_rgba(rgba.as_raw(), out_w, out_h);
+        encoder
+            .encode_simple(lossless, quality)
+            .map_err(|err| UibeniError::Codec(format!("WebP encode failed: {err:?}")))?
+    } else {
+        let rgb = DynamicImage::ImageRgba8(rgba).to_rgb8();
+        let encoder = webp::Encoder::from_rgb(rgb.as_raw(), out_w, out_h);
+        encoder
+            .encode_simple(false, quality)
+            .map_err(|err| UibeniError::Codec(format!("WebP encode failed: {err:?}")))?
+    };
+
+    Ok((encoded.to_vec(), out_w, out_h, label))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        comfyui::sha256_hex,
+        store::{now_epoch_ms, CandidateRecord},
+    };
+    use image::Rgba;
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    fn png_with_secret_text_chunk(w: u32, h: u32, alpha: u8, secret: &str) -> Vec<u8> {
+        let img = image::RgbaImage::from_fn(w, h, |x, y| {
+            let a = if x < w / 2 && y < h / 2 { alpha } else { 255 };
+            Rgba([40, 120, 200, a])
+        });
+        let mut base = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(img)
+            .write_to(&mut base, ImageFormat::Png)
+            .unwrap();
+        let mut png = base.into_inner();
+
+        let iend_pos = png.len() - 12;
+        let payload = format!("Comment\0{secret}").into_bytes();
+        let mut chunk = Vec::new();
+        chunk.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        chunk.extend_from_slice(b"tEXt");
+        chunk.extend_from_slice(&payload);
+        let crc = crc32_ieee(&chunk[4..]);
+        chunk.extend_from_slice(&crc.to_be_bytes());
+
+        let mut out = Vec::with_capacity(png.len() + chunk.len());
+        out.extend_from_slice(&png[..iend_pos]);
+        out.extend_from_slice(&chunk);
+        out.extend_from_slice(&png[iend_pos..]);
+        png = out;
+        png
+    }
+
+    fn crc32_ieee(data: &[u8]) -> u32 {
+        let mut crc = 0xFFFF_FFFFu32;
+        for &b in data {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                if (crc & 1) != 0 {
+                    crc = (crc >> 1) ^ 0xEDB8_8320;
+                } else {
+                    crc >>= 1;
+                }
+            }
+        }
+        !crc
+    }
+
+    #[test]
+    fn export_crops_resizes_strips_metadata_and_preserves_alpha() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("atelier");
+        let bot = dir.path().join("bot");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&bot).unwrap();
+
+        let manifest_yaml = format!(
+            r#"
+version: 1
+name: codec-test
+target:
+  uifumi_bot_dir: "{}"
+  assets_subdir: assets/other/image
+  icon_path: assets/icon/image/main.png
+  format:
+    kind: webp_lossy
+    quality: 85
+  max_dimension: 64
+rules:
+  - id_template: "Hero_smile"
+    role: inline
+    vars:
+      emotion: "smile"
+  - id_template: "Hero_icon"
+    role: icon
+"#,
+            bot.to_string_lossy().replace('\\', "/")
+        );
+        fs::write(ws.join("uibeni.yaml"), manifest_yaml).unwrap();
+
+        let mut store = AtelierStore::open(&ws).unwrap();
+        let secret = "SECRET_PROMPT_METADATA_DO_NOT_LEAK_991";
+        let raw_png = png_with_secret_text_chunk(200, 100, 64, secret);
+        assert!(raw_png.windows(secret.len()).any(|w| w == secret.as_bytes()));
+
+        let inline_rel = "candidates/Hero_smile/cand_1.png";
+        let icon_rel = "candidates/Hero_icon/cand_2.png";
+        write_atomic(&store.runtime_dir().join(inline_rel), &raw_png).unwrap();
+        write_atomic(&store.runtime_dir().join(icon_rel), &raw_png).unwrap();
+
+        store
+            .insert_candidate_standalone(&CandidateRecord {
+                id: "cand_1".into(),
+                slot_id: "Hero_smile".into(),
+                job_id: None,
+                backend: "novelai".into(),
+                profile_path: "profiles/nai.yaml".into(),
+                file_rel_path: inline_rel.into(),
+                sha256: sha256_hex(&raw_png),
+                width: 200,
+                height: 100,
+                seed: 1,
+                rejected: false,
+                meta: json!({}),
+                created_at: now_epoch_ms(),
+            })
+            .unwrap();
+        store
+            .insert_candidate_standalone(&CandidateRecord {
+                id: "cand_2".into(),
+                slot_id: "Hero_icon".into(),
+                job_id: None,
+                backend: "novelai".into(),
+                profile_path: "profiles/nai.yaml".into(),
+                file_rel_path: icon_rel.into(),
+                sha256: sha256_hex(&raw_png),
+                width: 200,
+                height: 100,
+                seed: 2,
+                rejected: false,
+                meta: json!({}),
+                created_at: now_epoch_ms(),
+            })
+            .unwrap();
+
+        store.lock_pick("Hero_smile", "cand_1").unwrap();
+        store
+            .set_slot_crop(
+                "Hero_smile",
+                Some(CropRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 0.5,
+                    h: 1.0,
+                }),
+                false,
+            )
+            .unwrap();
+        store.stage_pick("Hero_icon", "cand_2").unwrap();
+
+        let locked_only = export_workspace(&ws, &ExportOptions::default()).unwrap();
+        assert_eq!(locked_only.exported_count, 1);
+        assert_eq!(locked_only.skipped_staged_count, 1);
+
+        let all_report = export_workspace(
+            &ws,
+            &ExportOptions {
+                include_staged: true,
+                dry_run: false,
+                slot_ids: None,
+            },
+        )
+        .unwrap();
+        assert_eq!(all_report.exported_count, 2);
+        assert_eq!(all_report.catalog.inline_assets.len(), 1);
+        assert_eq!(
+            all_report.catalog.inline_assets[0].img_tag,
+            "<img src=\"Hero_smile\">"
+        );
+        assert_eq!(
+            all_report.catalog.icon_asset.as_deref(),
+            Some("assets/icon/image/main.png")
+        );
+
+        let webp_bytes = fs::read(bot.join("assets/other/image/Hero_smile.webp")).unwrap();
+        assert_eq!(&webp_bytes[0..4], b"RIFF");
+        assert_eq!(&webp_bytes[8..12], b"WEBP");
+        assert!(!webp_bytes.windows(secret.len()).any(|w| w == secret.as_bytes()));
+        let decoded_webp = image::load_from_memory(&webp_bytes).unwrap().to_rgba8();
+        assert_eq!(decoded_webp.dimensions(), (64, 64));
+        assert!(decoded_webp.get_pixel(2, 2).0[3] < 200);
+
+        let png_bytes = fs::read(bot.join("assets/icon/image/main.png")).unwrap();
+        assert_eq!(&png_bytes[0..8], b"\x89PNG\r\n\x1a\n");
+        assert!(!png_bytes.windows(secret.len()).any(|w| w == secret.as_bytes()));
+
+        let (lossless_bytes, lw, lh, _) = process_and_encode_image(
+            &raw_png,
+            None,
+            Some(64),
+            "assets/other/image/Hero_smile.webp",
+            &ExportFormat::WebpLossless,
+        )
+        .unwrap();
+        assert_eq!((lw, lh), (64, 32));
+        assert!(!lossless_bytes.windows(secret.len()).any(|w| w == secret.as_bytes()));
+        let decoded_ll = image::load_from_memory(&lossless_bytes).unwrap().to_rgba8();
+        assert_eq!(decoded_ll.get_pixel(2, 2).0[3], 64);
+    }
+}

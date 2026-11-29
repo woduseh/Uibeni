@@ -1,0 +1,531 @@
+use crate::{
+    error::{Result, UibeniError},
+    manifest::{
+        validate_identifier, validate_manifest, AxisItem, AxisSelector, ExportFormat,
+        SelectionState, SlotRole, SlotRule, StudioManifest,
+    },
+};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedSlot {
+    pub id: String,
+    pub role: SlotRole,
+    #[serde(default)]
+    pub profile: Option<String>,
+    pub output_rel_path: String,
+    pub vars: BTreeMap<String, String>,
+    pub depends_on: Vec<String>,
+    pub depth: usize,
+    pub is_anchor: bool,
+    #[serde(default)]
+    pub selection: SelectionState,
+    #[serde(default)]
+    pub candidate_count: usize,
+    #[serde(default)]
+    pub estimated_anlas: u32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotPlanSummary {
+    pub workspace_name: String,
+    pub default_profile: Option<String>,
+    pub total_slots: usize,
+    pub anchor_slots: usize,
+    pub max_depth: usize,
+    #[serde(default)]
+    pub incomplete_slots: usize,
+    #[serde(default)]
+    pub staged_slots: usize,
+    #[serde(default)]
+    pub locked_slots: usize,
+    #[serde(default)]
+    pub estimated_anlas_total: u32,
+    pub slots: Vec<ResolvedSlot>,
+}
+
+pub fn resolve_slot_plan(manifest: &StudioManifest) -> Result<SlotPlanSummary> {
+    validate_manifest(manifest)?;
+
+    for (axis_name, items) in &manifest.axes {
+        validate_identifier(axis_name)?;
+        let mut seen = BTreeSet::new();
+        for item in items {
+            validate_identifier(&item.id)?;
+            if !seen.insert(item.id.as_str()) {
+                return Err(UibeniError::Manifest(format!(
+                    "duplicate item '{}' in axis '{}'",
+                    item.id, axis_name
+                )));
+            }
+        }
+    }
+
+    let mut slots_by_id: BTreeMap<String, ResolvedSlot> = BTreeMap::new();
+
+    for rule in &manifest.rules {
+        let combinations = expand_rule_combinations(manifest, rule)?;
+        for combo in combinations {
+            let slot_id = render_template(&rule.id_template, &combo)?;
+            validate_identifier(&slot_id)?;
+            if slots_by_id.contains_key(&slot_id) {
+                return Err(UibeniError::DuplicateSlot(slot_id));
+            }
+
+            let output_rel_path = resolve_output_path(manifest, rule, &slot_id, &combo)?;
+            let mut vars = BTreeMap::new();
+            let mut deps = BTreeSet::new();
+
+            for (key, raw_template) in &rule.vars {
+                let rendered = render_template(raw_template, &combo)?;
+                let mut winners = extract_winner_refs(&rendered);
+                let mut cleaned = rendered.clone();
+
+                for target_id in winners.drain(..) {
+                    if target_id == slot_id {
+                        let self_token = format!("@winner({target_id})");
+                        cleaned = cleaned.replace(&self_token, "").trim().to_string();
+                    } else {
+                        validate_identifier(&target_id)?;
+                        deps.insert(target_id);
+                    }
+                }
+
+                if !cleaned.is_empty() {
+                    vars.insert(key.clone(), cleaned);
+                }
+            }
+
+            let slot_profile = rule
+                .profile
+                .clone()
+                .or_else(|| manifest.default_profile.clone());
+
+            slots_by_id.insert(
+                slot_id.clone(),
+                ResolvedSlot {
+                    id: slot_id,
+                    role: rule.role,
+                    profile: slot_profile,
+                    output_rel_path,
+                    vars,
+                    depends_on: deps.into_iter().collect(),
+                    depth: 0,
+                    is_anchor: false,
+                    selection: SelectionState::Empty,
+                    candidate_count: 0,
+                    estimated_anlas: 0,
+                },
+            );
+        }
+    }
+
+    let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    let mut in_degree: BTreeMap<String, usize> = BTreeMap::new();
+    let mut referenced_anchors: BTreeSet<String> = BTreeSet::new();
+
+    for (slot_id, slot) in &slots_by_id {
+        in_degree.insert(slot_id.clone(), slot.depends_on.len());
+        for target in &slot.depends_on {
+            if !slots_by_id.contains_key(target) {
+                return Err(UibeniError::UnknownDependency {
+                    slot: slot_id.clone(),
+                    target: target.clone(),
+                });
+            }
+            referenced_anchors.insert(target.clone());
+            dependents
+                .entry(target.clone())
+                .or_default()
+                .push(slot_id.clone());
+        }
+    }
+
+    let mut queue: VecDeque<String> = in_degree
+        .iter()
+        .filter(|&(_, &deg)| deg == 0)
+        .map(|(id, _)| id.clone())
+        .collect();
+    let mut visited = 0usize;
+
+    while let Some(current_id) = queue.pop_front() {
+        visited += 1;
+        let current_depth = slots_by_id[&current_id].depth;
+        if let Some(children) = dependents.get(&current_id) {
+            for child_id in children {
+                if let Some(child) = slots_by_id.get_mut(child_id) {
+                    child.depth = child.depth.max(current_depth + 1);
+                }
+                if let Some(deg) = in_degree.get_mut(child_id) {
+                    *deg -= 1;
+                    if *deg == 0 {
+                        queue.push_back(child_id.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    if visited != slots_by_id.len() {
+        let cycle_nodes: Vec<String> = in_degree
+            .into_iter()
+            .filter(|&(_, deg)| deg > 0)
+            .map(|(id, _)| id)
+            .collect();
+        return Err(UibeniError::DependencyCycle(cycle_nodes.join(", ")));
+    }
+
+    for slot in slots_by_id.values_mut() {
+        slot.is_anchor = referenced_anchors.contains(&slot.id);
+    }
+
+    let mut slots: Vec<ResolvedSlot> = slots_by_id.into_values().collect();
+    slots.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.id.cmp(&b.id)));
+
+    let anchor_slots = slots.iter().filter(|slot| slot.is_anchor).count();
+    let max_depth = slots.iter().map(|slot| slot.depth).max().unwrap_or(0);
+
+    let total_slots = slots.len();
+    Ok(SlotPlanSummary {
+        workspace_name: manifest.name.clone(),
+        default_profile: manifest.default_profile.clone(),
+        total_slots,
+        anchor_slots,
+        max_depth,
+        incomplete_slots: total_slots,
+        staged_slots: 0,
+        locked_slots: 0,
+        estimated_anlas_total: 0,
+        slots,
+    })
+}
+
+fn expand_rule_combinations<'a>(
+    manifest: &'a StudioManifest,
+    rule: &SlotRule,
+) -> Result<Vec<BTreeMap<String, &'a AxisItem>>> {
+    let mut combos: Vec<BTreeMap<String, &'a AxisItem>> = vec![BTreeMap::new()];
+
+    for (axis_name, selector) in &rule.matrix {
+        let items = manifest
+            .axes
+            .get(axis_name)
+            .ok_or_else(|| UibeniError::MissingAxis(axis_name.clone()))?;
+        let selected = select_axis_items(axis_name, items, selector)?;
+        let mut next = Vec::with_capacity(combos.len() * selected.len());
+        for existing in &combos {
+            for item in &selected {
+                let mut merged = existing.clone();
+                merged.insert(axis_name.clone(), *item);
+                next.push(merged);
+            }
+        }
+        combos = next;
+    }
+
+    Ok(combos)
+}
+
+fn select_axis_items<'a>(
+    axis_name: &str,
+    items: &'a [AxisItem],
+    selector: &AxisSelector,
+) -> Result<Vec<&'a AxisItem>> {
+    match selector {
+        AxisSelector::All => Ok(items.iter().collect()),
+        AxisSelector::Include(wanted) => {
+            let mut result = Vec::with_capacity(wanted.len());
+            for id in wanted {
+                let found = items.iter().find(|item| &item.id == id).ok_or_else(|| {
+                    UibeniError::MissingAxisItem {
+                        axis: axis_name.to_string(),
+                        item: id.clone(),
+                    }
+                })?;
+                result.push(found);
+            }
+            Ok(result)
+        }
+        AxisSelector::Exclude(excluded) => {
+            for id in excluded {
+                if !items.iter().any(|item| &item.id == id) {
+                    return Err(UibeniError::MissingAxisItem {
+                        axis: axis_name.to_string(),
+                        item: id.clone(),
+                    });
+                }
+            }
+            let excluded_set: BTreeSet<&str> = excluded.iter().map(String::as_str).collect();
+            Ok(items
+                .iter()
+                .filter(|item| !excluded_set.contains(item.id.as_str()))
+                .collect())
+        }
+    }
+}
+
+fn resolve_output_path(
+    manifest: &StudioManifest,
+    rule: &SlotRule,
+    slot_id: &str,
+    combo: &BTreeMap<String, &AxisItem>,
+) -> Result<String> {
+    if let Some(template) = &rule.output_template {
+        return render_template(template, combo);
+    }
+    let format = manifest
+        .target
+        .as_ref()
+        .map(|target| &target.format)
+        .unwrap_or(&ExportFormat::WebpLossy { quality: 88 });
+    match rule.role {
+        SlotRole::Icon => Ok(manifest
+            .target
+            .as_ref()
+            .and_then(|target| target.icon_path.clone())
+            .unwrap_or_else(|| format!("assets/icon/image/{slot_id}.png"))),
+        SlotRole::Inline => {
+            let subdir = manifest
+                .target
+                .as_ref()
+                .map(|target| target.assets_subdir.trim_end_matches('/'))
+                .unwrap_or("assets/other/image");
+            Ok(format!("{subdir}/{slot_id}.{}", format.extension()))
+        }
+        SlotRole::Reference => Ok(format!("refs/{slot_id}.png")),
+    }
+}
+
+fn render_template(template: &str, combo: &BTreeMap<String, &AxisItem>) -> Result<String> {
+    let mut output = String::with_capacity(template.len());
+    let mut rest = template;
+
+    while let Some(start) = rest.find("{{") {
+        output.push_str(&rest[..start]);
+        let after_open = &rest[start + 2..];
+        let Some(end) = after_open.find("}}") else {
+            return Err(UibeniError::Manifest(format!(
+                "unclosed template placeholder in '{template}'"
+            )));
+        };
+        let expr = after_open[..end].trim();
+        let Some((axis_name, field_name)) = expr.split_once('.') else {
+            return Err(UibeniError::Manifest(format!(
+                "invalid template placeholder '{{{{{expr}}}}}' (expected axis.field)"
+            )));
+        };
+        let item = combo.get(axis_name).ok_or_else(|| {
+            UibeniError::Manifest(format!(
+                "template placeholder '{{{{{expr}}}}}' references axis '{axis_name}' not bound by rule"
+            ))
+        })?;
+        let value = if field_name == "id" {
+            item.id.as_str()
+        } else {
+            item.fields
+                .get(field_name)
+                .map(String::as_str)
+                .ok_or_else(|| {
+                    UibeniError::Manifest(format!(
+                        "axis '{axis_name}' item '{}' has no field '{field_name}'",
+                        item.id
+                    ))
+                })?
+        };
+        output.push_str(value);
+        rest = &after_open[end + 2..];
+    }
+
+    output.push_str(rest);
+    Ok(output)
+}
+
+pub(crate) fn extract_winner_refs(value: &str) -> Vec<String> {
+    let mut refs = Vec::new();
+    let mut rest = value;
+    while let Some(start) = rest.find("@winner(") {
+        let after = &rest[start + "@winner(".len()..];
+        if let Some(end) = after.find(')') {
+            let target = after[..end].trim();
+            if !target.is_empty() {
+                refs.push(target.to_string());
+            }
+            rest = &after[end + 1..];
+        } else {
+            break;
+        }
+    }
+    refs
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manifest::{parse_manifest, SelectionState};
+
+    #[test]
+    fn resolves_multi_rule_matrix_with_exception_and_anchors() {
+        let yaml = r#"
+version: 1
+name: fujimiya-hinano
+default_profile: profiles/nai-v45-ref.yaml
+target:
+  uifumi_bot_dir: ../works/bots/fujimiya-hinano
+  assets_subdir: assets/other/image
+  icon_path: assets/icon/image/main.png
+  format:
+    kind: webp_lossy
+    quality: 88
+axes:
+  outfit:
+    - id: Home
+      fields: { tags: "homewear" }
+    - id: School
+      fields: { tags: "school uniform" }
+    - id: Out
+      fields: { tags: "coat" }
+    - id: Sleep
+      fields: { tags: "pajamas" }
+    - id: Kitchen
+      fields: { tags: "apron" }
+  emotion:
+    - id: default
+      fields: { tags: "neutral" }
+    - id: smile
+      fields: { tags: "smile" }
+    - id: angry
+      fields: { tags: "angry" }
+    - id: sad
+      fields: { tags: "sad" }
+    - id: flustered
+      fields: { tags: "blush" }
+rules:
+  - name: main-emotions
+    role: inline
+    id_template: "Hinano_{{outfit.id}}_{{emotion.id}}"
+    matrix:
+      outfit:
+        include: [Home, School, Out, Sleep]
+      emotion: all
+    vars:
+      outfit_tags: "{{outfit.tags}}"
+      emotion_tags: "{{emotion.tags}}"
+      anchor: "@winner(Hinano_{{outfit.id}}_default)"
+  - name: kitchen-single
+    role: inline
+    id_template: "Hinano_Kitchen_default"
+    matrix:
+      outfit:
+        include: [Kitchen]
+      emotion:
+        include: [default]
+    vars:
+      outfit_tags: "{{outfit.tags}}"
+      emotion_tags: "{{emotion.tags}}"
+      anchor: "@winner(Hinano_Home_default)"
+  - name: bot-icon
+    role: icon
+    id_template: "Hinano_Main_Icon"
+    vars:
+      emotion_tags: "gentle smile"
+"#;
+
+        let manifest = parse_manifest(yaml).expect("manifest parses");
+        let plan = resolve_slot_plan(&manifest).expect("plan resolves");
+
+        assert_eq!(plan.total_slots, 22);
+        assert_eq!(plan.anchor_slots, 4);
+        assert_eq!(plan.max_depth, 1);
+
+        let home_default = plan
+            .slots
+            .iter()
+            .find(|s| s.id == "Hinano_Home_default")
+            .unwrap();
+        assert_eq!(home_default.depth, 0);
+        assert!(home_default.is_anchor);
+        assert!(home_default.depends_on.is_empty());
+        assert!(!home_default.vars.contains_key("anchor"));
+
+        let home_angry = plan
+            .slots
+            .iter()
+            .find(|s| s.id == "Hinano_Home_angry")
+            .unwrap();
+        assert_eq!(home_angry.depth, 1);
+        assert_eq!(home_angry.depends_on, vec!["Hinano_Home_default"]);
+        assert_eq!(
+            home_angry.output_rel_path,
+            "assets/other/image/Hinano_Home_angry.webp"
+        );
+
+        let kitchen = plan
+            .slots
+            .iter()
+            .find(|s| s.id == "Hinano_Kitchen_default")
+            .unwrap();
+        assert_eq!(kitchen.depth, 1);
+        assert_eq!(kitchen.depends_on, vec!["Hinano_Home_default"]);
+
+        let icon = plan
+            .slots
+            .iter()
+            .find(|s| s.id == "Hinano_Main_Icon")
+            .unwrap();
+        assert_eq!(icon.output_rel_path, "assets/icon/image/main.png");
+    }
+
+    #[test]
+    fn rejects_unknown_winner_dependency() {
+        let yaml = r#"
+version: 1
+name: ghost-check
+rules:
+  - id_template: "Char_angry"
+    vars:
+      anchor: "@winner(Ghost_slot)"
+"#;
+        let manifest = parse_manifest(yaml).unwrap();
+        let err = resolve_slot_plan(&manifest).unwrap_err();
+        assert!(matches!(
+            err,
+            UibeniError::UnknownDependency { ref slot, ref target }
+                if slot == "Char_angry" && target == "Ghost_slot"
+        ));
+    }
+
+    #[test]
+    fn rejects_dependency_cycle() {
+        let yaml = r#"
+version: 1
+name: cycle-check
+rules:
+  - id_template: "Slot_A"
+    vars:
+      anchor: "@winner(Slot_B)"
+  - id_template: "Slot_B"
+    vars:
+      anchor: "@winner(Slot_A)"
+"#;
+        let manifest = parse_manifest(yaml).unwrap();
+        let err = resolve_slot_plan(&manifest).unwrap_err();
+        assert!(matches!(err, UibeniError::DependencyCycle(_)));
+    }
+
+    #[test]
+    fn locked_selection_blocks_agent_overwrite() {
+        let empty = SelectionState::Empty;
+        let staged = SelectionState::Staged {
+            candidate_id: "cand-1".to_string(),
+        };
+        let locked = SelectionState::Locked {
+            candidate_id: "cand-2".to_string(),
+        };
+
+        assert!(empty.can_agent_update());
+        assert!(staged.can_agent_update());
+        assert!(!locked.can_agent_update());
+        assert_eq!(locked.candidate_id(), Some("cand-2"));
+    }
+}

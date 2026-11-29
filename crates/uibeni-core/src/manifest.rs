@@ -1,0 +1,212 @@
+use crate::error::{Result, UibeniError};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, fs, path::Path};
+
+pub const MANIFEST_FILENAME: &str = "uibeni.yaml";
+pub const MANIFEST_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StudioManifest {
+    #[serde(default = "default_version")]
+    pub version: u32,
+    pub name: String,
+    #[serde(default)]
+    pub default_profile: Option<String>,
+    #[serde(default)]
+    pub target: Option<ExportTarget>,
+    #[serde(default)]
+    pub axes: BTreeMap<String, Vec<AxisItem>>,
+    #[serde(default)]
+    pub rules: Vec<SlotRule>,
+}
+
+fn default_version() -> u32 {
+    MANIFEST_VERSION
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportTarget {
+    pub uifumi_bot_dir: String,
+    #[serde(default = "default_assets_subdir")]
+    pub assets_subdir: String,
+    #[serde(default)]
+    pub icon_path: Option<String>,
+    #[serde(default)]
+    pub format: ExportFormat,
+    #[serde(default)]
+    pub max_dimension: Option<u32>,
+}
+
+fn default_assets_subdir() -> String {
+    "assets/other/image".to_string()
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum ExportFormat {
+    WebpLossy { quality: u8 },
+    WebpLossless,
+    Png,
+}
+
+impl Default for ExportFormat {
+    fn default() -> Self {
+        Self::WebpLossy { quality: 88 }
+    }
+}
+
+impl ExportFormat {
+    pub fn extension(&self) -> &'static str {
+        match self {
+            Self::WebpLossy { .. } | Self::WebpLossless => "webp",
+            Self::Png => "png",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AxisItem {
+    pub id: String,
+    #[serde(default)]
+    pub fields: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SlotRole {
+    #[default]
+    Inline,
+    Icon,
+    Reference,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AxisSelector {
+    #[default]
+    All,
+    Include(Vec<String>),
+    Exclude(Vec<String>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotRule {
+    #[serde(default)]
+    pub name: Option<String>,
+    #[serde(default)]
+    pub role: SlotRole,
+    #[serde(default)]
+    pub profile: Option<String>,
+    pub id_template: String,
+    #[serde(default)]
+    pub output_template: Option<String>,
+    #[serde(default)]
+    pub matrix: BTreeMap<String, AxisSelector>,
+    #[serde(default)]
+    pub vars: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum SelectionState {
+    #[default]
+    Empty,
+    Staged { candidate_id: String },
+    Locked { candidate_id: String },
+}
+
+impl SelectionState {
+    pub fn can_agent_update(&self) -> bool {
+        !matches!(self, Self::Locked { .. })
+    }
+
+    pub fn candidate_id(&self) -> Option<&str> {
+        match self {
+            Self::Empty => None,
+            Self::Staged { candidate_id } | Self::Locked { candidate_id } => {
+                Some(candidate_id.as_str())
+            }
+        }
+    }
+}
+
+pub fn load_manifest(workspace_dir: &Path) -> Result<StudioManifest> {
+    let path = workspace_dir.join(MANIFEST_FILENAME);
+    let raw = fs::read_to_string(&path).map_err(|err| {
+        UibeniError::Manifest(format!("failed to read {}: {err}", path.display()))
+    })?;
+    parse_manifest(&raw)
+}
+
+pub fn parse_manifest(yaml: &str) -> Result<StudioManifest> {
+    let manifest: StudioManifest = serde_saphyr::from_str(yaml)?;
+    validate_manifest(&manifest)?;
+    Ok(manifest)
+}
+
+pub fn validate_manifest(manifest: &StudioManifest) -> Result<()> {
+    if manifest.version != MANIFEST_VERSION {
+        return Err(UibeniError::Manifest(format!(
+            "unsupported manifest version {} (expected {})",
+            manifest.version, MANIFEST_VERSION
+        )));
+    }
+    if manifest.name.trim().is_empty() {
+        return Err(UibeniError::Manifest(
+            "manifest name must not be empty".to_string(),
+        ));
+    }
+    if let Some(target) = &manifest.target {
+        if let ExportFormat::WebpLossy { quality } = target.format {
+            if !(1..=100).contains(&quality) {
+                return Err(UibeniError::Manifest(format!(
+                    "webp_lossy quality must be 1..=100, got {quality}"
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_identifier(value: &str) -> Result<()> {
+    let valid = !value.is_empty()
+        && value.len() <= 96
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
+    if !valid || value.starts_with('.') {
+        return Err(UibeniError::InvalidIdentifier(value.to_string()));
+    }
+    Ok(())
+}
+
+pub fn sanitize_workspace_rel_path(rel_path: &str) -> Result<String> {
+    let normalized = rel_path.trim().replace('\\', "/");
+    if normalized.is_empty()
+        || normalized.starts_with('/')
+        || normalized.contains(':')
+        || normalized.contains('\0')
+    {
+        return Err(UibeniError::Manifest(format!(
+            "invalid relative path '{rel_path}'"
+        )));
+    }
+    let mut parts = Vec::new();
+    for segment in normalized.split('/') {
+        if segment.is_empty() || segment == "." {
+            continue;
+        }
+        if segment == ".." {
+            return Err(UibeniError::Manifest(format!(
+                "path traversal not allowed in '{rel_path}'"
+            )));
+        }
+        parts.push(segment);
+    }
+    if parts.is_empty() {
+        return Err(UibeniError::Manifest(format!(
+            "invalid relative path '{rel_path}'"
+        )));
+    }
+    Ok(parts.join("/"))
+}
