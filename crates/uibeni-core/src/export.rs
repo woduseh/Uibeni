@@ -55,6 +55,10 @@ pub struct SlotCatalog {
     pub inline_assets: Vec<CatalogInlineAsset>,
     pub icon_asset: Option<String>,
     pub missing_slots: Vec<String>,
+    #[serde(default)]
+    pub axes_summary: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub uifumi_lorebook_block: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,6 +186,9 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
         });
     }
 
+    let axes_summary = build_axes_summary(&manifest.axes, &inline_assets);
+    let uifumi_lorebook_block = build_uifumi_lorebook_block(&inline_assets, &axes_summary);
+
     Ok(ExportReport {
         dry_run: options.dry_run,
         include_staged: options.include_staged,
@@ -195,8 +202,65 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
             inline_assets,
             icon_asset,
             missing_slots,
+            axes_summary,
+            uifumi_lorebook_block,
         },
     })
+}
+
+fn build_axes_summary(
+    axes: &BTreeMap<String, Vec<crate::manifest::AxisItem>>,
+    inline_assets: &[CatalogInlineAsset],
+) -> BTreeMap<String, Vec<String>> {
+    let mut summary = BTreeMap::new();
+    for (axis_name, items) in axes {
+        let mut values: Vec<String> = Vec::new();
+        for item in items {
+            let present = inline_assets.is_empty()
+                || inline_assets.iter().any(|asset| {
+                    asset
+                        .asset_stem
+                        .split('_')
+                        .any(|seg| seg == item.id)
+                        || asset
+                            .vars
+                            .get(axis_name)
+                            .map(|v| v == &item.id)
+                            .unwrap_or(false)
+                });
+            if present && !values.contains(&item.id) {
+                values.push(item.id.clone());
+            }
+        }
+        if !values.is_empty() {
+            summary.insert(axis_name.clone(), values);
+        }
+    }
+    summary
+}
+
+fn build_uifumi_lorebook_block(
+    inline_assets: &[CatalogInlineAsset],
+    axes_summary: &BTreeMap<String, Vec<String>>,
+) -> String {
+    if inline_assets.is_empty() {
+        return String::new();
+    }
+    let stems: Vec<&str> = inline_assets
+        .iter()
+        .map(|a| a.asset_stem.as_str())
+        .collect();
+    let mut lines = vec![
+        "<!-- uifumi:asset-output:start -->".to_string(),
+        "[Image Output Rules]".to_string(),
+        "- Use `<img src=\"{asset_stem}\">` using only valid filenames below.".to_string(),
+    ];
+    for (axis, vals) in axes_summary {
+        lines.push(format!("- {axis}: {}", vals.join(", ")));
+    }
+    lines.push(format!("- Available ({}): {}", stems.len(), stems.join(", ")));
+    lines.push("<!-- uifumi:asset-output:end -->".to_string());
+    lines.join("\n")
 }
 
 fn resolve_target_dir(workspace_dir: &Path, raw: &str) -> PathBuf {
@@ -464,6 +528,14 @@ rules:
             all_report.catalog.icon_asset.as_deref(),
             Some("assets/icon/image/main.png")
         );
+        assert!(all_report
+            .catalog
+            .uifumi_lorebook_block
+            .contains("<!-- uifumi:asset-output:start -->"));
+        assert!(all_report
+            .catalog
+            .uifumi_lorebook_block
+            .contains("Available (1): Hero_smile"));
 
         let webp_bytes = fs::read(bot.join("assets/other/image/Hero_smile.webp")).unwrap();
         assert_eq!(&webp_bytes[0..4], b"RIFF");

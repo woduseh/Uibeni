@@ -8,7 +8,7 @@ uibeni/
 ├── crates/
 │   ├── uibeni-core/           # 매니페스트 파서, 다중 규칙 슬롯 플래너(DAG), 큐/워커,
 │   │                          # NovelAI·ComfyUI 클라이언트, 컨택트 시트, WebP 배포, RPC
-│   └── uibeni-cli/            # uibeni.exe: init, plan, mcp (6-Tool stdio), worker (온디맨드)
+│   └── uibeni-cli/            # uibeni.exe: init, plan, call, lock/unlock, auth, mcp (6-Tool stdio), worker (온디맨드)
 ├── src-tauri/                 # uibeni-studio.exe: 경량 Tauri v2 검수·선별 스튜디오
 └── web/                       # React 19 + TypeScript + Vite + Biome 프론트엔드
 ```
@@ -30,7 +30,7 @@ uibeni/
 │   ├── nai-v45-ref.yaml       # NovelAI V4.5 Precise Reference 프로필
 │   ├── nai-v5.yaml            # NovelAI V5 Full 프로필
 │   └── comfy-anima-ilxl.yaml  # ComfyUI Anima + ILXL 2단계 워크플로 바인딩 프로필
-├── workflows/                 # ComfyUI Export (API) JSON 원본
+├── workflows/                 # ComfyUI API JSON 또는 v0.3+ UI 그래프 JSON 원본 (자동 컴파일)
 │   └── anima-ilxl-api.json
 ├── refs/                      # 캐릭터 마스터 기준 원화·외형 시트 이미지
 ├── .gitignore                 # .uibeni/ 제외
@@ -157,8 +157,9 @@ rules:
     - V4.5 Precise Reference(`director_reference_images`)는 참조 1장당 `+5 Anlas`가 Opus 무료 생성에도 추가된다.
     - V5는 무료 조건이어도 별도 Opus V5 사용량 게이지(`GET /user/subscription`의 `usage.percent`, `timeUntilNextPercent`)를 사용한다.
 - **ComfyUI 프로필 (`backend: comfyui`)**:
-  - `workflow`: `workflows/*.json` (ComfyUI `Export (API)` 포맷).
-  - `bindings`: 임의의 `node_id.inputs.field_name` 경로에 템플릿 문자열, 숫자(시드 전략), 또는 이미지 바인딩(`@image(...)`, `@winner(...)`)을 직접 매핑한다.
+  - `workflow`: `workflows/*.json` — ComfyUI `Export (API)` 포맷뿐 아니라 ComfyUI v0.3+ **UI 그래프 JSON(`nodes`/`links`)**을 직접 로드해 실행 직전 API 포맷으로 자동 컴파일한다(`Note`/`MarkdownNote`/`mode == 2` 제외, `Reroute`·`mode == 4` Bypass 패스스루 직결, `seed`/`noise_seed` 뒤 `control_after_generate` 위젯 보정, `_meta.title` 보존).
+  - `output_node` (선택): 다단계 워크플로에 `SaveImage`/`SaveAnimatedWEBP` 노드가 여러 개일 때 최종 채택할 출력 노드를 ID 또는 `@title(<노드 제목>)`으로 명시한다.
+  - `bindings`: `<node_id>.inputs.<field>` 또는 `@title(<노드 제목>).inputs.<field>` 경로에 템플릿 문자열, 시드(`@seed`, `@seed+1`), 또는 이미지 바인딩(`@image(...)`, `@winner(...)`)을 직접 매핑한다.
   - 예시: 로컬 `Anima` + `ILXL` 2단계 워크플로에서는 Anima 텍스트 노드에 `{{outfit_natural}}, {{emotion_natural}}`을, ILXL 리파이너 노드에 `{{outfit_tags}}, {{emotion_tags}}`를 각각 바인딩한다.
   - 이미지 바인딩은 `POST /upload/image`로 업로드하되 SHA-256 해시 캐시로 동일 파일 재업로드를 생략한다.
 
@@ -217,11 +218,11 @@ submitting ──▶ running (ComfyUI prompt_id 수신 / NAI 응답 대기)
 
 | 도구 | 핵심 역할 | 주요 파라미터 / 응답 |
 | --- | --- | --- |
-| `uibeni_env` | 백엔드 상태·계정·설치 모델 점검 | `action`: `status` \| `inspect_comfyui` → NAI 등급·잔여 Anlas·V5 게이지, ComfyUI VRAM·체크포인트·LoRA·노드 목록 |
+| `uibeni_env` | 백엔드 상태·계정·설치 모델 점검 | `action`: `status` \| `inspect_comfyui`, `node_classes?` → NAI 등급·잔여 Anlas·V5 게이지, ComfyUI VRAM·체크포인트·UNet·텍스트 인코더·LoRA·업스케일러(V1/V3 스키마)·요청 노드 스키마 |
 | `uibeni_plan` | 매니페스트 검증·슬롯 전개·비용 추정 | `workspace_dir`, `profile?`, `slot_filter?` → 슬롯 목록, 앵커 DAG 차수, 미완성 슬롯 수, 예상 유료 Anlas |
 | `uibeni_batch` | 배치 큐 실행·제어·불확실 복구 | `workspace_dir`, `action`: `enqueue` \| `status` \| `pause` \| `resume` \| `cancel` \| `recover`, `profile?`, `slot_ids?`, `samples_per_slot?`, `max_anlas?`(기본 `0`), `max_images?`, `wait_ms?`(소량 샘플 즉시 대기) |
 | `uibeni_review` | 후보 조회·비교 시트 합성·가승인·리롤 | `workspace_dir`, `action`: `summary` \| `contact_sheet` \| `stage_pick` \| `reject` \| `reroll` (`locked` 슬롯 보호) |
-| `uibeni_export` | 후처리 WebP 배포 + 봇 카탈로그 반환 | `workspace_dir`, `include_staged?`, `dry_run?` → 크롭·리사이즈·메타 제거·WebP 배포 결과 + 봇 로어북/Uimori 동기화용 슬롯 카탈로그 |
+| `uibeni_export` | 후처리 WebP 배포 + 봇 카탈로그 반환 | `workspace_dir`, `include_staged?`, `dry_run?` → 크롭·리사이즈·메타 제거·WebP 배포 결과 + `axes_summary`·`uifumi_lorebook_block` 포함 슬롯 카탈로그 |
 | `danbooru_tag` | 오프라인 Danbooru 태그 검색·검증 | `action`: `search` \| `validate`, `query?`, `tags?`, `category?`, `limit?` |
 
 ---
@@ -231,4 +232,4 @@ submitting ──▶ running (ComfyUI prompt_id 수신 / NAI 응답 대기)
 - **Milestone 0 (완료)**: 저장소 초기화, `AGENTS.md`·`docs/ARCHITECTURE.md` 계약 고정, `uibeni-core` 매니페스트·다중 규칙 슬롯 플래너(DAG 검증 포함), `uibeni-cli` (`init`, `plan`, 6-Tool `mcp` 골격), `src-tauri` + `web/` 스튜디오 골격 및 전체 빌드/테스트 검증.
 - **Milestone 1 (완료 — 코어 엔진 & 6-Tool MCP 완결)**: 규칙별 `profile` 오버라이드, `rusqlite`(bundled) WAL 큐·온디맨드 워커 Lease(하트비트 스레드 + 만료 시 `uncertain` 펜싱), WinCred 시크릿(`uibeni auth`), CLI 잠금(`uibeni lock`/`unlock`), NovelAI(V4.5/V5 + Precise Reference 캔버스 정규화 + `img2img` + 지터/예산 캡) 및 ComfyUI(API 바인딩 + `/upload/image` SHA-256 캐시 + 폴링/취소/복구) 클라이언트, Rust `REF + #1..#N` 컨택트 시트 합성기, `libwebp` 알파 보존 손실/무손실 배포(메타 스트립 + 슬롯 카탈로그) 및 `danbooru_tag` 오프라인 사전 내장.
 - **Milestone 2 (완료 — 경량 Tauri 스튜디오 완결)**: `StudioSnapshot` 단일 RPC, `notify` 실시간 파일·큐(`.uibeni/queue.db-wal`·후보) 갱신 및 동적 `assetProtocol` 스코프, 네이티브 폴더 선택기(`rfd`), 슬롯 보드 필터(`empty`/`staged`/`locked`/`uncertain` + 앵커만 + Anlas 상한), 키보드 단축키 선별(`1~4` 후보 선택, `Enter` 잠금, `U` 해제, `R` 리롤, `X` 폐기, `←/→` 이동), `REF` 나란히 비교 라이트박스, 드래그·슬라이더 프레이밍 크롭 오프셋 조절 및 원클릭 WebP 배포 모달.
-- **Milestone 3 (실전 파일럿 검증)**: `uikobo` 실제 봇(예: 단일 캐릭터 다중 복장 감정팩 또는 다인물 캐스트) 대상 에셋 공방 파일럿 생성·비전 검수·`uifumi` 입고·`risu_diagnose` 검증.
+- **Milestone 3 (완료 — 실전 파일럿 & ComfyUI UX 고도화)**: ComfyUI UI 그래프 JSON 자동 컴파일러·`@title(...)` 바인딩·`output_node` 타겟팅·`node_classes` 스키마 조회(V3 `COMBO.options` 포함)·`SlotCatalog.uifumi_lorebook_block`·`uibeni call`/`lock --crop` 보강 후, `uikobo` 실제 봇 `seo-riha`(2복장 × 5감정 + 대표 아이콘 11슬롯) 대상으로 로컬 ComfyUI(Anima Aesthetic v11 + `rinFlanimeIllustrious_v30` ILXL 2단 파이프라인) 3단 깔때기 생성·비전 컨택트 시트 검수·리롤·`uibeni_export` 배포·`uifumi` `risu_assets`/`risu_diagnose`(에러 0건) 종단간 검증 완료.

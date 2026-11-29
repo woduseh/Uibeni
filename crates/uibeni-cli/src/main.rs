@@ -2,6 +2,7 @@ mod mcp;
 
 use clap::{Parser, Subcommand};
 use std::{
+    fs,
     io::{self, Read},
     path::PathBuf,
     process::ExitCode,
@@ -9,9 +10,9 @@ use std::{
 use uibeni_core::{
     config::{clear_novelai_token, resolve_novelai_token, set_novelai_token, RuntimeConfig},
     init_workspace,
-    service::{handle_plan, PlanRequest},
-    store::AtelierStore,
-    worker::{run_worker_until_idle, WorkerOptions},
+    service::{handle_plan, resolve_candidate_id_or_badge, PlanRequest, WorkerLauncher},
+    store::{AtelierStore, CropRect},
+    worker::{ensure_worker_spawned, run_worker_until_idle, WorkerOptions},
 };
 
 #[derive(Parser)]
@@ -38,6 +39,13 @@ enum Command {
         json: bool,
     },
     Mcp,
+    Call {
+        tool: String,
+        #[arg(long)]
+        args: Option<String>,
+        #[arg(long)]
+        args_file: Option<PathBuf>,
+    },
     Worker {
         #[arg(long)]
         workspace: PathBuf,
@@ -50,6 +58,8 @@ enum Command {
         dir: PathBuf,
         slot_id: String,
         candidate_id: String,
+        #[arg(long)]
+        crop: Option<String>,
     },
     Unlock {
         dir: PathBuf,
@@ -131,6 +141,38 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Command::Mcp => mcp::run_stdio_server().map_err(|e| e.to_string()),
+        Command::Call {
+            tool,
+            args,
+            args_file,
+        } => {
+            let raw_json = if let Some(path) = args_file {
+                fs::read_to_string(&path)
+                    .map_err(|e| format!("failed to read args file '{}': {e}", path.display()))?
+            } else if let Some(raw) = args {
+                if raw.trim() == "-" {
+                    let mut buf = String::new();
+                    io::stdin()
+                        .read_to_string(&mut buf)
+                        .map_err(|e| e.to_string())?;
+                    buf
+                } else {
+                    raw
+                }
+            } else {
+                "{}".to_string()
+            };
+            let args_val: serde_json::Value =
+                serde_json::from_str(raw_json.strip_prefix('\u{feff}').unwrap_or(&raw_json))
+                    .map_err(|e| format!("invalid JSON arguments: {e}"))?;
+            let result =
+                mcp::dispatch_tool(&tool, args_val, None, &WorkerLauncher::SpawnDetached)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
         Command::Worker { workspace } => {
             let runtime = RuntimeConfig::load().map_err(|e| e.to_string())?;
             let report = run_worker_until_idle(&workspace, &runtime, &WorkerOptions::default())
@@ -181,16 +223,31 @@ fn run(cli: Cli) -> Result<(), String> {
             dir,
             slot_id,
             candidate_id,
+            crop,
         } => {
             let mut store = AtelierStore::open(&dir).map_err(|e| e.to_string())?;
-            let (selection, promoted) = store
-                .lock_pick(&slot_id, &candidate_id)
+            let resolved_cid = resolve_candidate_id_or_badge(&store, &slot_id, &candidate_id)
                 .map_err(|e| e.to_string())?;
+            let (mut selection, promoted) = store
+                .lock_pick(&slot_id, &resolved_cid)
+                .map_err(|e| e.to_string())?;
+            if let Some(raw_crop) = crop {
+                let rect = parse_crop_arg(&raw_crop)?;
+                selection = store
+                    .set_slot_crop(&slot_id, Some(rect), false)
+                    .map_err(|e| e.to_string())?;
+            }
+            let worker_started = if promoted > 0 && !store.is_paused().map_err(|e| e.to_string())? {
+                ensure_worker_spawned(&dir).map_err(|e| e.to_string())?
+            } else {
+                false
+            };
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({
                     "selection": selection,
                     "promoted_waiting_jobs": promoted,
+                    "worker_started": worker_started,
                 }))
                 .unwrap_or_default()
             );
@@ -207,4 +264,28 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+fn parse_crop_arg(raw: &str) -> Result<CropRect, String> {
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    if parts.len() != 4 {
+        return Err(format!(
+            "invalid --crop '{raw}' (expected 'x,y,w,h' normalized in 0..1)"
+        ));
+    }
+    let vals: Vec<f64> = parts
+        .iter()
+        .map(|p| {
+            p.parse::<f64>()
+                .map_err(|e| format!("invalid crop number '{p}': {e}"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let rect = CropRect {
+        x: vals[0],
+        y: vals[1],
+        w: vals[2],
+        h: vals[3],
+    };
+    rect.validate().map_err(|e| e.to_string())?;
+    Ok(rect)
 }

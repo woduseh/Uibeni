@@ -165,12 +165,17 @@ pub fn tool_definitions() -> Value {
     json!([
         {
             "name": "uibeni_env",
-            "description": "NovelAI 구독 등급·잔여 Anlas·V5 게이지와 ComfyUI 연결 상태·설치 모델·LoRA·노드를 점검합니다.",
+            "description": "NovelAI 구독 등급·잔여 Anlas·V5 게이지와 ComfyUI 연결 상태·설치 모델·LoRA·노드 스키마를 점검합니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": { "type": "string", "enum": ["status", "inspect_comfyui"] },
-                    "comfyui_url": { "type": "string", "description": "선택적 ComfyUI URL 오버라이드" }
+                    "comfyui_url": { "type": "string", "description": "선택적 ComfyUI URL 오버라이드" },
+                    "node_classes": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "inspect_comfyui 시 상세 input/output 스키마를 조회할 ComfyUI 노드 클래스 목록"
+                    }
                 },
                 "required": ["action"]
             }

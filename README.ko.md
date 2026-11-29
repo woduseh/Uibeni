@@ -13,7 +13,7 @@ NovelAI(V4.5/V5)와 ComfyUI(Anima·Illustrious/ILXL 등)를 연계해 Uimori·Ui
 ## 주요 구성
 
 - **`crates/uibeni-core`**: 매니페스트 파서, 다중 규칙 슬롯 플래너(DAG), RPC 계약을 제공하는 Rust 핵심 엔진입니다. (상세 설계: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md))
-- **`crates/uibeni-cli` (`uibeni.exe`)**: 터미널 CLI(`init`, `plan`), 초경량 6-Tool stdio MCP 서버(`uibeni mcp`), 온디맨드 분리 큐 워커(`uibeni worker`).
+- **`crates/uibeni-cli` (`uibeni.exe`)**: 터미널 CLI(`init`, `plan`, `call`, `lock`/`unlock`, `auth`), 초경량 6-Tool stdio MCP 서버(`uibeni mcp`), 온디맨드 분리 큐 워커(`uibeni worker`).
 - **`src-tauri` (`uibeni-studio.exe`) + `web/`**: Tauri v2와 React 19 + TypeScript 기반 경량 검수·선별 스튜디오(`notify` 실시간 갱신, 슬롯 상태 필터, `1~4`/`Enter`/`R` 키보드 선별, `REF` 나란히 비교 라이트박스, 프레이밍 크롭 조절, 원클릭 WebP 배포).
 
 ## CLI 사용법
@@ -30,9 +30,12 @@ NovelAI(V4.5/V5)와 ComfyUI(Anima·Illustrious/ILXL 등)를 연계해 Uimori·Ui
 "pst-..." | .\target\debug\uibeni.exe auth set-novelai-token --stdin
 .\target\debug\uibeni.exe auth status
 
-# 사용자 최종 잠금(locked) 및 해제
-.\target\debug\uibeni.exe lock .\my-atelier Char_Home_default cand_0123456789ab
-.\target\debug\uibeni.exe unlock .\my-atelier Char_Home_default
+# 사용자 최종 잠금(locked, 배지 #1 및 선택적 정규화 크롭 지원) 및 해제
+.\target\release\uibeni.exe lock .\my-atelier Char_Home_default "#1" --crop 0.0,0.02,1.0,0.687
+.\target\release\uibeni.exe unlock .\my-atelier Char_Home_default
+
+# MCP 도구를 CLI/스크립트에서 직접 호출 (--args - 로 stdin JSON 전달 가능)
+'{"action":"status"}' | .\target\release\uibeni.exe call uibeni_env --args -
 ```
 
 ## MCP 서버 등록 (Antigravity / Claude Code / Codex)

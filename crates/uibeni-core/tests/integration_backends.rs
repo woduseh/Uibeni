@@ -172,6 +172,7 @@ reference_images:
         &EnvRequest {
             action: "status".into(),
             comfyui_url: None,
+            node_classes: None,
         },
         &runtime,
     )
@@ -360,6 +361,7 @@ fn comfyui_fake_server_upload_cache_recover_and_cancel() {
     let cancel_hits_bg = Arc::clone(&cancel_hits);
     let stop_bg = Arc::clone(&stop);
 
+    let draft_png = make_png_bytes(64, 64, [255, 20, 20, 255]);
     let out_png = make_png_bytes(128, 192, [80, 160, 240, 255]);
 
     let handle = thread::spawn(move || {
@@ -379,9 +381,22 @@ fn comfyui_fake_server_upload_cache_recover_and_cancel() {
                 let body = json!({
                     "CheckpointLoaderSimple": { "input": { "required": { "ckpt_name": [["ilxl.safetensors"]] } } },
                     "UNETLoader": { "input": { "required": { "unet_name": [["anima.safetensors"]] } } },
+                    "CLIPLoader": { "input": { "required": { "clip_name": [["qwen_3_06b_base.safetensors"]] } } },
                     "LoraLoader": { "input": { "required": { "lora_name": [["style.safetensors"]] } } },
+                    "LoraLoaderModelOnly": { "input": { "required": { "lora_name": [["turbo.safetensors"]] } } },
                     "VAELoader": { "input": { "required": { "vae_name": [["sdxl_vae.safetensors"]] } } },
-                    "KSampler": { "input": { "required": { "sampler_name": [["euler_ancestral"]], "scheduler": [["karras"]] } } }
+                    "UpscaleModelLoader": {
+                        "input": {
+                            "required": {
+                                "model_name": ["COMBO", { "options": ["2x-AnimeSharpV4.safetensors"] }]
+                            }
+                        }
+                    },
+                    "KSampler": {
+                        "input": { "required": { "sampler_name": [["euler_ancestral"]], "scheduler": [["karras"]] } },
+                        "output": ["LATENT"],
+                        "output_name": ["LATENT"]
+                    }
                 })
                 .to_string();
                 let _ = req.respond(Response::from_string(body));
@@ -398,6 +413,13 @@ fn comfyui_fake_server_upload_cache_recover_and_cancel() {
                     pid: {
                         "status": { "status_str": "success", "messages": [] },
                         "outputs": {
+                            "5": {
+                                "images": [{
+                                    "filename": format!("draft_{pid}.png"),
+                                    "subfolder": "",
+                                    "type": "output"
+                                }]
+                            },
                             "9": {
                                 "images": [{
                                     "filename": format!("{pid}.png"),
@@ -411,7 +433,11 @@ fn comfyui_fake_server_upload_cache_recover_and_cancel() {
                 .to_string();
                 let _ = req.respond(Response::from_string(body));
             } else if url.starts_with("/view?") {
-                let _ = req.respond(Response::from_data(out_png.clone()));
+                if url.contains("draft_") {
+                    let _ = req.respond(Response::from_data(draft_png.clone()));
+                } else {
+                    let _ = req.respond(Response::from_data(out_png.clone()));
+                }
             } else if url.starts_with("/api/jobs/") && url.ends_with("/cancel") {
                 cancel_hits_bg.fetch_add(1, Ordering::SeqCst);
                 let _ = req.respond(Response::from_string(r#"{"cancelled":true}"#));
@@ -431,7 +457,9 @@ fn comfyui_fake_server_upload_cache_recover_and_cancel() {
         ws.join("workflows/api.json"),
         r#"{
           "3": { "class_type": "KSampler", "inputs": { "seed": 0 } },
-          "6": { "class_type": "CLIPTextEncode", "inputs": { "text": "" } },
+          "5": { "class_type": "SaveImage", "inputs": { "images": ["3", 0] }, "_meta": { "title": "Draft" } },
+          "6": { "class_type": "CLIPTextEncode", "inputs": { "text": "" }, "_meta": { "title": "Prompt" } },
+          "9": { "class_type": "SaveImage", "inputs": { "images": ["3", 0] }, "_meta": { "title": "Final Save" } },
           "20": { "class_type": "LoadImage", "inputs": { "image": "" } }
         }"#,
     )
@@ -441,9 +469,10 @@ fn comfyui_fake_server_upload_cache_recover_and_cancel() {
         r#"
 backend: comfyui
 workflow: workflows/api.json
+output_node: "@title(Final Save)"
 poll_interval_ms: 50
 bindings:
-  "6.inputs.text": "{{natural}}"
+  "@title(Prompt).inputs.text": "{{natural}}"
   "3.inputs.seed": "@seed"
   "20.inputs.image": "@image(refs/master.png)"
 "#,
@@ -469,12 +498,18 @@ rules:
         &EnvRequest {
             action: "inspect_comfyui".into(),
             comfyui_url: None,
+            node_classes: Some(vec!["KSampler".into(), "MissingNode".into()]),
         },
         &runtime,
     )
     .unwrap();
     assert_eq!(inspected["checkpoints"], json!(["ilxl.safetensors"]));
     assert_eq!(inspected["unets"], json!(["anima.safetensors"]));
+    assert_eq!(inspected["text_encoders"], json!(["qwen_3_06b_base.safetensors"]));
+    assert_eq!(inspected["upscale_models"], json!(["2x-AnimeSharpV4.safetensors"]));
+    assert_eq!(inspected["loras"], json!(["style.safetensors", "turbo.safetensors"]));
+    assert_eq!(inspected["node_schemas"]["KSampler"]["found"], json!(true));
+    assert_eq!(inspected["node_schemas"]["MissingNode"]["found"], json!(false));
 
     let batch = handle_batch(
         &BatchRequest {
@@ -496,6 +531,11 @@ rules:
     assert_eq!(batch["counts"]["completed"], json!(2));
     assert_eq!(upload_hits.load(Ordering::SeqCst), 1);
     assert_eq!(prompt_hits.load(Ordering::SeqCst), 2);
+    let check_store = AtelierStore::open(ws).unwrap();
+    let cands = check_store.list_candidates("Char_default", false).unwrap();
+    assert_eq!(cands.len(), 2);
+    assert!(cands.iter().all(|c| c.width == 128 && c.height == 192));
+    drop(check_store);
 
     let mut store = AtelierStore::open(ws).unwrap();
     store

@@ -187,6 +187,8 @@ pub enum ComfyBindingValue {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ComfyUiProfile {
     pub workflow: String,
+    #[serde(default)]
+    pub output_node: Option<String>,
     #[serde(default = "default_comfy_timeout_ms")]
     pub timeout_ms: u64,
     #[serde(default = "default_comfy_poll_interval_ms")]
@@ -266,9 +268,16 @@ pub struct ResolvedComfyBinding {
     pub value: ResolvedComfyValue,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ComfyNodeSelector {
+    Id(String),
+    Title(String),
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct ResolvedComfyUiSpec {
     pub workflow_rel_path: String,
+    pub output_node: Option<String>,
     pub timeout_ms: u64,
     pub poll_interval_ms: u64,
     pub workflow_template: BTreeMap<String, Value>,
@@ -412,6 +421,9 @@ pub fn validate_profile_structure(profile: &RenderProfile) -> Result<()> {
         }
         RenderProfile::Comfyui(comfy) => {
             sanitize_workspace_rel_path(&comfy.workflow)?;
+            if let Some(ref out_sel) = comfy.output_node {
+                parse_comfy_node_selector(out_sel)?;
+            }
             if !(50..=10_000).contains(&comfy.poll_interval_ms) {
                 return Err(UibeniError::Profile(format!(
                     "ComfyUI poll_interval_ms must be 50..=10000, got {}",
@@ -430,33 +442,119 @@ pub fn validate_profile(workspace_dir: &Path, profile: &RenderProfile) -> Result
     validate_profile_structure(profile)?;
     if let RenderProfile::Comfyui(comfy) = profile {
         let workflow = load_comfy_workflow(workspace_dir, &comfy.workflow)?;
+        if let Some(ref out_sel) = comfy.output_node {
+            let selector = parse_comfy_node_selector(out_sel)?;
+            resolve_comfy_node_selector(&workflow, &selector, &comfy.workflow, "output_node")?;
+        }
         for target in comfy.bindings.keys() {
-            let (node_id, _) = parse_comfy_binding_path(target)?;
-            if !workflow.contains_key(node_id) {
-                return Err(UibeniError::Binding(format!(
-                    "binding '{target}' references unknown ComfyUI node '{node_id}' in '{}'",
-                    comfy.workflow
-                )));
-            }
+            let (selector, _) = parse_comfy_binding_path(target)?;
+            resolve_comfy_node_selector(&workflow, &selector, &comfy.workflow, target)?;
         }
     }
     Ok(())
 }
 
-pub fn parse_comfy_binding_path(path: &str) -> Result<(&str, &str)> {
-    let mut parts = path.splitn(3, '.');
+pub fn parse_comfy_node_selector(raw: &str) -> Result<ComfyNodeSelector> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(UibeniError::Binding(
+            "ComfyUI node selector must not be empty".to_string(),
+        ));
+    }
+    if let Some(rest) = trimmed.strip_prefix("@title(") {
+        let Some(title) = rest.strip_suffix(')') else {
+            return Err(UibeniError::Binding(format!(
+                "invalid ComfyUI @title selector '{raw}' (missing closing ')')"
+            )));
+        };
+        let title = title.trim();
+        if title.is_empty() {
+            return Err(UibeniError::Binding(format!(
+                "empty ComfyUI @title selector '{raw}'"
+            )));
+        }
+        return Ok(ComfyNodeSelector::Title(title.to_string()));
+    }
+    Ok(ComfyNodeSelector::Id(trimmed.to_string()))
+}
+
+pub fn parse_comfy_binding_path(path: &str) -> Result<(ComfyNodeSelector, String)> {
+    let trimmed = path.trim();
+    if let Some(rest) = trimmed.strip_prefix("@title(") {
+        let Some(split_idx) = rest.find(").inputs.") else {
+            return Err(UibeniError::Binding(format!(
+                "invalid ComfyUI binding path '{path}' (expected '@title(<Node Title>).inputs.<field>')"
+            )));
+        };
+        let title = rest[..split_idx].trim();
+        let field = rest[split_idx + ").inputs.".len()..].trim();
+        if title.is_empty() || field.is_empty() {
+            return Err(UibeniError::Binding(format!(
+                "invalid ComfyUI binding path '{path}' (expected '@title(<Node Title>).inputs.<field>')"
+            )));
+        }
+        return Ok((ComfyNodeSelector::Title(title.to_string()), field.to_string()));
+    }
+
+    let mut parts = trimmed.splitn(3, '.');
     let (Some(node_id), Some(inputs_kw), Some(field)) = (parts.next(), parts.next(), parts.next())
     else {
         return Err(UibeniError::Binding(format!(
-            "invalid ComfyUI binding path '{path}' (expected '<node_id>.inputs.<field>')"
+            "invalid ComfyUI binding path '{path}' (expected '<node_id>.inputs.<field>' or '@title(<Node Title>).inputs.<field>')"
         )));
     };
     if node_id.trim().is_empty() || inputs_kw != "inputs" || field.trim().is_empty() {
         return Err(UibeniError::Binding(format!(
-            "invalid ComfyUI binding path '{path}' (expected '<node_id>.inputs.<field>')"
+            "invalid ComfyUI binding path '{path}' (expected '<node_id>.inputs.<field>' or '@title(<Node Title>).inputs.<field>')"
         )));
     }
-    Ok((node_id, field))
+    Ok((
+        ComfyNodeSelector::Id(node_id.trim().to_string()),
+        field.trim().to_string(),
+    ))
+}
+
+pub fn resolve_comfy_node_selector(
+    workflow: &BTreeMap<String, Value>,
+    selector: &ComfyNodeSelector,
+    workflow_label: &str,
+    context: &str,
+) -> Result<String> {
+    match selector {
+        ComfyNodeSelector::Id(node_id) => {
+            if workflow.contains_key(node_id) {
+                Ok(node_id.clone())
+            } else {
+                Err(UibeniError::Binding(format!(
+                    "'{context}' references unknown ComfyUI node '{node_id}' in '{workflow_label}'"
+                )))
+            }
+        }
+        ComfyNodeSelector::Title(title) => {
+            let needle = title.trim();
+            let mut matches = Vec::new();
+            for (node_id, node_val) in workflow {
+                let node_title = node_val
+                    .get("_meta")
+                    .and_then(|m| m.get("title"))
+                    .and_then(Value::as_str)
+                    .map(str::trim);
+                if node_title == Some(needle) {
+                    matches.push(node_id.clone());
+                }
+            }
+            match matches.len() {
+                0 => Err(UibeniError::Binding(format!(
+                    "'{context}' found no ComfyUI node with title '{needle}' in '{workflow_label}'"
+                ))),
+                1 => Ok(matches.remove(0)),
+                _ => Err(UibeniError::Binding(format!(
+                    "'{context}' matched multiple ComfyUI nodes with title '{needle}' in '{workflow_label}': [{}]",
+                    matches.join(", ")
+                ))),
+            }
+        }
+    }
 }
 
 pub fn load_comfy_workflow(
@@ -489,10 +587,15 @@ pub fn parse_comfy_workflow_json(raw: &str) -> Result<BTreeMap<String, Value>> {
         ));
     }
     if obj.get("nodes").and_then(Value::as_array).is_some()
+        && obj.get("links").and_then(Value::as_array).is_some()
+    {
+        return compile_ui_workflow_to_api(obj);
+    }
+    if obj.get("nodes").and_then(Value::as_array).is_some()
         || obj.get("links").and_then(Value::as_array).is_some()
     {
         return Err(UibeniError::Workflow(
-            "ComfyUI workflow is in UI graph format ('nodes'/'links'); export via 'Workflow -> Export (API)'"
+            "incomplete ComfyUI UI graph JSON (expected both 'nodes' and 'links' arrays)"
                 .to_string(),
         ));
     }
@@ -513,6 +616,339 @@ pub fn parse_comfy_workflow_json(raw: &str) -> Result<BTreeMap<String, Value>> {
         nodes.insert(node_id.clone(), node_val.clone());
     }
     Ok(nodes)
+}
+
+#[derive(Debug, Clone)]
+struct UiLinkRecord {
+    origin_id: String,
+    origin_slot: usize,
+    link_type: String,
+}
+
+#[derive(Debug, Clone)]
+struct UiNodeRecord<'a> {
+    id: String,
+    node_type: &'a str,
+    mode: u64,
+    title: Option<&'a str>,
+    inputs: &'a [Value],
+    outputs: &'a [Value],
+    widgets_values: Option<&'a Value>,
+}
+
+fn json_id_to_string(v: &Value) -> Option<String> {
+    if let Some(n) = v.as_i64() {
+        Some(n.to_string())
+    } else if let Some(u) = v.as_u64() {
+        Some(u.to_string())
+    } else {
+        v.as_str().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+    }
+}
+
+fn is_ui_passthrough_reroute(node_type: &str) -> bool {
+    matches!(node_type, "Reroute" | "Reroute (rgthree)")
+}
+
+fn is_ui_non_execution_node(node: &UiNodeRecord<'_>) -> bool {
+    matches!(node.node_type, "Note" | "MarkdownNote")
+        || (node.inputs.is_empty() && node.outputs.is_empty())
+}
+
+fn comfy_types_compatible(in_type: &str, out_type: &str) -> bool {
+    in_type == out_type || in_type == "*" || out_type == "*"
+}
+
+fn resolve_ui_link(
+    link_id: &str,
+    links_by_id: &BTreeMap<String, UiLinkRecord>,
+    nodes_by_id: &BTreeMap<String, UiNodeRecord<'_>>,
+    visited: &mut BTreeSet<String>,
+) -> Result<Option<(String, usize)>> {
+    if !visited.insert(link_id.to_string()) {
+        return Err(UibeniError::Workflow(format!(
+            "cyclic ComfyUI link detected while tracing link '{link_id}'"
+        )));
+    }
+    let Some(link) = links_by_id.get(link_id) else {
+        return Ok(None);
+    };
+    let Some(origin) = nodes_by_id.get(&link.origin_id) else {
+        return Ok(None);
+    };
+
+    if origin.mode == 2 || is_ui_non_execution_node(origin) {
+        return Ok(None);
+    }
+
+    if is_ui_passthrough_reroute(origin.node_type) {
+        let next_link = origin
+            .inputs
+            .iter()
+            .find_map(|inp| inp.get("link").and_then(json_id_to_string));
+        return match next_link {
+            Some(next_id) => resolve_ui_link(&next_id, links_by_id, nodes_by_id, visited),
+            None => Ok(None),
+        };
+    }
+
+    if origin.mode == 4 {
+        let out_type = origin
+            .outputs
+            .get(link.origin_slot)
+            .and_then(|o| o.get("type"))
+            .and_then(Value::as_str)
+            .unwrap_or(link.link_type.as_str());
+
+        let direct_same_slot = origin
+            .inputs
+            .get(link.origin_slot)
+            .and_then(|inp| {
+                let lid = inp.get("link").and_then(json_id_to_string)?;
+                let in_type = inp.get("type").and_then(Value::as_str).unwrap_or("*");
+                comfy_types_compatible(in_type, out_type).then_some(lid)
+            });
+
+        let matched_by_type = direct_same_slot.or_else(|| {
+            origin.inputs.iter().find_map(|inp| {
+                let lid = inp.get("link").and_then(json_id_to_string)?;
+                let in_type = inp.get("type").and_then(Value::as_str).unwrap_or("*");
+                comfy_types_compatible(in_type, out_type).then_some(lid)
+            })
+        });
+
+        let fallback_slot = matched_by_type.or_else(|| {
+            origin
+                .inputs
+                .get(link.origin_slot)
+                .and_then(|inp| inp.get("link").and_then(json_id_to_string))
+        });
+
+        return match fallback_slot {
+            Some(next_id) => resolve_ui_link(&next_id, links_by_id, nodes_by_id, visited),
+            None => Ok(None),
+        };
+    }
+
+    Ok(Some((origin.id.clone(), link.origin_slot)))
+}
+
+// ComfyUI LiteGraph v0.3+ UI workflow JSON stores node inputs with `widget` markers and
+// injects a virtual `control_after_generate` string after `seed`/`noise_seed` inside `widgets_values`.
+pub fn compile_ui_workflow_to_api(
+    root: &serde_json::Map<String, Value>,
+) -> Result<BTreeMap<String, Value>> {
+    let nodes_arr = root
+        .get("nodes")
+        .and_then(Value::as_array)
+        .ok_or_else(|| UibeniError::Workflow("UI workflow missing 'nodes' array".to_string()))?;
+    let links_arr = root
+        .get("links")
+        .and_then(Value::as_array)
+        .ok_or_else(|| UibeniError::Workflow("UI workflow missing 'links' array".to_string()))?;
+
+    let mut links_by_id: BTreeMap<String, UiLinkRecord> = BTreeMap::new();
+    for entry in links_arr {
+        let Some(arr) = entry.as_array() else {
+            continue;
+        };
+        if arr.len() < 5 {
+            continue;
+        }
+        let Some(link_id) = json_id_to_string(&arr[0]) else {
+            continue;
+        };
+        let Some(origin_id) = json_id_to_string(&arr[1]) else {
+            continue;
+        };
+        let Some(origin_slot) = arr[2].as_u64().map(|v| v as usize) else {
+            continue;
+        };
+        let link_type = arr
+            .get(5)
+            .and_then(Value::as_str)
+            .unwrap_or("*")
+            .to_string();
+        links_by_id.insert(
+            link_id,
+            UiLinkRecord {
+                origin_id,
+                origin_slot,
+                link_type,
+            },
+        );
+    }
+
+    let mut nodes_by_id: BTreeMap<String, UiNodeRecord<'_>> = BTreeMap::new();
+    for node_val in nodes_arr {
+        let Some(obj) = node_val.as_object() else {
+            continue;
+        };
+        let Some(id) = obj.get("id").and_then(json_id_to_string) else {
+            return Err(UibeniError::Workflow(
+                "UI workflow node missing 'id'".to_string(),
+            ));
+        };
+        let Some(node_type) = obj.get("type").and_then(Value::as_str) else {
+            return Err(UibeniError::Workflow(format!(
+                "UI workflow node '{id}' missing string 'type'"
+            )));
+        };
+        let mode = obj.get("mode").and_then(Value::as_u64).unwrap_or(0);
+        let title = obj
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let inputs = obj
+            .get("inputs")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let outputs = obj
+            .get("outputs")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+        let widgets_values = obj.get("widgets_values");
+        nodes_by_id.insert(
+            id.clone(),
+            UiNodeRecord {
+                id,
+                node_type,
+                mode,
+                title,
+                inputs,
+                outputs,
+                widgets_values,
+            },
+        );
+    }
+
+    let mut api_nodes = BTreeMap::new();
+    for (node_id, node) in &nodes_by_id {
+        if node.mode == 2
+            || node.mode == 4
+            || is_ui_non_execution_node(node)
+            || is_ui_passthrough_reroute(node.node_type)
+        {
+            continue;
+        }
+
+        let mut api_inputs = serde_json::Map::new();
+        let widget_input_count = node
+            .inputs
+            .iter()
+            .filter(|inp| inp.get("widget").is_some())
+            .count();
+
+        match node.widgets_values {
+            Some(Value::Object(wmap)) => {
+                for inp in node.inputs {
+                    let Some(name) = inp.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if let Some(link_id) = inp.get("link").and_then(json_id_to_string) {
+                        let mut visited = BTreeSet::new();
+                        if let Some((oid, oslot)) =
+                            resolve_ui_link(&link_id, &links_by_id, &nodes_by_id, &mut visited)?
+                        {
+                            api_inputs
+                                .insert(name.to_string(), serde_json::json!([oid, oslot]));
+                        }
+                    } else if inp.get("widget").is_some() {
+                        if let Some(val) = wmap.get(name) {
+                            if !val.is_null() {
+                                api_inputs.insert(name.to_string(), val.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            Some(Value::Array(warr)) => {
+                if widget_input_count == 0 && !warr.is_empty() {
+                    return Err(UibeniError::Workflow(format!(
+                        "UI workflow node '{node_id}' ({}) has widgets_values without v0.3+ input widget metadata; re-save in ComfyUI v0.3+ or export via 'Workflow -> Export (API)'",
+                        node.node_type
+                    )));
+                }
+                let mut wi = 0usize;
+                let mut remaining_widgets = widget_input_count;
+                for inp in node.inputs {
+                    let Some(name) = inp.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let has_widget = inp.get("widget").is_some();
+                    let widget_val = if has_widget {
+                        let val = warr.get(wi).cloned();
+                        wi = wi.saturating_add(1);
+                        remaining_widgets = remaining_widgets.saturating_sub(1);
+                        if matches!(name, "seed" | "noise_seed")
+                            && warr.len().saturating_sub(wi) > remaining_widgets
+                        {
+                            if let Some(ctrl) = warr.get(wi).and_then(Value::as_str) {
+                                if matches!(ctrl, "fixed" | "increment" | "decrement" | "randomize")
+                                {
+                                    wi = wi.saturating_add(1);
+                                }
+                            }
+                        }
+                        val
+                    } else {
+                        None
+                    };
+
+                    if let Some(link_id) = inp.get("link").and_then(json_id_to_string) {
+                        let mut visited = BTreeSet::new();
+                        if let Some((oid, oslot)) =
+                            resolve_ui_link(&link_id, &links_by_id, &nodes_by_id, &mut visited)?
+                        {
+                            api_inputs
+                                .insert(name.to_string(), serde_json::json!([oid, oslot]));
+                        }
+                    } else if let Some(val) = widget_val {
+                        if !val.is_null() {
+                            api_inputs.insert(name.to_string(), val);
+                        }
+                    }
+                }
+            }
+            _ => {
+                for inp in node.inputs {
+                    let Some(name) = inp.get("name").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    if let Some(link_id) = inp.get("link").and_then(json_id_to_string) {
+                        let mut visited = BTreeSet::new();
+                        if let Some((oid, oslot)) =
+                            resolve_ui_link(&link_id, &links_by_id, &nodes_by_id, &mut visited)?
+                        {
+                            api_inputs
+                                .insert(name.to_string(), serde_json::json!([oid, oslot]));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut api_node = serde_json::Map::new();
+        api_node.insert(
+            "class_type".to_string(),
+            Value::String(node.node_type.to_string()),
+        );
+        api_node.insert("inputs".to_string(), Value::Object(api_inputs));
+        if let Some(title) = node.title {
+            api_node.insert("_meta".to_string(), serde_json::json!({ "title": title }));
+        }
+        api_nodes.insert(node_id.clone(), Value::Object(api_node));
+    }
+
+    if api_nodes.is_empty() {
+        return Err(UibeniError::Workflow(
+            "ComfyUI UI workflow produced zero active execution nodes".to_string(),
+        ));
+    }
+    Ok(api_nodes)
 }
 
 pub fn render_slot_template(template: &str, slot: &ResolvedSlot) -> Result<String> {
@@ -709,21 +1145,43 @@ pub fn resolve_novelai_spec(
     })
 }
 
+pub fn resolve_comfyui_output_node(
+    workspace_dir: &Path,
+    comfy: &ComfyUiProfile,
+) -> Result<Option<String>> {
+    let Some(ref out_sel) = comfy.output_node else {
+        return Ok(None);
+    };
+    let workflow_template = load_comfy_workflow(workspace_dir, &comfy.workflow)?;
+    let selector = parse_comfy_node_selector(out_sel)?;
+    resolve_comfy_node_selector(&workflow_template, &selector, &comfy.workflow, "output_node")
+        .map(Some)
+}
+
 pub fn resolve_comfyui_spec(
     workspace_dir: &Path,
     comfy: &ComfyUiProfile,
     slot: &ResolvedSlot,
 ) -> Result<ResolvedComfyUiSpec> {
     let workflow_template = load_comfy_workflow(workspace_dir, &comfy.workflow)?;
+    let output_node = match comfy.output_node {
+        Some(ref out_sel) => {
+            let selector = parse_comfy_node_selector(out_sel)?;
+            Some(resolve_comfy_node_selector(
+                &workflow_template,
+                &selector,
+                &comfy.workflow,
+                "output_node",
+            )?)
+        }
+        None => None,
+    };
     let mut bindings = Vec::with_capacity(comfy.bindings.len());
 
     for (target, value) in &comfy.bindings {
-        let (node_id, field) = parse_comfy_binding_path(target)?;
-        if !workflow_template.contains_key(node_id) {
-            return Err(UibeniError::Binding(format!(
-                "binding '{target}' references unknown ComfyUI node '{node_id}'"
-            )));
-        }
+        let (selector, field) = parse_comfy_binding_path(target)?;
+        let node_id =
+            resolve_comfy_node_selector(&workflow_template, &selector, &comfy.workflow, target)?;
 
         let resolved_val = match value {
             ComfyBindingValue::Bool(b) => Some(ResolvedComfyValue::Json(Value::Bool(*b))),
@@ -799,8 +1257,8 @@ pub fn resolve_comfyui_spec(
 
         if let Some(val) = resolved_val {
             bindings.push(ResolvedComfyBinding {
-                node_id: node_id.to_string(),
-                field: field.to_string(),
+                node_id,
+                field,
                 value: val,
             });
         }
@@ -808,6 +1266,7 @@ pub fn resolve_comfyui_spec(
 
     Ok(ResolvedComfyUiSpec {
         workflow_rel_path: sanitize_workspace_rel_path(&comfy.workflow)?,
+        output_node,
         timeout_ms: comfy.timeout_ms,
         poll_interval_ms: comfy.poll_interval_ms,
         workflow_template,
@@ -1001,13 +1460,242 @@ base_caption: "1girl"
     }
 
     #[test]
-    fn comfyui_rejects_ui_workflow_and_resolves_dual_bindings() {
-        let ui_json = r#"{"nodes": [{"id": 1}], "links": []}"#;
-        assert!(parse_comfy_workflow_json(ui_json).is_err());
+    fn comfyui_compiles_ui_workflow_and_resolves_title_and_dual_bindings() {
+        let incomplete_ui_json = r#"{"nodes": [{"id": 1}]}"#;
+        assert!(parse_comfy_workflow_json(incomplete_ui_json).is_err());
+
+        let ui_workflow = r#"{
+          "nodes": [
+            {
+              "id": 113,
+              "type": "Note",
+              "mode": 0,
+              "inputs": [],
+              "outputs": [],
+              "widgets_values": ["comment"]
+            },
+            {
+              "id": 456,
+              "type": "Bookmark (rgthree)",
+              "mode": 0,
+              "inputs": [],
+              "outputs": [],
+              "widgets_values": ["1", 0.7]
+            },
+            {
+              "id": 46,
+              "type": "UNETLoader",
+              "mode": 0,
+              "inputs": [
+                { "name": "unet_name", "type": "COMBO", "widget": { "name": "unet_name" }, "link": null },
+                { "name": "weight_dtype", "type": "COMBO", "widget": { "name": "weight_dtype" }, "link": null }
+              ],
+              "outputs": [{ "name": "MODEL", "type": "MODEL", "links": [10] }],
+              "widgets_values": ["anima_aestheticV11.safetensors", "default"]
+            },
+            {
+              "id": 125,
+              "type": "LoraLoaderModelOnly",
+              "mode": 4,
+              "inputs": [
+                { "name": "model", "type": "MODEL", "link": 10 },
+                { "name": "lora_name", "type": "COMBO", "widget": { "name": "lora_name" }, "link": null },
+                { "name": "strength_model", "type": "FLOAT", "widget": { "name": "strength_model" }, "link": null }
+              ],
+              "outputs": [{ "name": "MODEL", "type": "MODEL", "links": [11] }],
+              "widgets_values": ["ignored.safetensors", 1]
+            },
+            {
+              "id": 200,
+              "type": "Reroute",
+              "mode": 0,
+              "inputs": [{ "name": "", "type": "*", "link": 11 }],
+              "outputs": [{ "name": "", "type": "MODEL", "links": [12] }]
+            },
+            {
+              "id": 45,
+              "type": "CLIPTextEncode",
+              "mode": 0,
+              "title": "아니마 긍정 프롬프트",
+              "inputs": [
+                { "name": "text", "type": "STRING", "widget": { "name": "text" }, "link": null }
+              ],
+              "outputs": [{ "name": "CONDITIONING", "type": "CONDITIONING", "links": [13] }],
+              "widgets_values": ["default prompt"]
+            },
+            {
+              "id": 119,
+              "type": "EmptyLatentImage",
+              "mode": 0,
+              "inputs": [
+                { "name": "width", "type": "INT", "widget": { "name": "width" }, "link": null },
+                { "name": "height", "type": "INT", "widget": { "name": "height" }, "link": null },
+                { "name": "batch_size", "type": "INT", "widget": { "name": "batch_size" }, "link": null }
+              ],
+              "outputs": [{ "name": "LATENT", "type": "LATENT", "links": [14] }],
+              "widgets_values": [832, 1216, 1]
+            },
+            {
+              "id": 93,
+              "type": "LatentUpscaleBy",
+              "mode": 4,
+              "inputs": [
+                { "name": "samples", "type": "LATENT", "link": 14 },
+                { "name": "upscale_method", "type": "COMBO", "widget": { "name": "upscale_method" }, "link": null },
+                { "name": "scale_by", "type": "FLOAT", "widget": { "name": "scale_by" }, "link": null }
+              ],
+              "outputs": [{ "name": "LATENT", "type": "LATENT", "links": [15] }],
+              "widgets_values": ["nearest-exact", 0.75]
+            },
+            {
+              "id": 44,
+              "type": "KSampler",
+              "mode": 0,
+              "title": "Anima.Sampler",
+              "inputs": [
+                { "name": "model", "type": "MODEL", "link": 12 },
+                { "name": "positive", "type": "CONDITIONING", "link": 13 },
+                { "name": "latent_image", "type": "LATENT", "link": 15 },
+                { "name": "seed", "type": "INT", "widget": { "name": "seed" }, "link": null },
+                { "name": "steps", "type": "INT", "widget": { "name": "steps" }, "link": null },
+                { "name": "cfg", "type": "FLOAT", "widget": { "name": "cfg" }, "link": null },
+                { "name": "sampler_name", "type": "COMBO", "widget": { "name": "sampler_name" }, "link": null },
+                { "name": "scheduler", "type": "COMBO", "widget": { "name": "scheduler" }, "link": null },
+                { "name": "denoise", "type": "FLOAT", "widget": { "name": "denoise" }, "link": null }
+              ],
+              "outputs": [{ "name": "LATENT", "type": "LATENT", "links": [16] }],
+              "widgets_values": [42, "increment", 8, 1.0, "euler", "simple", 1.0]
+            },
+            {
+              "id": 121,
+              "type": "SaveImage",
+              "mode": 4,
+              "title": "중간 저장",
+              "inputs": [
+                { "name": "images", "type": "IMAGE", "link": 16 },
+                { "name": "filename_prefix", "type": "STRING", "widget": { "name": "filename_prefix" }, "link": null }
+              ],
+              "outputs": [],
+              "widgets_values": ["draft"]
+            },
+            {
+              "id": 107,
+              "type": "SaveImage",
+              "mode": 0,
+              "title": "IL로 다듬은 이미지 저장",
+              "inputs": [
+                { "name": "images", "type": "IMAGE", "link": 16 },
+                { "name": "filename_prefix", "type": "STRING", "widget": { "name": "filename_prefix" }, "link": null }
+              ],
+              "outputs": [],
+              "widgets_values": ["final"]
+            }
+          ],
+          "links": [
+            [10, 46, 0, 125, 0, "MODEL"],
+            [11, 125, 0, 200, 0, "MODEL"],
+            [12, 200, 0, 44, 0, "MODEL"],
+            [13, 45, 0, 44, 1, "CONDITIONING"],
+            [14, 119, 0, 93, 0, "LATENT"],
+            [15, 93, 0, 44, 2, "LATENT"],
+            [16, 44, 0, 107, 0, "IMAGE"]
+          ]
+        }"#;
+
+        let compiled = parse_comfy_workflow_json(ui_workflow).unwrap();
+        assert!(!compiled.contains_key("113"));
+        assert!(!compiled.contains_key("456"));
+        assert!(!compiled.contains_key("125"));
+        assert!(!compiled.contains_key("93"));
+        assert!(!compiled.contains_key("200"));
+        assert!(!compiled.contains_key("121"));
+        assert_eq!(compiled["44"]["inputs"]["model"], serde_json::json!(["46", 0]));
+        assert_eq!(
+            compiled["44"]["inputs"]["latent_image"],
+            serde_json::json!(["119", 0])
+        );
+        assert_eq!(compiled["44"]["inputs"]["seed"], serde_json::json!(42));
+        assert_eq!(compiled["44"]["inputs"]["steps"], serde_json::json!(8));
+        assert_eq!(
+            compiled["44"]["inputs"]["sampler_name"],
+            serde_json::json!("euler")
+        );
+        assert_eq!(
+            compiled["44"]["inputs"]["denoise"],
+            serde_json::json!(1.0)
+        );
+        assert_eq!(
+            compiled["45"]["_meta"]["title"],
+            serde_json::json!("아니마 긍정 프롬프트")
+        );
+        assert_eq!(
+            compiled["107"]["_meta"]["title"],
+            serde_json::json!("IL로 다듬은 이미지 저장")
+        );
 
         let dir = tempdir().unwrap();
         fs::create_dir_all(dir.path().join("workflows")).unwrap();
         fs::create_dir_all(dir.path().join("profiles")).unwrap();
+        fs::write(dir.path().join("workflows/ui.json"), ui_workflow).unwrap();
+        fs::write(
+            dir.path().join("profiles/ui.yaml"),
+            r#"
+backend: comfyui
+workflow: workflows/ui.json
+output_node: "@title(IL로 다듬은 이미지 저장)"
+bindings:
+  "@title(아니마 긍정 프롬프트).inputs.text": "{{natural}}, high detail"
+  "@title(Anima.Sampler).inputs.seed": "@seed"
+"#,
+        )
+        .unwrap();
+
+        let ui_profile = load_profile(dir.path(), "profiles/ui.yaml").unwrap();
+        let RenderProfile::Comfyui(ui_comfy) = ui_profile else {
+            panic!("expected comfyui profile");
+        };
+        let mut ui_vars = BTreeMap::new();
+        ui_vars.insert("natural".into(), "silver hair".into());
+        let ui_slot = ResolvedSlot {
+            id: "Riha_default".into(),
+            role: crate::manifest::SlotRole::Inline,
+            profile: Some("profiles/ui.yaml".into()),
+            output_rel_path: "assets/other/image/Riha_default.webp".into(),
+            vars: ui_vars,
+            depends_on: vec![],
+            depth: 0,
+            is_anchor: true,
+            selection: crate::manifest::SelectionState::Empty,
+            candidate_count: 0,
+            estimated_anlas: 0,
+        };
+        let resolved_ui = resolve_comfyui_spec(dir.path(), &ui_comfy, &ui_slot).unwrap();
+        assert_eq!(resolved_ui.output_node.as_deref(), Some("107"));
+        assert!(resolved_ui
+            .bindings
+            .iter()
+            .any(|b| b.node_id == "45" && b.field == "text"));
+        assert!(resolved_ui
+            .bindings
+            .iter()
+            .any(|b| b.node_id == "44" && b.value == ResolvedComfyValue::Seed { offset: 0 }));
+
+        let dup_title_wf: BTreeMap<String, Value> = serde_json::from_str(
+            r#"{
+              "1": { "class_type": "CLIPTextEncode", "inputs": { "text": "" }, "_meta": { "title": "Dup" } },
+              "2": { "class_type": "CLIPTextEncode", "inputs": { "text": "" }, "_meta": { "title": "Dup" } }
+            }"#,
+        )
+        .unwrap();
+        let dup_err = resolve_comfy_node_selector(
+            &dup_title_wf,
+            &ComfyNodeSelector::Title("Dup".into()),
+            "dup.json",
+            "test",
+        )
+        .unwrap_err();
+        assert!(dup_err.to_string().contains("multiple ComfyUI nodes"));
+
         fs::write(
             dir.path().join("workflows/dual.json"),
             r#"{

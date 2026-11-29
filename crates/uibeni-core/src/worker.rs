@@ -403,6 +403,7 @@ fn execute_comfyui_job(
     let job_id = job.id.clone();
     let images = client.poll_until_done(
         &prompt_id,
+        spec.output_node.as_deref(),
         spec.poll_interval_ms,
         spec.timeout_ms,
         || {
@@ -501,8 +502,7 @@ fn resolve_image_binding_path(
 }
 
 pub fn random_seed_u64() -> u64 {
-    let raw = (uuid::Uuid::new_v4().as_u128() & 0xFFFF_FFFF) as u64;
-    raw.min(2_147_483_647)
+    (uuid::Uuid::new_v4().as_u128() & 0x7FFF_FFFF) as u64
 }
 
 fn random_range_u64(min: u64, max: u64) -> u64 {
@@ -512,4 +512,22 @@ fn random_range_u64(min: u64, max: u64) -> u64 {
     let span = max - min + 1;
     let rand_val = (uuid::Uuid::new_v4().as_u128() as u64) % span;
     min + rand_val
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn random_seed_is_within_i32_positive_range_without_clamping() {
+        let mut max_hits = 0usize;
+        for _ in 0..64 {
+            let s = random_seed_u64();
+            assert!(s <= 2_147_483_647);
+            if s == 2_147_483_647 {
+                max_hits += 1;
+            }
+        }
+        assert!(max_hits < 4);
+    }
 }

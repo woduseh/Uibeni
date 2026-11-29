@@ -102,7 +102,7 @@ const SCHOOL_REF = portraitDataUrl({
 export function createDemoSnapshot(): StudioSnapshot {
   const now = Date.now();
   return {
-    workspace_dir: 'C:\\Users\\wodus\\ai-workspace\\uikobo\\ateliers\\fujimiya-hinano',
+    workspace_dir: 'D:\\ateliers\\fujimiya-hinano',
     workspace_name: '후지미야 히나노 화실 (미리보기)',
     default_profile: 'profiles/nai-v45-ref.yaml',
     target_bot_dir: '../works/bots/fujimiya-hinano',

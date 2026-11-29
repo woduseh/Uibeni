@@ -147,6 +147,8 @@ export interface ExportReport {
     inline_assets: CatalogInlineAsset[];
     icon_asset: string | null;
     missing_slots: string[];
+    axes_summary?: Record<string, string[]>;
+    uifumi_lorebook_block?: string;
   };
 }
 

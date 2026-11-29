@@ -48,11 +48,15 @@ pub struct ComfyInspectReport {
     pub node_count: usize,
     pub checkpoints: Vec<String>,
     pub unets: Vec<String>,
+    pub text_encoders: Vec<String>,
     pub loras: Vec<String>,
     pub vaes: Vec<String>,
+    pub upscale_models: Vec<String>,
     pub samplers: Vec<String>,
     pub schedulers: Vec<String>,
     pub sample_nodes: Vec<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub node_schemas: BTreeMap<String, Value>,
 }
 
 #[derive(Debug, Clone)]
@@ -217,7 +221,10 @@ impl ComfyUiClient {
         })
     }
 
-    pub fn inspect_environment(&self) -> Result<ComfyInspectReport> {
+    pub fn inspect_environment(
+        &self,
+        node_classes: Option<&[String]>,
+    ) -> Result<ComfyInspectReport> {
         let system = self.system_stats()?;
         let (status, body) = self.get_bytes("object_info", MAX_OBJECT_INFO_BYTES)?;
         if !(200..300).contains(&status) {
@@ -246,17 +253,51 @@ impl ComfyUiClient {
         let mut node_names: Vec<String> = obj.keys().cloned().collect();
         node_names.sort();
 
+        let mut lora_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        for item in extract_input_choices(obj, "LoraLoader", "lora_name") {
+            lora_set.insert(item);
+        }
+        for item in extract_input_choices(obj, "LoraLoaderModelOnly", "lora_name") {
+            lora_set.insert(item);
+        }
+
+        let mut node_schemas = BTreeMap::new();
+        if let Some(classes) = node_classes {
+            for cls in classes {
+                let key = cls.trim();
+                if key.is_empty() {
+                    continue;
+                }
+                if let Some(info) = obj.get(key) {
+                    node_schemas.insert(
+                        key.to_string(),
+                        json!({
+                            "found": true,
+                            "input": info.get("input").cloned().unwrap_or(Value::Null),
+                            "output": info.get("output").cloned().unwrap_or(Value::Null),
+                            "output_name": info.get("output_name").cloned().unwrap_or(Value::Null),
+                        }),
+                    );
+                } else {
+                    node_schemas.insert(key.to_string(), json!({ "found": false }));
+                }
+            }
+        }
+
         Ok(ComfyInspectReport {
             url: self.base_url.clone(),
             system,
             node_count: node_names.len(),
             checkpoints: extract_input_choices(obj, "CheckpointLoaderSimple", "ckpt_name"),
             unets: extract_input_choices(obj, "UNETLoader", "unet_name"),
-            loras: extract_input_choices(obj, "LoraLoader", "lora_name"),
+            text_encoders: extract_input_choices(obj, "CLIPLoader", "clip_name"),
+            loras: lora_set.into_iter().collect(),
             vaes: extract_input_choices(obj, "VAELoader", "vae_name"),
+            upscale_models: extract_input_choices(obj, "UpscaleModelLoader", "model_name"),
             samplers: extract_input_choices(obj, "KSampler", "sampler_name"),
             schedulers: extract_input_choices(obj, "KSampler", "scheduler"),
             sample_nodes: node_names.into_iter().take(60).collect(),
+            node_schemas,
         })
     }
 
@@ -465,7 +506,11 @@ impl ComfyUiClient {
         Ok(prompt_id.to_string())
     }
 
-    pub fn fetch_history_once(&self, prompt_id: &str) -> Result<ComfyHistoryPoll> {
+    pub fn fetch_history_once(
+        &self,
+        prompt_id: &str,
+        output_node: Option<&str>,
+    ) -> Result<ComfyHistoryPoll> {
         let encoded_id = percent_encode_segment(prompt_id);
         let (status, body) = self.get_bytes(&format!("history/{encoded_id}"), MAX_JSON_BYTES)?;
         if !(200..300).contains(&status) {
@@ -498,26 +543,16 @@ impl ComfyUiClient {
 
         let mut files = Vec::new();
         if let Some(outputs) = history.get("outputs").and_then(Value::as_object) {
-            for output_val in outputs.values() {
-                if let Some(imgs) = output_val.get("images").and_then(Value::as_array) {
-                    for img in imgs {
-                        if let Some(filename) = img
-                            .get("filename")
-                            .and_then(Value::as_str)
-                            .filter(|s| !s.trim().is_empty())
-                        {
-                            files.push((
-                                filename.to_string(),
-                                img.get("subfolder")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_string(),
-                                img.get("type")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("output")
-                                    .to_string(),
-                            ));
-                        }
+            if let Some(target_node) = output_node {
+                if let Some(output_val) = outputs.get(target_node) {
+                    collect_output_files(output_val, &mut files);
+                }
+            } else {
+                let mut keys: Vec<&String> = outputs.keys().collect();
+                keys.sort();
+                for k in keys {
+                    if let Some(output_val) = outputs.get(k) {
+                        collect_output_files(output_val, &mut files);
                     }
                 }
             }
@@ -530,10 +565,16 @@ impl ComfyUiClient {
             files
         };
         if selected.is_empty() {
+            let detail = match output_node {
+                Some(node_id) => format!(
+                    "ComfyUI job '{prompt_id}' finished without output images from target output_node '{node_id}'"
+                ),
+                None => format!("ComfyUI job '{prompt_id}' finished without output images"),
+            };
             return Err(UibeniError::Backend {
                 backend: "comfyui",
                 code: "COMFYUI_NO_IMAGE".to_string(),
-                message: format!("ComfyUI job '{prompt_id}' finished without output images"),
+                message: detail,
                 uncertain: false,
             });
         }
@@ -605,6 +646,7 @@ impl ComfyUiClient {
     pub fn poll_until_done<F>(
         &self,
         prompt_id: &str,
+        output_node: Option<&str>,
         poll_interval_ms: u64,
         timeout_ms: u64,
         mut should_abort: F,
@@ -626,7 +668,7 @@ impl ComfyUiClient {
                     uncertain: false,
                 });
             }
-            match self.fetch_history_once(prompt_id)? {
+            match self.fetch_history_once(prompt_id, output_node)? {
                 ComfyHistoryPoll::Completed(images) => return Ok(images),
                 ComfyHistoryPoll::Error(messages) => {
                     return Err(UibeniError::Backend {
@@ -707,6 +749,32 @@ impl ComfyUiClient {
     }
 }
 
+fn collect_output_files(output_val: &Value, files: &mut Vec<(String, String, String)>) {
+    for key in ["images", "webp", "gifs"] {
+        if let Some(imgs) = output_val.get(key).and_then(Value::as_array) {
+            for img in imgs {
+                if let Some(filename) = img
+                    .get("filename")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    files.push((
+                        filename.to_string(),
+                        img.get("subfolder")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string(),
+                        img.get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("output")
+                            .to_string(),
+                    ));
+                }
+            }
+        }
+    }
+}
+
 pub fn sha256_hex(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
     let mut out = String::with_capacity(64);
@@ -742,20 +810,30 @@ fn build_multipart_image(boundary: &str, filename: &str, mime: &str, bytes: &[u8
     body
 }
 
+// ComfyUI V1 schema returns `[["opt1", ...], {...}]`; V3 schema (v0.46+) returns `["COMBO", {"options": ["opt1", ...]}]`.
 fn extract_input_choices(
     object_info: &serde_json::Map<String, Value>,
     node_class: &str,
     field: &str,
 ) -> Vec<String> {
-    let Some(arr) = object_info
+    let Some(spec) = object_info
         .get(node_class)
         .and_then(|n| n.get("input"))
         .and_then(|i| i.get("required"))
         .and_then(|r| r.get(field))
         .and_then(Value::as_array)
-        .and_then(|spec| spec.first())
-        .and_then(Value::as_array)
     else {
+        return Vec::new();
+    };
+    let arr = spec
+        .first()
+        .and_then(Value::as_array)
+        .or_else(|| {
+            spec.get(1)
+                .and_then(|meta| meta.get("options"))
+                .and_then(Value::as_array)
+        });
+    let Some(arr) = arr else {
         return Vec::new();
     };
     arr.iter()

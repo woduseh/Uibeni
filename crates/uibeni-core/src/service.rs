@@ -9,7 +9,7 @@ use crate::{
     planner::{resolve_slot_plan, SlotPlanSummary},
     profile::{
         collect_effective_dependencies, estimate_slot_anlas, first_profile_static_ref_image,
-        load_profile, resolve_slot_profile_path, RenderProfile,
+        load_profile, resolve_comfyui_output_node, resolve_slot_profile_path, RenderProfile,
     },
     sheet::build_contact_sheet,
     store::{
@@ -44,6 +44,8 @@ pub struct EnvRequest {
     pub action: String,
     #[serde(default)]
     pub comfyui_url: Option<String>,
+    #[serde(default)]
+    pub node_classes: Option<Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -190,7 +192,7 @@ pub fn handle_env(req: &EnvRequest, runtime: &RuntimeConfig) -> Result<Value> {
                 runtime.comfyui_auth_header.clone(),
                 30_000,
             );
-            let report = comfy_client.inspect_environment()?;
+            let report = comfy_client.inspect_environment(req.node_classes.as_deref())?;
             Ok(serde_json::to_value(report)?)
         }
         other => Err(UibeniError::Manifest(format!(
@@ -547,7 +549,15 @@ fn batch_recover(ws: &Path, req: &BatchRequest, runtime: &RuntimeConfig) -> Resu
         }
         if job.backend == "comfyui" {
             if let Some(ref prompt_id) = job.remote_job_id {
-                match comfy.fetch_history_once(prompt_id) {
+                let output_node = load_profile(ws, &job.profile_path)
+                    .ok()
+                    .and_then(|p| match p {
+                        RenderProfile::Comfyui(comfy) => {
+                            resolve_comfyui_output_node(ws, &comfy).ok().flatten()
+                        }
+                        RenderProfile::Novelai(_) => None,
+                    });
+                match comfy.fetch_history_once(prompt_id, output_node.as_deref()) {
                     Ok(ComfyHistoryPoll::Completed(images)) => {
                         if let Some(first) = images.into_iter().next() {
                             let meta = json!({
@@ -800,7 +810,7 @@ pub fn handle_danbooru(req: &DanbooruRequest) -> Result<Value> {
     }
 }
 
-fn resolve_candidate_id_or_badge(
+pub fn resolve_candidate_id_or_badge(
     store: &AtelierStore,
     slot_id: &str,
     raw: &str,
