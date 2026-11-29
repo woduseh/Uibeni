@@ -13,6 +13,8 @@ pub struct StudioManifest {
     #[serde(default)]
     pub default_profile: Option<String>,
     #[serde(default)]
+    pub default_refine_profile: Option<String>,
+    #[serde(default)]
     pub target: Option<ExportTarget>,
     #[serde(default)]
     pub axes: BTreeMap<String, Vec<AxisItem>>,
@@ -119,6 +121,23 @@ impl<'de> Deserialize<'de> for AxisSelector {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SlotOverride {
+    pub when: BTreeMap<String, Vec<String>>,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub refine_profile: Option<String>,
+    #[serde(default)]
+    pub output_template: Option<String>,
+    #[serde(default)]
+    pub vars: BTreeMap<String, String>,
+    #[serde(default)]
+    pub export_format: Option<ExportFormat>,
+    #[serde(default)]
+    pub max_dimension: Option<u32>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SlotRule {
     #[serde(default)]
     pub name: Option<String>,
@@ -126,11 +145,17 @@ pub struct SlotRule {
     pub role: SlotRole,
     #[serde(default)]
     pub profile: Option<String>,
+    #[serde(default)]
+    pub refine_profile: Option<String>,
     pub id_template: String,
     #[serde(default)]
     pub output_template: Option<String>,
     #[serde(default)]
     pub matrix: BTreeMap<String, AxisSelector>,
+    #[serde(default)]
+    pub exclude_combos: Vec<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub overrides: Vec<SlotOverride>,
     #[serde(default)]
     pub vars: BTreeMap<String, String>,
 }
@@ -186,12 +211,24 @@ pub fn validate_manifest(manifest: &StudioManifest) -> Result<()> {
         ));
     }
     if let Some(target) = &manifest.target {
-        if let ExportFormat::WebpLossy { quality } = target.format {
-            if !(1..=100).contains(&quality) {
-                return Err(UibeniError::Manifest(format!(
-                    "webp_lossy quality must be 1..=100, got {quality}"
-                )));
+        validate_export_format(&target.format)?;
+    }
+    for rule in &manifest.rules {
+        for ov in &rule.overrides {
+            if let Some(fmt) = &ov.export_format {
+                validate_export_format(fmt)?;
             }
+        }
+    }
+    Ok(())
+}
+
+fn validate_export_format(format: &ExportFormat) -> Result<()> {
+    if let ExportFormat::WebpLossy { quality } = format {
+        if !(1..=100).contains(quality) {
+            return Err(UibeniError::Manifest(format!(
+                "webp_lossy quality must be 1..=100, got {quality}"
+            )));
         }
     }
     Ok(())

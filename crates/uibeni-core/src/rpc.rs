@@ -1,13 +1,15 @@
 use crate::{
     config::RuntimeConfig,
     error::Result,
+    init_workspace_with_options,
     service::{
-        handle_batch, handle_danbooru, handle_env, handle_export, handle_plan, handle_review,
-        handle_studio_snapshot, BatchRequest, DanbooruRequest, EnvRequest, ExportRequest,
-        PlanRequest, ReviewRequest, WorkerLauncher,
+        gc_workspace, handle_batch, handle_danbooru, handle_env, handle_export, handle_plan,
+        handle_review, handle_studio_snapshot, BatchRequest, DanbooruRequest, EnvRequest,
+        ExportRequest, PlanRequest, ReviewRequest, WorkerLauncher,
     },
     store::{AtelierStore, CropRect},
     worker::ensure_worker_spawned,
+    InitPreset,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -23,6 +25,8 @@ pub enum RpcRequest {
         profile: Option<String>,
         #[serde(default)]
         slot_filter: Option<String>,
+        #[serde(default)]
+        preflight: bool,
     },
     LoadStudioSnapshot {
         workspace_dir: String,
@@ -54,6 +58,24 @@ pub enum RpcRequest {
         slot_id: String,
         crop: Option<CropRect>,
     },
+    SetCropBatch {
+        workspace_dir: String,
+        slot_ids: Vec<String>,
+        crop: Option<CropRect>,
+    },
+    Gc {
+        workspace_dir: String,
+        #[serde(default)]
+        dry_run: bool,
+    },
+    InitWorkspace {
+        dir: String,
+        name: String,
+        #[serde(default)]
+        target_bot_dir: Option<String>,
+        #[serde(default)]
+        preset: Option<String>,
+    },
 }
 
 impl RpcRequest {
@@ -65,7 +87,10 @@ impl RpcRequest {
             | Self::LockPick { workspace_dir, .. }
             | Self::LockAllStaged { workspace_dir }
             | Self::UnlockSlot { workspace_dir, .. }
-            | Self::SetCrop { workspace_dir, .. } => Some(workspace_dir.as_str()),
+            | Self::SetCrop { workspace_dir, .. }
+            | Self::SetCropBatch { workspace_dir, .. }
+            | Self::Gc { workspace_dir, .. } => Some(workspace_dir.as_str()),
+            Self::InitWorkspace { dir, .. } => Some(dir.as_str()),
             Self::Batch(req) => Some(req.workspace_dir.as_str()),
             Self::Review(req) => Some(req.workspace_dir.as_str()),
             Self::Export(req) => Some(req.workspace_dir.as_str()),
@@ -85,11 +110,13 @@ pub fn dispatch_rpc(request: RpcRequest) -> Result<Value> {
             workspace_dir,
             profile,
             slot_filter,
+            preflight,
         } => {
             let plan = handle_plan(&PlanRequest {
                 workspace_dir,
                 profile,
                 slot_filter,
+                preflight,
             })?;
             Ok(serde_json::to_value(plan)?)
         }
@@ -181,6 +208,43 @@ pub fn dispatch_rpc(request: RpcRequest) -> Result<Value> {
             let mut store = AtelierStore::open(Path::new(&workspace_dir))?;
             let selection = store.set_slot_crop(&slot_id, crop, false)?;
             Ok(json!({ "selection": selection }))
+        }
+        RpcRequest::SetCropBatch {
+            workspace_dir,
+            slot_ids,
+            crop,
+        } => {
+            let mut store = AtelierStore::open(Path::new(&workspace_dir))?;
+            let mut updated = Vec::with_capacity(slot_ids.len());
+            for sid in &slot_ids {
+                updated.push(store.set_slot_crop(sid, crop.clone(), false)?);
+            }
+            Ok(json!({ "updated_count": updated.len(), "selections": updated }))
+        }
+        RpcRequest::Gc {
+            workspace_dir,
+            dry_run,
+        } => {
+            let report = gc_workspace(Path::new(&workspace_dir), dry_run)?;
+            Ok(serde_json::to_value(report)?)
+        }
+        RpcRequest::InitWorkspace {
+            dir,
+            name,
+            target_bot_dir,
+            preset,
+        } => {
+            let parsed_preset = InitPreset::parse(preset.as_deref().unwrap_or("hybrid"))?;
+            let manifest_path = init_workspace_with_options(
+                Path::new(&dir),
+                &name,
+                target_bot_dir.as_deref(),
+                parsed_preset,
+            )?;
+            Ok(json!({
+                "workspace_dir": dir,
+                "manifest_path": manifest_path.to_string_lossy().to_string(),
+            }))
         }
     }
 }

@@ -1,24 +1,31 @@
 use crate::{
-    comfyui::{ComfyHistoryPoll, ComfyUiClient},
+    comfyui::{extract_comfy_input_choices, ComfyHistoryPoll, ComfyUiClient},
     config::{validate_http_base_url, RuntimeConfig, TokenSource},
     danbooru::{search_tags, validate_tags},
     error::{Result, UibeniError},
     export::{export_workspace, ExportOptions, ExportReport},
+    imgops::{ensure_thumbnail_from_file, thumb_abs_path, thumb_rel_path, THUMB_DIR_NAME},
     ingest::{ingest_candidates, prepare_edit, IngestItem, PrepareEditRequest},
     manifest::{load_manifest, SelectionState, SlotRole},
     novelai::NovelAiClient,
-    planner::{resolve_slot_plan, SlotPlanSummary},
+    planner::{resolve_slot_plan, PreflightIssue, SlotPlanSummary},
     profile::{
-        collect_effective_dependencies, estimate_slot_anlas, first_profile_static_ref_image,
-        load_profile, resolve_comfyui_output_node, resolve_slot_profile_path, RenderProfile,
+        collect_effective_dependencies, collect_profile_static_image_refs, estimate_slot_anlas,
+        extract_comfy_workflow_preflight_checks, first_profile_static_ref_image,
+        load_comfy_workflow, load_profile, resolve_comfyui_output_node, resolve_slot_profile_path,
+        resolve_slot_refine_profile_path, RenderProfile,
     },
-    sheet::{build_contact_sheet, build_mega_contact_sheets},
+    sheet::{
+        build_contact_sheet_with_options, build_mega_contact_sheets_with_options,
+        ContactSheetOptions,
+    },
     store::{
-        AtelierStore, CropRect, JobRecord, JobStatus, NewJobInput, QueueCounts, WorkerLeaseInfo,
+        AtelierStore, CropRect, JobRecord, JobStatus, NewJobInput, QueueCounts,
+        ReviewDecisionTxInput, WorkerLeaseInfo,
     },
     worker::{
-        ensure_worker_spawned, random_seed_u64, run_worker_until_idle, save_candidate_and_complete,
-        WorkerOptions,
+        ensure_worker_spawned, random_seed_u64, read_live_progress, run_worker_until_idle,
+        save_comfy_outputs_and_complete, LiveProgressInfo, WorkerOptions,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -56,6 +63,8 @@ pub struct PlanRequest {
     pub profile: Option<String>,
     #[serde(default)]
     pub slot_filter: Option<String>,
+    #[serde(default)]
+    pub preflight: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -78,6 +87,8 @@ pub struct BatchRequest {
     pub batch_id: Option<String>,
     #[serde(default)]
     pub acknowledge_discard: Option<bool>,
+    #[serde(default)]
+    pub stage: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -138,6 +149,10 @@ pub struct ReviewRequest {
     pub allow_multi_hop: Option<bool>,
     #[serde(default)]
     pub ingests: Option<Vec<IngestItem>>,
+    #[serde(default)]
+    pub inspect_roi: Option<CropRect>,
+    #[serde(default)]
+    pub inline_image: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -149,6 +164,10 @@ pub struct ExportRequest {
     pub dry_run: bool,
     #[serde(default)]
     pub slot_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
+    pub prune_orphans: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -241,6 +260,13 @@ pub fn handle_env(req: &EnvRequest, runtime: &RuntimeConfig) -> Result<Value> {
 }
 
 pub fn handle_plan(req: &PlanRequest) -> Result<SlotPlanSummary> {
+    handle_plan_with_runtime(req, None)
+}
+
+pub fn handle_plan_with_runtime(
+    req: &PlanRequest,
+    runtime_override: Option<&RuntimeConfig>,
+) -> Result<SlotPlanSummary> {
     let ws = Path::new(&req.workspace_dir);
     let manifest = load_manifest(ws)?;
     let mut plan = resolve_slot_plan(&manifest)?;
@@ -268,6 +294,9 @@ pub fn handle_plan(req: &PlanRequest) -> Result<SlotPlanSummary> {
     let mut locked_slots = 0usize;
     let mut incomplete_slots = 0usize;
     let mut estimated_anlas_total = 0u32;
+    let mut preflight_issues: Vec<PreflightIssue> = Vec::new();
+    let mut checked_static_refs: BTreeSet<String> = BTreeSet::new();
+    let mut comfy_workflows_to_check: BTreeSet<String> = BTreeSet::new();
 
     for slot in &mut plan.slots {
         if let Some(sel) = selections.get(&slot.id) {
@@ -288,6 +317,14 @@ pub fn handle_plan(req: &PlanRequest) -> Result<SlotPlanSummary> {
                 let maybe = if ws.join(&profile_path).is_file() {
                     Some(load_profile(ws, &profile_path)?)
                 } else {
+                    if req.preflight {
+                        preflight_issues.push(PreflightIssue {
+                            severity: "error".to_string(),
+                            code: "PROFILE_MISSING".to_string(),
+                            target: profile_path.clone(),
+                            message: format!("profile file '{}' not found", profile_path),
+                        });
+                    }
                     None
                 };
                 profile_cache.insert(profile_path.clone(), maybe);
@@ -298,6 +335,105 @@ pub fn handle_plan(req: &PlanRequest) -> Result<SlotPlanSummary> {
                 slot.estimated_anlas = anlas;
                 if matches!(slot.selection, SelectionState::Empty) {
                     estimated_anlas_total = estimated_anlas_total.saturating_add(anlas);
+                }
+                if req.preflight {
+                    for rel_img in collect_profile_static_image_refs(profile, slot) {
+                        if checked_static_refs.insert(rel_img.clone())
+                            && !ws.join(&rel_img).is_file()
+                        {
+                            preflight_issues.push(PreflightIssue {
+                                severity: "error".to_string(),
+                                code: "REF_IMAGE_MISSING".to_string(),
+                                target: rel_img.clone(),
+                                message: format!(
+                                    "static @image('{rel_img}') referenced by slot '{}' not found",
+                                    slot.id
+                                ),
+                            });
+                        }
+                    }
+                    if let RenderProfile::Comfyui(comfy) = profile {
+                        comfy_workflows_to_check.insert(comfy.workflow.clone());
+                    }
+                }
+            }
+        }
+    }
+
+    if req.preflight && !comfy_workflows_to_check.is_empty() {
+        let loaded_rt = if let Some(rt) = runtime_override {
+            Ok(rt.clone())
+        } else {
+            RuntimeConfig::load()
+        };
+        if let Ok(rt) = loaded_rt {
+            let client = ComfyUiClient::new(
+                rt.comfyui_url.clone(),
+                rt.comfyui_auth_header.clone(),
+                15_000,
+            );
+            match client.fetch_object_info_map() {
+                Ok(object_info) => {
+                    for wf_path in &comfy_workflows_to_check {
+                        match load_comfy_workflow(ws, wf_path) {
+                            Ok(workflow) => {
+                                let checks = extract_comfy_workflow_preflight_checks(&workflow);
+                                for check in checks {
+                                    if !object_info.contains_key(&check.class_type) {
+                                        preflight_issues.push(PreflightIssue {
+                                            severity: "error".to_string(),
+                                            code: "COMFYUI_NODE_MISSING".to_string(),
+                                            target: format!("{wf_path}#{}", check.node_id),
+                                            message: format!(
+                                                "ComfyUI node class '{}' (node {}) is not installed on {}",
+                                                check.class_type, check.node_id, rt.comfyui_url
+                                            ),
+                                        });
+                                        continue;
+                                    }
+                                    for (field, value) in check.combo_inputs {
+                                        let choices = extract_comfy_input_choices(
+                                            &object_info,
+                                            &check.class_type,
+                                            &field,
+                                        );
+                                        if !choices.is_empty()
+                                            && !comfy_choice_matches(&choices, &value)
+                                        {
+                                            preflight_issues.push(PreflightIssue {
+                                                severity: "error".to_string(),
+                                                code: "COMFYUI_ASSET_MISSING".to_string(),
+                                                target: format!(
+                                                    "{wf_path}#{}.inputs.{field}",
+                                                    check.node_id
+                                                ),
+                                                message: format!(
+                                                    "{}.{} = '{}' is not available on ComfyUI server ({})",
+                                                    check.class_type, field, value, rt.comfyui_url
+                                                ),
+                                            });
+                                        }
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                preflight_issues.push(PreflightIssue {
+                                    severity: "error".to_string(),
+                                    code: "COMFYUI_WORKFLOW_INVALID".to_string(),
+                                    target: wf_path.clone(),
+                                    message: err.to_string(),
+                                });
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    preflight_issues.push(PreflightIssue {
+                        severity: "error".to_string(),
+                        code: "COMFYUI_UNREACHABLE".to_string(),
+                        target: rt.comfyui_url,
+                        message: format!("preflight could not reach ComfyUI /object_info: {err}"),
+                    });
                 }
             }
         }
@@ -310,8 +446,16 @@ pub fn handle_plan(req: &PlanRequest) -> Result<SlotPlanSummary> {
     plan.staged_slots = staged_slots;
     plan.locked_slots = locked_slots;
     plan.estimated_anlas_total = estimated_anlas_total;
+    plan.preflight_issues = preflight_issues;
 
     Ok(plan)
+}
+
+fn comfy_choice_matches(choices: &[String], wanted: &str) -> bool {
+    let norm_wanted = wanted.replace('\\', "/");
+    choices
+        .iter()
+        .any(|c| c == wanted || c.replace('\\', "/") == norm_wanted)
 }
 
 pub fn handle_batch(
@@ -322,6 +466,7 @@ pub fn handle_batch(
     let ws = Path::new(&req.workspace_dir);
     match req.action.as_str() {
         "enqueue" => batch_enqueue(ws, req, runtime, launcher),
+        "refine" => batch_refine(ws, req, runtime, launcher),
         "status" => {
             let store = AtelierStore::open(ws)?;
             let counts = store.queue_counts(req.batch_id.as_deref())?;
@@ -329,6 +474,7 @@ pub fn handle_batch(
             Ok(json!({
                 "paused": store.is_paused()?,
                 "lease": store.read_lease()?,
+                "live_progress": read_live_progress(ws),
                 "counts": counts,
                 "jobs": jobs,
             }))
@@ -389,21 +535,25 @@ pub fn handle_batch(
         }
         "recover" => batch_recover(ws, req, runtime),
         other => Err(UibeniError::Manifest(format!(
-            "unsupported uibeni_batch action '{other}' (expected enqueue|status|pause|resume|cancel|recover)"
+            "unsupported uibeni_batch action '{other}' (expected enqueue|refine|status|pause|resume|cancel|recover)"
         ))),
     }
 }
 
-fn batch_enqueue(
+struct PreparedBatch {
+    batch_id: String,
+    jobs: Vec<NewJobInput>,
+    total_estimated_anlas: u32,
+    max_anlas: u32,
+}
+
+fn prepare_batch_jobs(
     ws: &Path,
     req: &BatchRequest,
-    runtime: &RuntimeConfig,
-    launcher: &WorkerLauncher,
-) -> Result<Value> {
+    selections: &BTreeMap<String, crate::store::SelectionRecord>,
+) -> Result<Option<PreparedBatch>> {
     let manifest = load_manifest(ws)?;
     let plan = resolve_slot_plan(&manifest)?;
-    let mut store = AtelierStore::open(ws)?;
-    let selections = store.list_selections()?;
 
     let target_slots: Vec<_> = if let Some(ref requested) = req.slot_ids {
         if requested.is_empty() {
@@ -444,12 +594,7 @@ fn batch_enqueue(
     };
 
     if target_slots.is_empty() {
-        return Ok(json!({
-            "batch_id": Value::Null,
-            "enqueued": 0,
-            "message": "no incomplete slots to enqueue",
-            "counts": store.queue_counts(None)?,
-        }));
+        return Ok(None);
     }
 
     let samples_per_slot = req.samples_per_slot.unwrap_or(1).max(1);
@@ -490,19 +635,40 @@ fn batch_enqueue(
         }
         let deps = collect_effective_dependencies(ws, profile, slot)?;
         let backend = profile.backend_name().to_string();
+        let stage = req
+            .stage
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("final")
+            .to_string();
+        let native_chunk = match profile {
+            RenderProfile::Comfyui(comfy) if comfy.batch_size_binding.is_some() => {
+                comfy.max_batch_size.clamp(1, 16) as usize
+            }
+            _ => 1,
+        };
 
-        for sample_idx in 1..=samples_per_slot {
+        let mut remaining = samples_per_slot;
+        let mut next_sample_idx = 1usize;
+        while remaining > 0 {
+            let chunk = remaining.min(native_chunk);
             new_jobs.push(NewJobInput {
                 id: format!("job_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
                 batch_id: batch_id.clone(),
                 slot_id: slot.id.clone(),
                 profile_path: profile_path.clone(),
                 backend: backend.clone(),
-                sample_index: sample_idx as u32,
+                sample_index: next_sample_idx as u32,
                 seed: random_seed_u64(),
                 depends_on: deps.clone(),
-                estimated_anlas: slot_anlas,
+                estimated_anlas: slot_anlas.saturating_mul(chunk as u32),
+                batch_size: chunk as u32,
+                stage: stage.clone(),
+                parent_candidate_id: None,
             });
+            remaining -= chunk;
+            next_sample_idx += chunk;
         }
     }
 
@@ -514,8 +680,23 @@ fn batch_enqueue(
         });
     }
 
-    store.set_paused(false)?;
-    let inserted = store.enqueue_batch(&new_jobs)?;
+    Ok(Some(PreparedBatch {
+        batch_id,
+        jobs: new_jobs,
+        total_estimated_anlas,
+        max_anlas,
+    }))
+}
+
+fn finish_enqueued_batch(
+    ws: &Path,
+    store: &AtelierStore,
+    prepared: &PreparedBatch,
+    inserted: &[JobRecord],
+    wait_ms_opt: Option<u64>,
+    runtime: &RuntimeConfig,
+    launcher: &WorkerLauncher,
+) -> Result<Value> {
     let queued_count = inserted
         .iter()
         .filter(|j| j.status == JobStatus::Queued)
@@ -531,12 +712,12 @@ fn batch_enqueue(
         false
     };
 
-    let wait_ms = req.wait_ms.unwrap_or(0).min(MAX_WAIT_MS);
+    let wait_ms = wait_ms_opt.unwrap_or(0).min(MAX_WAIT_MS);
     if wait_ms > 0 && queued_count > 0 {
         let start = Instant::now();
         let deadline = Duration::from_millis(wait_ms);
         while start.elapsed() < deadline {
-            let current_jobs = store.list_jobs(Some(&batch_id), None)?;
+            let current_jobs = store.list_jobs(Some(&prepared.batch_id), None)?;
             if current_jobs.iter().all(|j| j.status.is_terminal_or_parked()) {
                 break;
             }
@@ -544,20 +725,208 @@ fn batch_enqueue(
         }
     }
 
-    let final_jobs = store.list_jobs(Some(&batch_id), None)?;
-    let counts = store.queue_counts(Some(&batch_id))?;
+    let final_jobs = store.list_jobs(Some(&prepared.batch_id), None)?;
+    let counts = store.queue_counts(Some(&prepared.batch_id))?;
 
     Ok(json!({
-        "batch_id": batch_id,
+        "batch_id": prepared.batch_id,
         "enqueued": inserted.len(),
         "initial_queued": queued_count,
         "initial_waiting_anchor": waiting_count,
-        "estimated_anlas": total_estimated_anlas,
-        "max_anlas": max_anlas,
+        "estimated_anlas": prepared.total_estimated_anlas,
+        "max_anlas": prepared.max_anlas,
         "worker_started": worker_started,
         "counts": counts,
         "jobs": final_jobs,
     }))
+}
+
+fn batch_enqueue(
+    ws: &Path,
+    req: &BatchRequest,
+    runtime: &RuntimeConfig,
+    launcher: &WorkerLauncher,
+) -> Result<Value> {
+    let mut store = AtelierStore::open(ws)?;
+    let selections = store.list_selections()?;
+    let Some(prepared) = prepare_batch_jobs(ws, req, &selections)? else {
+        return Ok(json!({
+            "batch_id": Value::Null,
+            "enqueued": 0,
+            "message": "no incomplete slots to enqueue",
+            "counts": store.queue_counts(None)?,
+        }));
+    };
+
+    let inserted = store.clear_staged_and_enqueue_batch(&[], &prepared.jobs, true)?;
+    finish_enqueued_batch(ws, &store, &prepared, &inserted, req.wait_ms, runtime, launcher)
+}
+
+fn batch_refine(
+    ws: &Path,
+    req: &BatchRequest,
+    runtime: &RuntimeConfig,
+    launcher: &WorkerLauncher,
+) -> Result<Value> {
+    let manifest = load_manifest(ws)?;
+    let plan = resolve_slot_plan(&manifest)?;
+    let mut store = AtelierStore::open(ws)?;
+    let selections = store.list_selections()?;
+
+    let target_slots: Vec<(&crate::planner::ResolvedSlot, String)> =
+        if let Some(ref requested) = req.slot_ids {
+            if requested.is_empty() {
+                return Err(UibeniError::Manifest(
+                    "slot_ids must not be empty when specified".to_string(),
+                ));
+            }
+            let mut out = Vec::with_capacity(requested.len());
+            let mut seen = BTreeSet::new();
+            for id in requested {
+                if !seen.insert(id.as_str()) {
+                    continue;
+                }
+                let slot = plan
+                    .slots
+                    .iter()
+                    .find(|s| &s.id == id)
+                    .ok_or_else(|| {
+                        UibeniError::NotFound(format!("slot '{id}' not found in manifest"))
+                    })?;
+                let sel = selections.get(&slot.id);
+                match sel.map(|s| &s.state) {
+                    Some(SelectionState::Locked { .. }) => {
+                        return Err(UibeniError::SlotLocked(slot.id.clone()));
+                    }
+                    Some(SelectionState::Staged { candidate_id }) => {
+                        out.push((slot, candidate_id.clone()));
+                    }
+                    _ => {
+                        return Err(UibeniError::Manifest(format!(
+                            "slot '{}' has no staged candidate to refine (stage a draft candidate first)",
+                            slot.id
+                        )));
+                    }
+                }
+            }
+            out
+        } else {
+            plan.slots
+                .iter()
+                .filter_map(|slot| match selections.get(&slot.id).map(|s| &s.state) {
+                    Some(SelectionState::Staged { candidate_id }) => {
+                        Some((slot, candidate_id.clone()))
+                    }
+                    _ => None,
+                })
+                .collect()
+        };
+
+    if target_slots.is_empty() {
+        return Ok(json!({
+            "batch_id": Value::Null,
+            "enqueued": 0,
+            "message": "no staged slots to refine",
+            "counts": store.queue_counts(None)?,
+        }));
+    }
+
+    let samples_per_slot = req.samples_per_slot.unwrap_or(1).max(1);
+    let max_images = req.max_images.unwrap_or(DEFAULT_MAX_IMAGES).max(1);
+    let max_anlas = req.max_anlas.unwrap_or(0);
+    let total_images = target_slots.len().saturating_mul(samples_per_slot);
+    if total_images > max_images {
+        return Err(UibeniError::BatchLimitExceeded {
+            requested: total_images,
+            max_images,
+        });
+    }
+
+    let batch_id = format!("batch_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+    let mut profile_cache: BTreeMap<String, RenderProfile> = BTreeMap::new();
+    let mut new_jobs = Vec::with_capacity(total_images);
+    let mut total_estimated_anlas = 0u32;
+    let mut anlas_reasons = Vec::new();
+
+    for (slot, parent_cand_id) in &target_slots {
+        let primary_profile = resolve_slot_profile_path(&manifest, slot, None)
+            .ok()
+            .and_then(|p_path| {
+                if !profile_cache.contains_key(&p_path) && ws.join(&p_path).is_file() {
+                    if let Ok(loaded) = load_profile(ws, &p_path) {
+                        profile_cache.insert(p_path.clone(), loaded);
+                    }
+                }
+                profile_cache.get(&p_path).cloned()
+            });
+        let refine_path = resolve_slot_refine_profile_path(
+            &manifest,
+            slot,
+            primary_profile.as_ref(),
+            req.profile.as_deref(),
+        )?;
+        if !profile_cache.contains_key(&refine_path) {
+            let loaded = load_profile(ws, &refine_path)?;
+            profile_cache.insert(refine_path.clone(), loaded);
+        }
+        let profile = &profile_cache[&refine_path];
+        let slot_anlas = estimate_slot_anlas(profile, slot)?;
+        let slot_total_anlas = slot_anlas.saturating_mul(samples_per_slot as u32);
+        if slot_total_anlas > 0 {
+            total_estimated_anlas = total_estimated_anlas.saturating_add(slot_total_anlas);
+            if anlas_reasons.len() < 4 {
+                anlas_reasons.push(format!(
+                    "{} ({} Anlas x {})",
+                    slot.id, slot_anlas, samples_per_slot
+                ));
+            }
+        }
+        let backend = profile.backend_name().to_string();
+        let native_chunk = match profile {
+            RenderProfile::Comfyui(comfy) if comfy.batch_size_binding.is_some() => {
+                comfy.max_batch_size.clamp(1, 16) as usize
+            }
+            _ => 1,
+        };
+        let mut remaining = samples_per_slot;
+        let mut next_sample_idx = 1usize;
+        while remaining > 0 {
+            let chunk = remaining.min(native_chunk);
+            new_jobs.push(NewJobInput {
+                id: format!("job_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
+                batch_id: batch_id.clone(),
+                slot_id: slot.id.clone(),
+                profile_path: refine_path.clone(),
+                backend: backend.clone(),
+                sample_index: next_sample_idx as u32,
+                seed: random_seed_u64(),
+                depends_on: Vec::new(),
+                estimated_anlas: slot_anlas.saturating_mul(chunk as u32),
+                batch_size: chunk as u32,
+                stage: "refine".to_string(),
+                parent_candidate_id: Some(parent_cand_id.clone()),
+            });
+            remaining -= chunk;
+            next_sample_idx += chunk;
+        }
+    }
+
+    if total_estimated_anlas > max_anlas {
+        return Err(UibeniError::BudgetExceeded {
+            estimated_anlas: total_estimated_anlas,
+            max_anlas,
+            reason: anlas_reasons.join(", "),
+        });
+    }
+
+    let prepared = PreparedBatch {
+        batch_id,
+        jobs: new_jobs,
+        total_estimated_anlas,
+        max_anlas,
+    };
+    let inserted = store.clear_staged_and_enqueue_batch(&[], &prepared.jobs, true)?;
+    finish_enqueued_batch(ws, &store, &prepared, &inserted, req.wait_ms, runtime, launcher)
 }
 
 fn batch_recover(ws: &Path, req: &BatchRequest, runtime: &RuntimeConfig) -> Result<Value> {
@@ -596,24 +965,20 @@ fn batch_recover(ws: &Path, req: &BatchRequest, runtime: &RuntimeConfig) -> Resu
                         }
                         RenderProfile::Novelai(_) => None,
                     });
-                match comfy.fetch_history_once(prompt_id, output_node.as_deref()) {
+                match comfy.fetch_history_once_with_limit(
+                    prompt_id,
+                    output_node.as_deref(),
+                    job.batch_size.max(1) as usize,
+                ) {
                     Ok(ComfyHistoryPoll::Completed(images)) => {
-                        if let Some(first) = images.into_iter().next() {
-                            let meta = json!({
-                                "backend": "comfyui",
-                                "recovered": true,
-                                "prompt_id": prompt_id,
-                                "remote_filename": first.filename,
-                                "seed": job.seed,
-                            });
-                            save_candidate_and_complete(
+                        if !images.is_empty() {
+                            save_comfy_outputs_and_complete(
                                 &mut store,
                                 &job,
-                                &first.bytes,
-                                &first.ext,
-                                first.width,
-                                first.height,
-                                meta,
+                                &images,
+                                None,
+                                prompt_id,
+                                true,
                             )?;
                             recovered_completed.push(job.id.clone());
                         }
@@ -694,6 +1059,12 @@ pub fn handle_review(
             let store = AtelierStore::open(ws)?;
             let selections = store.list_selections()?;
             let counts = store.queue_counts(None)?;
+            let include_rejected = req.include_rejected.unwrap_or(false);
+            let mut all_cands = if req.slot_id.is_none() {
+                Some(store.list_all_candidates(include_rejected)?)
+            } else {
+                None
+            };
 
             let mut slots_json = Vec::new();
             for slot in &plan.slots {
@@ -706,8 +1077,11 @@ pub fn handle_review(
                     .get(&slot.id)
                     .map(|s| s.state.clone())
                     .unwrap_or_default();
-                let cands =
-                    store.list_candidates(&slot.id, req.include_rejected.unwrap_or(false))?;
+                let cands = if let Some(ref mut map) = all_cands {
+                    map.remove(&slot.id).unwrap_or_default()
+                } else {
+                    store.list_candidates(&slot.id, include_rejected)?
+                };
                 slots_json.push(json!({
                     "slot_id": slot.id,
                     "role": slot.role,
@@ -727,6 +1101,10 @@ pub fn handle_review(
         }
         "contact_sheet" => {
             let include_rejected = req.include_rejected.unwrap_or(false);
+            let sheet_opts = ContactSheetOptions {
+                include_rejected,
+                inspect_roi: req.inspect_roi.clone(),
+            };
             if let Some(slot_id) = req
                 .slot_id
                 .as_deref()
@@ -734,7 +1112,7 @@ pub fn handle_review(
                 .filter(|s| !s.is_empty())
             {
                 if req.slot_ids.as_ref().map(|v| v.is_empty()).unwrap_or(true) {
-                    let report = build_contact_sheet(ws, slot_id, include_rejected)?;
+                    let report = build_contact_sheet_with_options(ws, slot_id, &sheet_opts)?;
                     return Ok(serde_json::to_value(report)?);
                 }
             }
@@ -787,7 +1165,7 @@ pub fn handle_review(
 
             let max_per_sheet = req.max_slots_per_sheet.unwrap_or(8);
             let report =
-                build_mega_contact_sheets(ws, &target_ids, include_rejected, max_per_sheet)?;
+                build_mega_contact_sheets_with_options(ws, &target_ids, max_per_sheet, &sheet_opts)?;
             Ok(serde_json::to_value(report)?)
         }
         "decide" => handle_review_decide(ws, req, runtime, launcher),
@@ -891,10 +1269,6 @@ pub fn handle_review(
                 .slot_id
                 .as_deref()
                 .ok_or_else(|| UibeniError::Manifest("reroll requires 'slot_id'".to_string()))?;
-            let mut store = AtelierStore::open(ws)?;
-            store.clear_staged_for_reroll(slot_id)?;
-            drop(store);
-
             let batch_req = BatchRequest {
                 workspace_dir: req.workspace_dir.clone(),
                 action: "enqueue".to_string(),
@@ -906,8 +1280,32 @@ pub fn handle_review(
                 wait_ms: req.wait_ms,
                 batch_id: None,
                 acknowledge_discard: None,
+                stage: None,
             };
-            batch_enqueue(ws, &batch_req, runtime, launcher)
+            let mut store = AtelierStore::open(ws)?;
+            let selections = store.list_selections()?;
+            let Some(prepared) = prepare_batch_jobs(ws, &batch_req, &selections)? else {
+                return Ok(json!({
+                    "batch_id": Value::Null,
+                    "enqueued": 0,
+                    "message": "no slot to reroll",
+                    "counts": store.queue_counts(None)?,
+                }));
+            };
+            let inserted = store.clear_staged_and_enqueue_batch(
+                &[slot_id.to_string()],
+                &prepared.jobs,
+                true,
+            )?;
+            finish_enqueued_batch(
+                ws,
+                &store,
+                &prepared,
+                &inserted,
+                batch_req.wait_ms,
+                runtime,
+                launcher,
+            )
         }
         other => Err(UibeniError::Manifest(format!(
             "unsupported uibeni_review action '{other}' (expected summary|contact_sheet|stage_pick|reject|reroll|decide|prepare_edit|ingest)"
@@ -922,43 +1320,6 @@ fn handle_review_decide(
     launcher: &WorkerLauncher,
 ) -> Result<Value> {
     let mut store = AtelierStore::open(ws)?;
-    let mut rejected_count = 0usize;
-    let mut staged_count = 0usize;
-    let mut cropped_count = 0usize;
-    let mut promoted_waiting_jobs = 0usize;
-    let mut selections = BTreeMap::new();
-
-    if let Some(ref rejects) = req.rejects {
-        for (slot_id, raw_ids) in rejects {
-            if raw_ids.is_empty() {
-                continue;
-            }
-            let mut resolved = Vec::with_capacity(raw_ids.len());
-            for raw in raw_ids {
-                resolved.push(resolve_candidate_id_or_badge(&store, slot_id, raw)?);
-            }
-            rejected_count += store.reject_candidates(slot_id, &resolved, true)?;
-        }
-    }
-
-    if let Some(ref picks) = req.picks {
-        for (slot_id, raw_cid) in picks {
-            let resolved_cid = resolve_candidate_id_or_badge(&store, slot_id, raw_cid)?;
-            let (sel, promoted) = store.stage_pick(slot_id, &resolved_cid)?;
-            staged_count += 1;
-            promoted_waiting_jobs += promoted;
-            selections.insert(slot_id.clone(), sel);
-        }
-    }
-
-    if let Some(ref crops) = req.crops {
-        for (slot_id, rect) in crops {
-            let sel = store.set_slot_crop(slot_id, Some(rect.clone()), true)?;
-            cropped_count += 1;
-            selections.insert(slot_id.clone(), sel);
-        }
-    }
-
     let reroll_list: Vec<String> = req
         .reroll_slots
         .as_deref()
@@ -968,50 +1329,85 @@ fn handle_review_decide(
         .filter(|s| !s.is_empty())
         .collect();
 
-    if !reroll_list.is_empty() {
-        for slot_id in &reroll_list {
-            store.clear_staged_for_reroll(slot_id)?;
-        }
-        drop(store);
-
+    let prepared_reroll = if !reroll_list.is_empty() {
+        let current_selections = store.list_selections()?;
         let batch_req = BatchRequest {
             workspace_dir: req.workspace_dir.clone(),
             action: "enqueue".to_string(),
             profile: req.profile.clone(),
-            slot_ids: Some(reroll_list),
+            slot_ids: Some(reroll_list.clone()),
             samples_per_slot: Some(req.samples_per_slot.unwrap_or(1).max(1)),
             max_anlas: Some(req.max_anlas.unwrap_or(0)),
             max_images: Some(DEFAULT_MAX_IMAGES),
             wait_ms: req.wait_ms,
             batch_id: None,
             acknowledge_discard: None,
+            stage: None,
         };
-        let reroll_batch = batch_enqueue(ws, &batch_req, runtime, launcher)?;
+        prepare_batch_jobs(ws, &batch_req, &current_selections)?
+    } else {
+        None
+    };
+
+    let tx_input = ReviewDecisionTxInput {
+        rejects: req.rejects.clone().unwrap_or_default(),
+        picks: req.picks.clone().unwrap_or_default(),
+        crops: req.crops.clone().unwrap_or_default(),
+        reroll_slots: reroll_list,
+        reroll_jobs: prepared_reroll
+            .as_ref()
+            .map(|p| p.jobs.clone())
+            .unwrap_or_default(),
+        by_agent: true,
+    };
+    let tx_out = store.apply_review_decision(&tx_input)?;
+
+    if let Some(ref prepared) = prepared_reroll {
+        let reroll_batch = finish_enqueued_batch(
+            ws,
+            &store,
+            prepared,
+            &tx_out.reroll_inserted,
+            req.wait_ms,
+            runtime,
+            launcher,
+        )?;
+        let reroll_worker_started = reroll_batch
+            .get("worker_started")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let worker_started = if reroll_worker_started {
+            true
+        } else if tx_out.promoted_waiting_jobs > 0 && !store.is_paused()? {
+            launch_worker(ws, runtime, launcher)?
+        } else {
+            false
+        };
         return Ok(json!({
-            "staged_count": staged_count,
-            "cropped_count": cropped_count,
-            "rejected_count": rejected_count,
-            "promoted_waiting_jobs": promoted_waiting_jobs,
-            "worker_started": reroll_batch.get("worker_started").cloned().unwrap_or(json!(false)),
+            "staged_count": tx_out.staged_count,
+            "cropped_count": tx_out.cropped_count,
+            "rejected_count": tx_out.rejected_count,
+            "promoted_waiting_jobs": tx_out.promoted_waiting_jobs,
+            "worker_started": worker_started,
             "reroll_batch": reroll_batch,
-            "selections": selections,
+            "selections": tx_out.selections,
         }));
     }
 
-    let worker_started = if promoted_waiting_jobs > 0 && !store.is_paused()? {
+    let worker_started = if tx_out.promoted_waiting_jobs > 0 && !store.is_paused()? {
         launch_worker(ws, runtime, launcher)?
     } else {
         false
     };
 
     Ok(json!({
-        "staged_count": staged_count,
-        "cropped_count": cropped_count,
-        "rejected_count": rejected_count,
-        "promoted_waiting_jobs": promoted_waiting_jobs,
+        "staged_count": tx_out.staged_count,
+        "cropped_count": tx_out.cropped_count,
+        "rejected_count": tx_out.rejected_count,
+        "promoted_waiting_jobs": tx_out.promoted_waiting_jobs,
         "worker_started": worker_started,
         "reroll_batch": Value::Null,
-        "selections": selections,
+        "selections": tx_out.selections,
     }))
 }
 
@@ -1022,8 +1418,108 @@ pub fn handle_export(req: &ExportRequest) -> Result<ExportReport> {
             include_staged: req.include_staged,
             dry_run: req.dry_run,
             slot_ids: req.slot_ids.clone(),
+            force: req.force,
+            prune_orphans: req.prune_orphans,
         },
     )
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GcReport {
+    pub dry_run: bool,
+    pub removed_rejected_files: usize,
+    pub removed_orphan_thumbs: usize,
+    pub removed_temp_sheets: usize,
+    pub freed_bytes: u64,
+}
+
+pub fn gc_workspace(workspace_dir: &Path, dry_run: bool) -> Result<GcReport> {
+    let Some(store) = AtelierStore::open_if_exists(workspace_dir)? else {
+        return Ok(GcReport {
+            dry_run,
+            removed_rejected_files: 0,
+            removed_orphan_thumbs: 0,
+            removed_temp_sheets: 0,
+            freed_bytes: 0,
+        });
+    };
+
+    let rt_dir = store.runtime_dir();
+    let mut removed_rejected_files = 0usize;
+    let mut removed_orphan_thumbs = 0usize;
+    let mut removed_temp_sheets = 0usize;
+    let mut freed_bytes = 0u64;
+
+    for cand in store.list_unreferenced_rejected_candidates()? {
+        let full = rt_dir.join(&cand.file_rel_path);
+        if full.is_file() {
+            let size = std::fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
+            if !dry_run {
+                let _ = std::fs::remove_file(&full);
+            }
+            removed_rejected_files += 1;
+            freed_bytes = freed_bytes.saturating_add(size);
+        }
+    }
+
+    let active_thumb_names: BTreeSet<String> = store
+        .list_active_candidate_sha256s()?
+        .into_iter()
+        .filter_map(|sha| {
+            Path::new(&thumb_rel_path(&sha))
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(String::from)
+        })
+        .collect();
+    let thumbs_dir = rt_dir.join(THUMB_DIR_NAME);
+    if thumbs_dir.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(&thumbs_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let fname = path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("");
+                if !active_thumb_names.contains(fname) {
+                    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    if !dry_run {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                    removed_orphan_thumbs += 1;
+                    freed_bytes = freed_bytes.saturating_add(size);
+                }
+            }
+        }
+    }
+
+    let sheets_dir = rt_dir.join("sheets");
+    if sheets_dir.is_dir() {
+        if let Ok(entries) = std::fs::read_dir(&sheets_dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.is_file() {
+                    let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                    if !dry_run {
+                        let _ = std::fs::remove_file(&path);
+                    }
+                    removed_temp_sheets += 1;
+                    freed_bytes = freed_bytes.saturating_add(size);
+                }
+            }
+        }
+    }
+
+    Ok(GcReport {
+        dry_run,
+        removed_rejected_files,
+        removed_orphan_thumbs,
+        removed_temp_sheets,
+        freed_bytes,
+    })
 }
 
 pub fn handle_danbooru(req: &DanbooruRequest) -> Result<Value> {
@@ -1091,6 +1587,8 @@ pub struct StudioCandidateView {
     pub id: String,
     pub badge: String,
     pub abs_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub thumb_path: Option<String>,
     pub width: u32,
     pub height: u32,
     pub seed: u64,
@@ -1104,6 +1602,8 @@ pub struct StudioSlotView {
     pub role: SlotRole,
     pub profile: Option<String>,
     pub output_rel_path: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub axis_values: BTreeMap<String, String>,
     pub depends_on: Vec<String>,
     pub depth: usize,
     pub is_anchor: bool,
@@ -1121,6 +1621,8 @@ pub struct StudioSlotView {
 pub struct StudioQueueSummary {
     pub paused: bool,
     pub lease: Option<WorkerLeaseInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live_progress: Option<LiveProgressInfo>,
     pub counts: QueueCounts,
     pub recent_jobs: Vec<JobRecord>,
 }
@@ -1131,6 +1633,8 @@ pub struct StudioSnapshot {
     pub workspace_name: String,
     pub default_profile: Option<String>,
     pub target_bot_dir: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub axes: BTreeMap<String, Vec<String>>,
     pub total_slots: usize,
     pub anchor_slots: usize,
     pub empty_slots: usize,
@@ -1142,9 +1646,7 @@ pub struct StudioSnapshot {
     pub slots: Vec<StudioSlotView>,
 }
 
-fn clean_display_path(path: &Path) -> String {
-    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let raw = resolved.to_string_lossy().to_string();
+fn strip_win_verbatim(raw: String) -> String {
     if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{unc}")
     } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
@@ -1154,7 +1656,28 @@ fn clean_display_path(path: &Path) -> String {
     }
 }
 
+fn clean_display_path(path: &Path) -> String {
+    let resolved = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    strip_win_verbatim(resolved.to_string_lossy().to_string())
+}
+
+fn join_clean_path(base: &Path, rel: &str) -> String {
+    let joined = base.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+    strip_win_verbatim(joined.to_string_lossy().to_string())
+}
+
+pub fn studio_db_fingerprint(workspace_dir: &Path) -> Result<Option<String>> {
+    let Some(store) = AtelierStore::open_existing_lightweight(workspace_dir)? else {
+        return Ok(None);
+    };
+    Ok(Some(store.studio_db_fingerprint()?))
+}
+
 pub fn handle_studio_snapshot(workspace_dir: &Path) -> Result<StudioSnapshot> {
+    let ws_display = clean_display_path(workspace_dir);
+    let ws_clean_path = std::path::PathBuf::from(&ws_display);
+    let rt_clean_path = ws_clean_path.join(crate::store::UIBENI_RUNTIME_DIR);
+
     let manifest = load_manifest(workspace_dir)?;
     let plan = resolve_slot_plan(&manifest)?;
     let store_opt = AtelierStore::open_if_exists(workspace_dir)?;
@@ -1163,8 +1686,12 @@ pub fn handle_studio_snapshot(workspace_dir: &Path) -> Result<StudioSnapshot> {
         Some(store) => store.list_selections()?,
         None => BTreeMap::new(),
     };
-    let all_jobs = match &store_opt {
-        Some(store) => store.list_jobs(None, None)?,
+    let active_and_uncertain = match &store_opt {
+        Some(store) => store.list_active_and_uncertain_jobs()?,
+        None => Vec::new(),
+    };
+    let recent_jobs = match &store_opt {
+        Some(store) => store.list_recent_jobs(30)?,
         None => Vec::new(),
     };
     let queue_counts = match &store_opt {
@@ -1179,10 +1706,38 @@ pub fn handle_studio_snapshot(workspace_dir: &Path) -> Result<StudioSnapshot> {
         Some(store) => store.read_lease()?,
         None => None,
     };
+    let all_candidates = match &store_opt {
+        Some(store) => store.list_all_candidates(false)?,
+        None => BTreeMap::new(),
+    };
+
+    if store_opt.is_some() && !all_candidates.is_empty() {
+        use rayon::prelude::*;
+        let missing_thumbs: Vec<(String, std::path::PathBuf)> = all_candidates
+            .values()
+            .flat_map(|list| list.iter())
+            .filter_map(|cand| {
+                let tpath = thumb_abs_path(&rt_clean_path, &cand.sha256);
+                if tpath.is_file() {
+                    return None;
+                }
+                let src = rt_clean_path.join(
+                    cand.file_rel_path
+                        .replace('/', std::path::MAIN_SEPARATOR_STR),
+                );
+                src.is_file().then(|| (cand.sha256.clone(), src))
+            })
+            .collect();
+        if !missing_thumbs.is_empty() {
+            missing_thumbs.par_iter().for_each(|(sha, src)| {
+                let _ = ensure_thumbnail_from_file(&rt_clean_path, sha, src);
+            });
+        }
+    }
 
     let mut uncertain_by_slot: BTreeSet<String> = BTreeSet::new();
     let mut active_job_by_slot: BTreeMap<String, JobStatus> = BTreeMap::new();
-    for job in &all_jobs {
+    for job in &active_and_uncertain {
         if job.status == JobStatus::Uncertain {
             uncertain_by_slot.insert(job.slot_id.clone());
         }
@@ -1193,6 +1748,27 @@ pub fn handle_studio_snapshot(workspace_dir: &Path) -> Result<StudioSnapshot> {
             active_job_by_slot
                 .entry(job.slot_id.clone())
                 .or_insert(job.status);
+        }
+    }
+
+    let mut winner_path_by_slot: BTreeMap<&str, String> = BTreeMap::new();
+    for (slot_id, sel) in &selections {
+        if let Some(cid) = sel.state.candidate_id() {
+            if let Some(cand) = all_candidates
+                .get(slot_id)
+                .and_then(|list| list.iter().find(|c| c.id == cid))
+            {
+                let full = rt_clean_path.join(
+                    cand.file_rel_path
+                        .replace('/', std::path::MAIN_SEPARATOR_STR),
+                );
+                if full.is_file() {
+                    winner_path_by_slot.insert(
+                        slot_id.as_str(),
+                        strip_win_verbatim(full.to_string_lossy().to_string()),
+                    );
+                }
+            }
         }
     }
 
@@ -1247,56 +1823,60 @@ pub fn handle_studio_snapshot(workspace_dir: &Path) -> Result<StudioSnapshot> {
 
         let mut ref_image_path = None;
         let mut ref_label = None;
-        if let Some(store) = &store_opt {
-            for dep in &slot.depends_on {
-                if let Ok(Some((_, path))) = store.resolve_winner_file(dep) {
-                    ref_image_path = Some(clean_display_path(&path));
-                    ref_label = Some(dep.clone());
-                    break;
-                }
+        for dep in &slot.depends_on {
+            if let Some(path) = winner_path_by_slot.get(dep.as_str()) {
+                ref_image_path = Some(path.clone());
+                ref_label = Some(dep.clone());
+                break;
             }
         }
         if ref_image_path.is_none() {
             if let Some(prof) = loaded_profile {
-                if let Some(static_ref) = first_profile_static_ref_image(workspace_dir, prof, slot) {
+                if let Some(static_ref) = first_profile_static_ref_image(&ws_clean_path, prof, slot)
+                {
                     ref_label = static_ref
                         .file_name()
                         .and_then(|n| n.to_str())
                         .map(String::from);
-                    ref_image_path = Some(clean_display_path(&static_ref));
+                    ref_image_path = Some(strip_win_verbatim(
+                        static_ref.to_string_lossy().to_string(),
+                    ));
                 }
             }
         }
 
-        let candidates = if let Some(store) = &store_opt {
-            let rt_dir = store.runtime_dir();
-            store
-                .list_candidates(&slot.id, false)?
-                .into_iter()
-                .enumerate()
-                .map(|(idx, cand)| {
-                    let abs = rt_dir.join(&cand.file_rel_path);
-                    StudioCandidateView {
-                        id: cand.id,
-                        badge: format!("#{}", idx + 1),
-                        abs_path: clean_display_path(&abs),
-                        width: cand.width,
-                        height: cand.height,
-                        seed: cand.seed,
-                        backend: cand.backend,
-                        created_at: cand.created_at,
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
+        let candidates = all_candidates
+            .get(&slot.id)
+            .map(|list| {
+                list.iter()
+                    .enumerate()
+                    .map(|(idx, cand)| {
+                        let tpath = thumb_abs_path(&rt_clean_path, &cand.sha256);
+                        let thumb_path = tpath
+                            .is_file()
+                            .then(|| strip_win_verbatim(tpath.to_string_lossy().to_string()));
+                        StudioCandidateView {
+                            id: cand.id.clone(),
+                            badge: format!("#{}", idx + 1),
+                            abs_path: join_clean_path(&rt_clean_path, &cand.file_rel_path),
+                            thumb_path,
+                            width: cand.width,
+                            height: cand.height,
+                            seed: cand.seed,
+                            backend: cand.backend.clone(),
+                            created_at: cand.created_at,
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
 
         slots.push(StudioSlotView {
             id: slot.id.clone(),
             role: slot.role,
             profile: profile_path_opt,
             output_rel_path: slot.output_rel_path.clone(),
+            axis_values: slot.axis_values.clone(),
             depends_on: slot.depends_on.clone(),
             depth: slot.depth,
             is_anchor: slot.is_anchor,
@@ -1311,15 +1891,18 @@ pub fn handle_studio_snapshot(workspace_dir: &Path) -> Result<StudioSnapshot> {
         });
     }
 
-    let mut recent_jobs = all_jobs;
-    recent_jobs.sort_by_key(|a| std::cmp::Reverse(a.updated_at));
-    recent_jobs.truncate(30);
+    let axes: BTreeMap<String, Vec<String>> = manifest
+        .axes
+        .iter()
+        .map(|(k, items)| (k.clone(), items.iter().map(|i| i.id.clone()).collect()))
+        .collect();
 
     Ok(StudioSnapshot {
-        workspace_dir: clean_display_path(workspace_dir),
+        workspace_dir: ws_display,
         workspace_name: manifest.name,
         default_profile: manifest.default_profile,
         target_bot_dir: manifest.target.map(|t| t.uifumi_bot_dir),
+        axes,
         total_slots: slots.len(),
         anchor_slots: plan.anchor_slots,
         empty_slots,
@@ -1330,6 +1913,7 @@ pub fn handle_studio_snapshot(workspace_dir: &Path) -> Result<StudioSnapshot> {
         queue: StudioQueueSummary {
             paused,
             lease,
+            live_progress: read_live_progress(workspace_dir),
             counts: queue_counts,
             recent_jobs,
         },

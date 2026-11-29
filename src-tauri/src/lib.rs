@@ -12,7 +12,10 @@ use std::{
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
-use uibeni_core::rpc::{dispatch_rpc, RpcRequest};
+use uibeni_core::{
+    rpc::{dispatch_rpc, RpcRequest},
+    service::studio_db_fingerprint,
+};
 
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(150);
 const DEBOUNCE_MAX_WAIT: Duration = Duration::from_millis(1000);
@@ -161,6 +164,31 @@ fn run_debouncer_loop<F>(
     }
 }
 
+fn is_db_wal_only(changed: &[String]) -> bool {
+    !changed.is_empty()
+        && changed
+            .iter()
+            .all(|p| p == ".uibeni/queue.db" || p == ".uibeni/queue.db-wal")
+}
+
+pub(crate) fn should_emit_change(
+    changed: &[String],
+    last_db_fp: &mut Option<String>,
+    current_db_fp: Option<String>,
+) -> bool {
+    if !is_db_wal_only(changed) {
+        if current_db_fp.is_some() {
+            *last_db_fp = current_db_fp;
+        }
+        return !changed.is_empty();
+    }
+    if current_db_fp.is_some() && current_db_fp == *last_db_fp {
+        return false;
+    }
+    *last_db_fp = current_db_fp;
+    true
+}
+
 fn ensure_watching(app: &AppHandle, state: &StudioState, workspace_dir: &str) {
     let ws_path = Path::new(workspace_dir);
     if !ws_path.is_dir() {
@@ -184,10 +212,16 @@ fn ensure_watching(app: &AppHandle, state: &StudioState, workspace_dir: &str) {
 
     let (tx, rx) = mpsc::channel::<Vec<String>>();
     let dir_owned = workspace_dir.to_string();
+    let fp_root = root_canon.clone();
     let app_handle = app.clone();
 
     thread::spawn(move || {
+        let mut last_db_fp = studio_db_fingerprint(&fp_root).ok().flatten();
         run_debouncer_loop(rx, DEBOUNCE_WINDOW, DEBOUNCE_MAX_WAIT, move |changed| {
+            let current_db_fp = studio_db_fingerprint(&fp_root).ok().flatten();
+            if !should_emit_change(&changed, &mut last_db_fp, current_db_fp) {
+                return;
+            }
             let _ = app_handle.emit(
                 "atelier:changed",
                 json!({
@@ -361,5 +395,26 @@ mod tests {
             ]
         );
         let _ = handle.join();
+    }
+
+    #[test]
+    fn should_emit_change_suppresses_heartbeat_only_wal_churn() {
+        let mut last_fp = Some("fp-v1".to_string());
+        assert!(!should_emit_change(
+            &[".uibeni/queue.db-wal".to_string()],
+            &mut last_fp,
+            Some("fp-v1".to_string())
+        ));
+        assert!(should_emit_change(
+            &[".uibeni/queue.db-wal".to_string()],
+            &mut last_fp,
+            Some("fp-v2".to_string())
+        ));
+        assert_eq!(last_fp.as_deref(), Some("fp-v2"));
+        assert!(should_emit_change(
+            &["uibeni.yaml".to_string()],
+            &mut last_fp,
+            Some("fp-v2".to_string())
+        ));
     }
 }

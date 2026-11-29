@@ -26,6 +26,7 @@ export interface StudioCandidateView {
   id: string;
   badge: string;
   abs_path: string;
+  thumb_path?: string | null;
   width: number;
   height: number;
   seed: number;
@@ -38,6 +39,7 @@ export interface StudioSlotView {
   role: SlotRole;
   profile: string | null;
   output_rel_path: string;
+  axis_values?: Record<string, string>;
   depends_on: string[];
   depth: number;
   is_anchor: boolean;
@@ -90,9 +92,20 @@ export interface JobRecord {
   updated_at: number;
 }
 
+export interface LiveProgressInfo {
+  job_id: string;
+  slot_id: string;
+  backend: string;
+  node?: string | null;
+  step: number;
+  max_steps: number;
+  updated_at: number;
+}
+
 export interface StudioQueueSummary {
   paused: boolean;
   lease: WorkerLeaseInfo | null;
+  live_progress?: LiveProgressInfo | null;
   counts: QueueCounts;
   recent_jobs: JobRecord[];
 }
@@ -102,6 +115,7 @@ export interface StudioSnapshot {
   workspace_name: string;
   default_profile: string | null;
   target_bot_dir: string | null;
+  axes?: Record<string, string[]>;
   total_slots: number;
   anchor_slots: number;
   empty_slots: number;
@@ -124,6 +138,7 @@ export interface ExportedAssetItem {
   width: number;
   height: number;
   bytes: number;
+  status?: 'added' | 'updated' | 'unchanged' | string;
 }
 
 export interface CatalogInlineAsset {
@@ -131,6 +146,7 @@ export interface CatalogInlineAsset {
   asset_stem: string;
   output_rel_path: string;
   img_tag: string;
+  axis_values?: Record<string, string>;
   vars: Record<string, string>;
 }
 
@@ -139,8 +155,11 @@ export interface ExportReport {
   include_staged: boolean;
   target_bot_dir: string;
   exported_count: number;
+  unchanged_count?: number;
   skipped_empty_count: number;
   skipped_staged_count: number;
+  orphaned_outputs?: string[];
+  pruned_orphans?: string[];
   items: ExportedAssetItem[];
   catalog: {
     workspace_name: string;

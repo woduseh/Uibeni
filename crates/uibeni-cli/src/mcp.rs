@@ -1,15 +1,32 @@
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde_json::{json, Value};
-use std::io::{self, BufRead, Write};
+use std::{
+    fs,
+    io::{self, BufRead, Write},
+};
 use uibeni_core::{
     config::RuntimeConfig,
     service::{
-        handle_batch, handle_danbooru, handle_env, handle_export, handle_plan, handle_review,
-        BatchRequest, DanbooruRequest, EnvRequest, ExportRequest, PlanRequest, ReviewRequest,
-        WorkerLauncher,
+        handle_batch, handle_danbooru, handle_env, handle_export, handle_plan_with_runtime,
+        handle_review, BatchRequest, DanbooruRequest, EnvRequest, ExportRequest, PlanRequest,
+        ReviewRequest, WorkerLauncher,
     },
 };
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
+
+const SERVER_INSTRUCTIONS: &str = "\
+Uibeni는 평문 에셋 공방(uibeni.yaml, profiles/, workflows/, refs/)으로 챗봇용 이미지 에셋을 생성·비교·선별해 봇 assets/로 배포하는 도구입니다.
+
+- 파일 편집 자유: uibeni.yaml, profiles/*.yaml, workflows/*.json은 일반 파일 도구로 직접 읽고 수정할 수 있습니다.
+- 자동 안전망: 유료 Anlas 기본 차단(max_anlas=0), 배치 상한(기본 64), 중복 과금 방지(uncertain 격리), 사용자 최종 잠금(locked)은 코어가 자동으로 보호합니다. 잠기지 않은 슬롯의 생성·가승인(staged)·크롭·리롤·리파인·외부 보정 편입(ingest)은 걱정 없이 자유롭게 시도하세요.
+- 목적별 도구:
+  - uibeni_env: NovelAI 계정·Anlas·V5 게이지와 ComfyUI 연결·설치 모델·노드 스키마 확인
+  - uibeni_plan: 슬롯 전개·@winner 의존성·예상 Anlas 계산 (preflight=true로 모델·노드·참조 파일 실존 검증)
+  - uibeni_batch: 생성(enqueue)·2단계 리파인(refine)·큐 제어·uncertain 회수(recover). slot_ids 생략 시 enqueue는 empty 슬롯, refine은 staged 슬롯을 대상으로 하며 wait_ms 생략 시 백그라운드 워커가 비동기 처리합니다.
+  - uibeni_review: 후보 조회·시트 비교(contact_sheet)·일괄 판정(decide)·외부 보정 연동(prepare_edit/ingest). 여러 슬롯은 메가 시트와 decide 1회 호출로 처리하는 편이 간결합니다.
+  - uibeni_export: 크롭·리사이즈·메타 제거 후 증분 배포 및 로어북 카탈로그 반환(기본은 locked만 배포, 가승인 포함 시 include_staged=true).
+  - danbooru_tag: 오프라인 Danbooru 태그 검색·검증";
 
 pub fn run_stdio_server() -> io::Result<()> {
     let stdin = io::stdin();
@@ -63,7 +80,8 @@ pub fn handle_rpc_request(id: Value, method: &str, params: &Value) -> Value {
                 "serverInfo": {
                     "name": "uibeni",
                     "version": env!("CARGO_PKG_VERSION")
-                }
+                },
+                "instructions": SERVER_INSTRUCTIONS
             }
         }),
         "ping" => json!({
@@ -88,20 +106,50 @@ pub fn handle_rpc_request(id: Value, method: &str, params: &Value) -> Value {
 fn handle_tool_call(id: Value, params: &Value) -> Value {
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
     let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    let want_inline_image = name == "uibeni_review"
+        && args.get("action").and_then(Value::as_str) == Some("contact_sheet")
+        && args
+            .get("inline_image")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
 
     let result = dispatch_tool(name, args, None, &WorkerLauncher::SpawnDetached);
     match result {
-        Ok(payload) => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "content": [{
-                    "type": "text",
-                    "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
-                }],
-                "isError": false
+        Ok(payload) => {
+            let mut content = vec![json!({
+                "type": "text",
+                "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
+            })];
+            if want_inline_image {
+                let mut paths = Vec::new();
+                if let Some(p) = payload.get("sheet_path").and_then(Value::as_str) {
+                    paths.push(p.to_string());
+                } else if let Some(sheets) = payload.get("sheets").and_then(Value::as_array) {
+                    for s in sheets.iter().take(2) {
+                        if let Some(p) = s.get("sheet_path").and_then(Value::as_str) {
+                            paths.push(p.to_string());
+                        }
+                    }
+                }
+                for path in paths {
+                    if let Ok(bytes) = fs::read(&path) {
+                        content.push(json!({
+                            "type": "image",
+                            "data": B64.encode(bytes),
+                            "mimeType": "image/webp"
+                        }));
+                    }
+                }
             }
-        }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": id,
+                "result": {
+                    "content": content,
+                    "isError": false
+                }
+            })
+        }
         Err(message) => json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -135,7 +183,7 @@ pub fn dispatch_tool(
         }
         "uibeni_plan" => {
             let req: PlanRequest = serde_json::from_value(args).map_err(|e| e.to_string())?;
-            let plan = handle_plan(&req).map_err(|e| e.to_string())?;
+            let plan = handle_plan_with_runtime(&req, runtime_override).map_err(|e| e.to_string())?;
             serde_json::to_value(plan).map_err(|e| e.to_string())
         }
         "uibeni_batch" => {
@@ -165,11 +213,15 @@ pub fn tool_definitions() -> Value {
     Value::Array(vec![
         json!({
             "name": "uibeni_env",
-            "description": "NovelAI 구독 등급·잔여 Anlas·V5 게이지와 ComfyUI 연결 상태·설치 모델·LoRA·노드 스키마를 점검합니다.",
+            "description": "NovelAI 계정·잔여 Anlas·V5 게이지와 ComfyUI 연결·설치 모델·LoRA·노드 스키마를 확인합니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["status", "inspect_comfyui"] },
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "inspect_comfyui"],
+                        "description": "status: 연결·계정 상태 요약, inspect_comfyui: 설치 모델·LoRA·노드 스키마 조회"
+                    },
                     "comfyui_url": { "type": "string", "description": "선택적 ComfyUI URL 오버라이드" },
                     "node_classes": {
                         "type": "array",
@@ -182,56 +234,70 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "uibeni_plan",
-            "description": "uibeni.yaml 매니페스트 정적 검증, 다중 규칙 슬롯 전개, @winner 앵커 DAG 차수, 선별 현황 및 예상 유료 Anlas를 계산합니다.",
+            "description": "공방의 목표 슬롯 구성, @winner 의존성, 선별 현황, 예상 유료 Anlas를 확인합니다(preflight=true로 ComfyUI 노드·모델·참조 파일 실존까지 사전 점검).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "workspace_dir": { "type": "string", "description": "에셋 공방 폴더 절대 경로" },
                     "profile": { "type": "string", "description": "선택적 렌더 프로필 상대 경로 오버라이드" },
-                    "slot_filter": { "type": "string", "description": "선택적 슬롯 ID 부분 문자열 필터" }
+                    "slot_filter": { "type": "string", "description": "선택적 슬롯 ID 부분 문자열 필터" },
+                    "preflight": { "type": "boolean", "description": "true 시 정적 @image 파일과 ComfyUI 설치 노드·체크포인트·LoRA·VAE 실존 여부를 사전 점검" }
                 },
                 "required": ["workspace_dir"]
             }
         }),
         json!({
             "name": "uibeni_batch",
-            "description": "슬롯 배치 생성을 큐에 등록·제어·복구합니다. max_anlas 기본값은 0, samples_per_slot 기본값은 1, max_images 기본값은 64이며 wait_ms로 소량 샘플을 즉시 대기할 수 있습니다.",
+            "description": "슬롯 생성(enqueue), 가승인 후보 2단계 리파인(refine), 큐 제어, 불확실 작업 복구(recover)를 수행합니다. 기본 안전망은 max_anlas=0, max_images=64이며 locked 슬롯은 보호됩니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "workspace_dir": { "type": "string" },
-                    "action": { "type": "string", "enum": ["enqueue", "status", "pause", "resume", "cancel", "recover"] },
-                    "profile": { "type": "string" },
-                    "slot_ids": { "type": "array", "items": { "type": "string" } },
-                    "samples_per_slot": { "type": "integer", "minimum": 1 },
-                    "max_anlas": { "type": "integer", "minimum": 0 },
-                    "max_images": { "type": "integer", "minimum": 1 },
-                    "wait_ms": { "type": "integer", "minimum": 0, "maximum": 120000 },
-                    "batch_id": { "type": "string" },
-                    "acknowledge_discard": { "type": "boolean" }
+                    "workspace_dir": { "type": "string", "description": "에셋 공방 폴더 절대 경로" },
+                    "action": {
+                        "type": "string",
+                        "enum": ["enqueue", "refine", "status", "pause", "resume", "cancel", "recover"],
+                        "description": "enqueue: 생성 등록, refine: staged 후보 2단계 리파인, status: 큐·진행률 조회, pause/resume/cancel: 큐 제어, recover: uncertain 작업 회수·정리"
+                    },
+                    "profile": { "type": "string", "description": "선택적 렌더·리파인 프로필 상대 경로 오버라이드" },
+                    "slot_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "대상 슬롯 ID 목록 (생략 시 enqueue는 empty 슬롯 전체, refine은 staged 슬롯 전체)"
+                    },
+                    "samples_per_slot": { "type": "integer", "minimum": 1, "description": "슬롯당 생성 샘플 수 (기본 1)" },
+                    "max_anlas": { "type": "integer", "minimum": 0, "description": "허용할 최대 유료 Anlas 상한 (기본 0, 무료 범위만 허용)" },
+                    "max_images": { "type": "integer", "minimum": 1, "description": "1회 호출당 최대 이미지 수 상한 (기본 64)" },
+                    "wait_ms": { "type": "integer", "minimum": 0, "maximum": 120000, "description": "소량 배치 완료를 동기 대기할 최대 밀리초 (생략 시 백그라운드 워커가 비동기 처리)" },
+                    "batch_id": { "type": "string", "description": "status·cancel·recover 시 특정 배치 ID로 범위 제한" },
+                    "acknowledge_discard": { "type": "boolean", "description": "recover 전용: 회수할 수 없는 uncertain 작업을 자동 재제출 없이 실패로 정리" },
+                    "stage": { "type": "string", "description": "생성 단계 라벨 (예: draft, refine, final)" }
                 },
                 "required": ["workspace_dir", "action"]
             }
         }),
         json!({
             "name": "uibeni_review",
-            "description": "슬롯별 후보 현황 조회, 단건/다중 슬롯 메가 컨택트 시트 WebP 합성, 일괄 판정(decide), 외부/나노바나나 편집 준비(prepare_edit) 및 후보 편입(ingest·Region Feather Lock 포함)을 수행합니다(locked 슬롯 보호).",
+            "description": "후보 조회(summary), 비교 시트 생성(contact_sheet), 가승인·크롭·폐기·리롤 판정(decide 또는 단건 action), 외부 편집 준비·편입(prepare_edit/ingest)을 수행합니다. 여러 슬롯 판정은 decide 1회 호출을 권장하며 locked 슬롯은 보호됩니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "workspace_dir": { "type": "string" },
-                    "action": { "type": "string", "enum": ["summary", "contact_sheet", "stage_pick", "reject", "reroll", "decide", "prepare_edit", "ingest"] },
-                    "slot_id": { "type": "string", "description": "단일 슬롯 ID (contact_sheet에서 생략 시 메가 시트 모드)" },
-                    "slot_ids": { "type": "array", "items": { "type": "string" }, "description": "메가 컨택트 시트 대상 슬롯 목록" },
-                    "slot_filter": { "type": "string", "description": "메가 컨택트 시트 대상 슬롯 부분 문자열 필터" },
-                    "max_slots_per_sheet": { "type": "integer", "minimum": 1, "maximum": 16, "description": "메가 시트 1장당 최대 슬롯 행 수(기본 8)" },
-                    "candidate_id": { "type": "string", "description": "후보 ID 또는 컨택트 시트 배지(#1, #2...)" },
-                    "candidate_ids": { "type": "array", "items": { "type": "string" } },
-                    "include_rejected": { "type": "boolean" },
-                    "samples_per_slot": { "type": "integer", "minimum": 1 },
-                    "max_anlas": { "type": "integer", "minimum": 0 },
-                    "wait_ms": { "type": "integer", "minimum": 0, "maximum": 120000 },
-                    "profile": { "type": "string" },
+                    "workspace_dir": { "type": "string", "description": "에셋 공방 폴더 절대 경로" },
+                    "action": {
+                        "type": "string",
+                        "enum": ["summary", "contact_sheet", "stage_pick", "reject", "reroll", "decide", "prepare_edit", "ingest"],
+                        "description": "summary: 후보 현황, contact_sheet: 비교 시트 생성, decide: 일괄 가승인·크롭·폐기·리롤, prepare_edit/ingest: 외부 편집 준비·편입, stage_pick/reject/reroll: 단건 판정"
+                    },
+                    "slot_id": { "type": "string", "description": "단일 슬롯 ID (contact_sheet에서 생략 시 다중 슬롯 메가 시트 모드)" },
+                    "slot_ids": { "type": "array", "items": { "type": "string" }, "description": "contact_sheet·prepare_edit 대상 슬롯 목록" },
+                    "slot_filter": { "type": "string", "description": "contact_sheet 대상 슬롯 부분 문자열 필터" },
+                    "max_slots_per_sheet": { "type": "integer", "minimum": 1, "maximum": 16, "description": "메가 시트 1장당 최대 슬롯 행 수 (기본 8)" },
+                    "candidate_id": { "type": "string", "description": "후보 ID 또는 시트 배지(#1, #2...)" },
+                    "candidate_ids": { "type": "array", "items": { "type": "string" }, "description": "reject 전용: 폐기할 후보 ID 또는 #배지 목록" },
+                    "include_rejected": { "type": "boolean", "description": "summary·contact_sheet에 폐기된 후보 포함 여부 (기본 false)" },
+                    "samples_per_slot": { "type": "integer", "minimum": 1, "description": "reroll·decide(reroll_slots) 시 슬롯당 재생성 샘플 수 (기본 1)" },
+                    "max_anlas": { "type": "integer", "minimum": 0, "description": "reroll·decide(reroll_slots) 시 최대 유료 Anlas 상한 (기본 0)" },
+                    "wait_ms": { "type": "integer", "minimum": 0, "maximum": 120000, "description": "reroll·decide(reroll_slots) 완료를 동기 대기할 최대 밀리초 (생략 시 비동기)" },
+                    "profile": { "type": "string", "description": "reroll·decide(reroll_slots) 시 선택적 렌더 프로필 오버라이드" },
                     "picks": {
                         "type": "object",
                         "additionalProperties": { "type": "string" },
@@ -263,31 +329,31 @@ pub fn tool_definitions() -> Value {
                     },
                     "stage_dir": {
                         "type": "string",
-                        "description": "prepare_edit 전용: 기준 앵커/대상 후보 PNG를 복사 스테이징할 디렉터리 경로"
+                        "description": "prepare_edit 전용: 기준 앵커·대상 후보 이미지를 복사해 둘 디렉터리 경로"
                     },
                     "image_path": {
                         "type": "string",
-                        "description": "ingest 단건 전용: 편입할 외부/나노바나나 편집 이미지 절대 경로"
+                        "description": "ingest 단건 전용: 편입할 외부 편집 이미지 절대 경로"
                     },
                     "parent_candidate_id": {
                         "type": "string",
-                        "description": "ingest 전용: 원본 부모 후보 ID 또는 #배지(1-hop 계보 검사)"
+                        "description": "ingest 전용: 원본 부모 후보 ID 또는 #배지 (다중 재편입 열화 방지용)"
                     },
                     "ref_slot_id": {
                         "type": "string",
-                        "description": "ingest 전용: 캔버스 정렬/페더링 기준 앵커 슬롯 ID 오버라이드"
+                        "description": "ingest 전용: 캔버스 크기·부분 합성 기준 앵커 슬롯 ID 오버라이드"
                     },
                     "instruction": {
                         "type": "string",
-                        "description": "ingest 전용: 편집 지시문 메타데이터"
+                        "description": "ingest 전용: 편집 의도 메모 (메타데이터 기록용)"
                     },
                     "backend": {
                         "type": "string",
-                        "description": "ingest 전용: 후보 출처 라벨(기본 nanobanana)"
+                        "description": "ingest 전용: 후보 출처 라벨 (기본 nanobanana)"
                     },
                     "match_anchor_canvas": {
                         "type": "boolean",
-                        "description": "ingest 전용: 기준 앵커/부모 해상도에 비율 보존 커버 리사이즈(기본 true)"
+                        "description": "ingest 전용: 기준 앵커·부모 해상도에 맞춰 비율 보존 리사이즈 여부 (기본 true)"
                     },
                     "feather_region": {
                         "type": "object",
@@ -298,24 +364,39 @@ pub fn tool_definitions() -> Value {
                             "h": { "type": "number" }
                         },
                         "required": ["x", "y", "w", "h"],
-                        "description": "ingest 전용: Region Feather Lock 정규화 영역(0..1). 지정 시 외부 픽셀을 원본 100%로 잠그고 내부만 미세 정렬+코사인 페더링 합성"
+                        "description": "ingest 전용: 부분 합성 정규화 영역(0..1). 지정 시 해당 영역만 자연스럽게 교체하고 외부 픽셀은 원본 그대로 유지"
                     },
                     "feather_ratio": {
                         "type": "number",
-                        "description": "ingest 전용: 페더링 경계 비율(기본 0.12, 0.02..0.45)"
+                        "description": "ingest 전용: 경계 블렌딩 폭 비율 (기본 0.12, 범위 0.02..0.45)"
                     },
                     "auto_stage": {
                         "type": "boolean",
-                        "description": "ingest 전용: 편입 직후 가승인 여부(기본 false, locked 슬롯은 차단)"
+                        "description": "ingest 전용: 편입 직후 가승인(staged) 적용 여부 (기본 false, locked 슬롯은 차단)"
                     },
                     "allow_multi_hop": {
                         "type": "boolean",
-                        "description": "ingest 전용: 이미 편집된 후보(hop>=1)의 재편입 허용 여부(기본 false)"
+                        "description": "ingest 전용: 이미 편집된 후보(hop>=1)의 추가 재편입 허용 여부 (기본 false)"
                     },
                     "ingests": {
                         "type": "array",
                         "items": { "type": "object" },
                         "description": "ingest 일괄 전용: {slot_id, image_path, parent_candidate_id?, instruction?, feather_region?, auto_stage?, ...} 배열"
+                    },
+                    "inspect_roi": {
+                        "type": "object",
+                        "properties": {
+                            "x": { "type": "number" },
+                            "y": { "type": "number" },
+                            "w": { "type": "number" },
+                            "h": { "type": "number" }
+                        },
+                        "required": ["x", "y", "w", "h"],
+                        "description": "contact_sheet 전용: 얼굴·상반신 등 세부를 확대 인셋으로 함께 보여줄 정규화 영역(0..1)"
+                    },
+                    "inline_image": {
+                        "type": "boolean",
+                        "description": "contact_sheet 전용: true 시 생성된 시트를 MCP image 블록으로 바로 반환 (최대 2페이지)"
                     }
                 },
                 "required": ["workspace_dir", "action"]
@@ -323,29 +404,39 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "uibeni_export",
-            "description": "확정 슬롯을 크롭·리사이즈·메타데이터 제거·손실/무손실 WebP(또는 PNG)로 인코딩해 연결된 uifumi 봇 assets/로 배포하고 슬롯 카탈로그를 반환합니다.",
+            "description": "선별된 슬롯을 크롭·리사이즈·메타데이터 제거 후 봇 assets/로 증분 배포하고 로어북 동기화용 슬롯 카탈로그를 반환합니다(기본은 locked 슬롯만 배포).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "workspace_dir": { "type": "string" },
-                    "include_staged": { "type": "boolean" },
-                    "dry_run": { "type": "boolean" },
-                    "slot_ids": { "type": "array", "items": { "type": "string" } }
+                    "workspace_dir": { "type": "string", "description": "에셋 공방 폴더 절대 경로" },
+                    "include_staged": { "type": "boolean", "description": "true 시 가승인(staged) 슬롯도 함께 배포 (기본 false: locked만 배포)" },
+                    "dry_run": { "type": "boolean", "description": "true 시 파일을 쓰지 않고 배포 대상과 카탈로그만 미리 확인" },
+                    "slot_ids": { "type": "array", "items": { "type": "string" }, "description": "일부 슬롯만 선택 배포할 때 지정" },
+                    "force": { "type": "boolean", "description": "true 시 증분 캐시를 무시하고 전체 재인코딩" },
+                    "prune_orphans": { "type": "boolean", "description": "true 시 매니페스트에서 제거된 이전 배포 고아 파일 정리" }
                 },
                 "required": ["workspace_dir"]
             }
         }),
         json!({
             "name": "danbooru_tag",
-            "description": "내장 Danbooru 태그 사전으로 태그를 검색하거나 일괄 유효성을 검증합니다.",
+            "description": "오프라인 Danbooru 태그 사전으로 프롬프트용 태그를 검색하거나 일괄 검증합니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "enum": ["search", "validate"] },
-                    "query": { "type": "string" },
-                    "tags": { "type": "array", "items": { "type": "string" } },
-                    "category": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 100 }
+                    "action": {
+                        "type": "string",
+                        "enum": ["search", "validate"],
+                        "description": "search: 태그 검색, validate: 일괄 유효성 검증 및 유사 제안"
+                    },
+                    "query": { "type": "string", "description": "search 전용: 검색어 (접두어 우선 매칭, 공백은 밑줄로 정규화)" },
+                    "tags": { "type": "array", "items": { "type": "string" }, "description": "validate 전용: 검증할 태그 문자열 목록" },
+                    "category": {
+                        "type": "string",
+                        "enum": ["general", "artist", "copyright", "character", "meta", "rating", "other"],
+                        "description": "search 전용: 태그 분류 필터"
+                    },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 100, "description": "search 전용: 최대 반환 개수 (기본 20, 최대 100)" }
                 },
                 "required": ["action"]
             }
@@ -412,8 +503,21 @@ mod tests {
             .collect();
         assert_eq!(lines.len(), 5);
 
+        let instructions = lines[0]["result"]["instructions"].as_str().unwrap_or("");
+        assert!(instructions.contains("max_anlas=0"));
+        assert!(instructions.contains("uibeni_review"));
+
         let tools = lines[1]["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 6);
+        let danbooru_tool = tools
+            .iter()
+            .find(|t| t["name"] == json!("danbooru_tag"))
+            .unwrap();
+        let cat_enum = danbooru_tool["inputSchema"]["properties"]["category"]["enum"]
+            .as_array()
+            .unwrap();
+        assert!(cat_enum.contains(&json!("general")));
+        assert!(cat_enum.contains(&json!("character")));
 
         assert_eq!(lines[2]["result"]["isError"], json!(false));
         let plan_text = lines[2]["result"]["content"][0]["text"].as_str().unwrap();

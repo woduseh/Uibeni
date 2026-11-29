@@ -9,12 +9,28 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreflightIssue {
+    pub severity: String,
+    pub code: String,
+    pub target: String,
+    pub message: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ResolvedSlot {
     pub id: String,
     pub role: SlotRole,
     #[serde(default)]
     pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refine_profile: Option<String>,
     pub output_rel_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub export_format: Option<ExportFormat>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_dimension: Option<u32>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub axis_values: BTreeMap<String, String>,
     pub vars: BTreeMap<String, String>,
     pub depends_on: Vec<String>,
     pub depth: usize,
@@ -42,6 +58,8 @@ pub struct SlotPlanSummary {
     pub locked_slots: usize,
     #[serde(default)]
     pub estimated_anlas_total: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub preflight_issues: Vec<PreflightIssue>,
     pub slots: Vec<ResolvedSlot>,
 }
 
@@ -65,19 +83,66 @@ pub fn resolve_slot_plan(manifest: &StudioManifest) -> Result<SlotPlanSummary> {
     let mut slots_by_id: BTreeMap<String, ResolvedSlot> = BTreeMap::new();
 
     for rule in &manifest.rules {
+        validate_rule_conditions(manifest, rule)?;
         let combinations = expand_rule_combinations(manifest, rule)?;
         for combo in combinations {
+            if is_combo_excluded(&combo, &rule.exclude_combos) {
+                continue;
+            }
             let slot_id = render_template(&rule.id_template, &combo)?;
             validate_identifier(&slot_id)?;
             if slots_by_id.contains_key(&slot_id) {
                 return Err(UibeniError::DuplicateSlot(slot_id));
             }
 
-            let output_rel_path = resolve_output_path(manifest, rule, &slot_id, &combo)?;
+            let mut slot_profile = rule
+                .profile
+                .clone()
+                .or_else(|| manifest.default_profile.clone());
+            let mut slot_refine_profile = rule
+                .refine_profile
+                .clone()
+                .or_else(|| manifest.default_refine_profile.clone());
+            let mut effective_output_template = rule.output_template.clone();
+            let mut slot_export_format: Option<ExportFormat> = None;
+            let mut slot_max_dimension: Option<u32> = None;
+            let mut raw_vars = rule.vars.clone();
+
+            for ov in &rule.overrides {
+                if override_matches(&combo, &ov.when) {
+                    if let Some(ref p) = ov.profile {
+                        slot_profile = Some(p.clone());
+                    }
+                    if let Some(ref rp) = ov.refine_profile {
+                        slot_refine_profile = Some(rp.clone());
+                    }
+                    if let Some(ref ot) = ov.output_template {
+                        effective_output_template = Some(ot.clone());
+                    }
+                    if let Some(ref fmt) = ov.export_format {
+                        slot_export_format = Some(fmt.clone());
+                    }
+                    if let Some(md) = ov.max_dimension {
+                        slot_max_dimension = Some(md);
+                    }
+                    for (k, v) in &ov.vars {
+                        raw_vars.insert(k.clone(), v.clone());
+                    }
+                }
+            }
+
+            let output_rel_path = resolve_output_path(
+                manifest,
+                rule,
+                effective_output_template.as_deref(),
+                slot_export_format.as_ref(),
+                &slot_id,
+                &combo,
+            )?;
             let mut vars = BTreeMap::new();
             let mut deps = BTreeSet::new();
 
-            for (key, raw_template) in &rule.vars {
+            for (key, raw_template) in &raw_vars {
                 let rendered = render_template(raw_template, &combo)?;
                 let mut winners = extract_winner_refs(&rendered);
                 let mut cleaned = rendered.clone();
@@ -97,10 +162,10 @@ pub fn resolve_slot_plan(manifest: &StudioManifest) -> Result<SlotPlanSummary> {
                 }
             }
 
-            let slot_profile = rule
-                .profile
-                .clone()
-                .or_else(|| manifest.default_profile.clone());
+            let axis_values: BTreeMap<String, String> = combo
+                .iter()
+                .map(|(axis_name, item)| (axis_name.clone(), item.id.clone()))
+                .collect();
 
             slots_by_id.insert(
                 slot_id.clone(),
@@ -108,7 +173,11 @@ pub fn resolve_slot_plan(manifest: &StudioManifest) -> Result<SlotPlanSummary> {
                     id: slot_id,
                     role: rule.role,
                     profile: slot_profile,
+                    refine_profile: slot_refine_profile,
                     output_rel_path,
+                    export_format: slot_export_format,
+                    max_dimension: slot_max_dimension,
+                    axis_values,
                     vars,
                     depends_on: deps.into_iter().collect(),
                     depth: 0,
@@ -197,8 +266,67 @@ pub fn resolve_slot_plan(manifest: &StudioManifest) -> Result<SlotPlanSummary> {
         staged_slots: 0,
         locked_slots: 0,
         estimated_anlas_total: 0,
+        preflight_issues: Vec::new(),
         slots,
     })
+}
+
+fn validate_rule_conditions(manifest: &StudioManifest, rule: &SlotRule) -> Result<()> {
+    for excl in &rule.exclude_combos {
+        for (axis_name, item_id) in excl {
+            let items = manifest
+                .axes
+                .get(axis_name)
+                .ok_or_else(|| UibeniError::MissingAxis(axis_name.clone()))?;
+            if !items.iter().any(|item| &item.id == item_id) {
+                return Err(UibeniError::MissingAxisItem {
+                    axis: axis_name.clone(),
+                    item: item_id.clone(),
+                });
+            }
+        }
+    }
+    for ov in &rule.overrides {
+        for (axis_name, allowed_ids) in &ov.when {
+            let items = manifest
+                .axes
+                .get(axis_name)
+                .ok_or_else(|| UibeniError::MissingAxis(axis_name.clone()))?;
+            for id in allowed_ids {
+                if !items.iter().any(|item| &item.id == id) {
+                    return Err(UibeniError::MissingAxisItem {
+                        axis: axis_name.clone(),
+                        item: id.clone(),
+                    });
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_combo_excluded(
+    combo: &BTreeMap<String, &AxisItem>,
+    exclude_combos: &[BTreeMap<String, String>],
+) -> bool {
+    exclude_combos.iter().any(|excl| {
+        !excl.is_empty()
+            && excl
+                .iter()
+                .all(|(axis, val)| combo.get(axis).is_some_and(|item| &item.id == val))
+    })
+}
+
+fn override_matches(
+    combo: &BTreeMap<String, &AxisItem>,
+    when: &BTreeMap<String, Vec<String>>,
+) -> bool {
+    !when.is_empty()
+        && when.iter().all(|(axis, allowed)| {
+            combo
+                .get(axis)
+                .is_some_and(|item| allowed.iter().any(|id| id == &item.id))
+        })
 }
 
 fn expand_rule_combinations<'a>(
@@ -268,17 +396,18 @@ fn select_axis_items<'a>(
 fn resolve_output_path(
     manifest: &StudioManifest,
     rule: &SlotRule,
+    output_template_override: Option<&str>,
+    export_format_override: Option<&ExportFormat>,
     slot_id: &str,
     combo: &BTreeMap<String, &AxisItem>,
 ) -> Result<String> {
-    if let Some(template) = &rule.output_template {
+    if let Some(template) = output_template_override {
         return render_template(template, combo);
     }
-    let format = manifest
-        .target
-        .as_ref()
-        .map(|target| &target.format)
-        .unwrap_or(&ExportFormat::WebpLossy { quality: 88 });
+    let default_fmt = ExportFormat::WebpLossy { quality: 88 };
+    let format = export_format_override
+        .or_else(|| manifest.target.as_ref().map(|target| &target.format))
+        .unwrap_or(&default_fmt);
     match rule.role {
         SlotRole::Icon => Ok(manifest
             .target
@@ -527,5 +656,79 @@ rules:
         assert!(staged.can_agent_update());
         assert!(!locked.can_agent_update());
         assert_eq!(locked.candidate_id(), Some("cand-2"));
+    }
+
+    #[test]
+    fn exclude_combos_and_conditional_overrides_apply_cleanly() {
+        let yaml = r#"
+version: 1
+name: override-test
+default_profile: profiles/default.yaml
+target:
+  uifumi_bot_dir: ../bot
+  format:
+    kind: webp_lossy
+    quality: 88
+axes:
+  outfit:
+    - id: Home
+      fields: { tags: "homewear" }
+    - id: Sleep
+      fields: { tags: "pajamas" }
+  emotion:
+    - id: default
+      fields: { tags: "neutral" }
+    - id: angry
+      fields: { tags: "angry" }
+rules:
+  - id_template: "Char_{{outfit.id}}_{{emotion.id}}"
+    matrix:
+      outfit: all
+      emotion: all
+    exclude_combos:
+      - outfit: Sleep
+        emotion: angry
+    vars:
+      outfit_tags: "{{outfit.tags}}"
+      emotion_tags: "{{emotion.tags}}"
+      anchor: "@winner(Char_{{outfit.id}}_default)"
+    overrides:
+      - when:
+          outfit: [Sleep]
+          emotion: [default]
+        profile: profiles/sleep.yaml
+        refine_profile: profiles/sleep-refine.yaml
+        export_format:
+          kind: png
+        max_dimension: 768
+        vars:
+          emotion_tags: "sleepy drowsy"
+"#;
+        let manifest = parse_manifest(yaml).unwrap();
+        let plan = resolve_slot_plan(&manifest).unwrap();
+
+        assert_eq!(plan.total_slots, 3);
+        assert!(!plan.slots.iter().any(|s| s.id == "Char_Sleep_angry"));
+
+        let sleep_def = plan
+            .slots
+            .iter()
+            .find(|s| s.id == "Char_Sleep_default")
+            .unwrap();
+        assert_eq!(sleep_def.profile.as_deref(), Some("profiles/sleep.yaml"));
+        assert_eq!(
+            sleep_def.refine_profile.as_deref(),
+            Some("profiles/sleep-refine.yaml")
+        );
+        assert_eq!(sleep_def.export_format, Some(ExportFormat::Png));
+        assert_eq!(sleep_def.max_dimension, Some(768));
+        assert_eq!(
+            sleep_def.output_rel_path,
+            "assets/other/image/Char_Sleep_default.png"
+        );
+        assert_eq!(
+            sleep_def.vars.get("emotion_tags").map(String::as_str),
+            Some("sleepy drowsy")
+        );
     }
 }

@@ -1,3 +1,5 @@
+#![recursion_limit = "256"]
+
 mod mcp;
 
 use clap::{Parser, Subcommand};
@@ -11,7 +13,9 @@ use uibeni_core::{
     config::{clear_novelai_token, resolve_novelai_token, set_novelai_token, RuntimeConfig},
     ingest::{ingest_candidates, IngestItem},
     init_workspace_with_options,
-    service::{handle_plan, resolve_candidate_id_or_badge, PlanRequest, WorkerLauncher},
+    service::{
+        gc_workspace, handle_plan, resolve_candidate_id_or_badge, PlanRequest, WorkerLauncher,
+    },
     store::{AtelierStore, CropRect},
     worker::{ensure_worker_spawned, run_worker_until_idle, WorkerOptions},
     InitPreset,
@@ -26,85 +30,140 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// 새 평문 에셋 공방 폴더(uibeni.yaml, profiles/, workflows/, refs/)를 초기화합니다.
     Init {
+        /// 생성할 공방 폴더 경로
         dir: PathBuf,
+        /// 공방 이름
         #[arg(long, default_value = "uibeni-atelier")]
         name: String,
+        /// 배포 대상 uifumi 봇 폴더 경로
         #[arg(long)]
         target: Option<String>,
+        /// 시작 프리셋 (hybrid | nai-v45 | nai-v5 | comfy-anima-ilxl)
         #[arg(long, default_value = "hybrid")]
         preset: String,
     },
+    /// 매니페스트 검증, 슬롯 전개, @winner DAG, 예상 Anlas를 확인합니다.
     Plan {
+        /// 에셋 공방 폴더 경로
         dir: PathBuf,
+        /// 선택적 렌더 프로필 상대 경로 오버라이드
         #[arg(long)]
         profile: Option<String>,
+        /// 선택적 슬롯 ID 부분 문자열 필터
         #[arg(long)]
         filter: Option<String>,
+        /// 정적 @image 파일과 ComfyUI 노드·모델 실존 여부를 사전 점검
+        #[arg(long)]
+        preflight: bool,
+        /// JSON 형식으로 출력
         #[arg(long)]
         json: bool,
     },
+    /// stdio JSON-RPC MCP 서버를 실행합니다.
     Mcp,
+    /// MCP 도구를 CLI에서 직접 1회 호출합니다.
     Call {
+        /// 호출할 도구 이름 (uibeni_env | uibeni_plan | uibeni_batch | uibeni_review | uibeni_export | danbooru_tag)
         tool: String,
+        /// JSON 인자 문자열 ('-' 지정 시 stdin에서 읽기)
         #[arg(long)]
         args: Option<String>,
+        /// JSON 인자 파일 경로
         #[arg(long)]
         args_file: Option<PathBuf>,
     },
+    /// 단일 Lease 워커로 대기 중인 배치 큐를 끝까지 처리한 뒤 종료합니다.
     Worker {
+        /// 에셋 공방 폴더 경로
         #[arg(long)]
         workspace: PathBuf,
     },
+    /// NovelAI 인증 토큰을 Windows 자격 증명 관리자(WinCred)로 관리합니다.
     Auth {
         #[command(subcommand)]
         action: AuthCommand,
     },
+    /// 사용자 최종 잠금(locked)을 확정합니다(단건 또는 --all-staged 일괄 잠금).
     Lock {
+        /// 에셋 공방 폴더 경로
         dir: PathBuf,
+        /// 가승인(staged) 상태인 모든 슬롯을 일괄 잠금
         #[arg(long)]
         all_staged: bool,
+        /// 단건 잠금 대상 슬롯 ID
         slot_id: Option<String>,
+        /// 후보 ID 또는 컨택트 시트 배지(#1, #2...)
         candidate_id: Option<String>,
+        /// 정규화 프레이밍 크롭('x,y,w,h', 0..1)
         #[arg(long)]
         crop: Option<String>,
     },
+    /// 잠긴(locked) 슬롯을 가승인(staged) 상태로 되돌립니다.
     Unlock {
+        /// 에셋 공방 폴더 경로
         dir: PathBuf,
+        /// 잠금 해제할 슬롯 ID
         slot_id: String,
     },
+    /// 외부 편집 이미지를 공방 후보로 편입합니다(비율 맞춤·선택적 부분 합성 지원).
     Ingest {
+        /// 에셋 공방 폴더 경로
         dir: PathBuf,
+        /// 편입할 대상 슬롯 ID
         slot_id: String,
+        /// 편입할 외부 이미지 경로
         image_path: PathBuf,
+        /// 원본 부모 후보 ID 또는 #배지 (다중 재편입 열화 방지용)
         #[arg(long)]
         parent: Option<String>,
+        /// 캔버스·부분 합성 기준 앵커 슬롯 ID 오버라이드
         #[arg(long)]
         ref_slot: Option<String>,
+        /// 편집 의도 메모 (메타데이터 기록용)
         #[arg(long)]
         instruction: Option<String>,
+        /// 후보 출처 라벨
         #[arg(long, default_value = "nanobanana")]
         backend: String,
+        /// 기준 앵커 해상도 자동 맞춤을 끔
         #[arg(long)]
         no_match_canvas: bool,
+        /// 부분 합성 정규화 영역('x,y,w,h', 0..1; 영역 외부는 원본 픽셀 유지)
         #[arg(long)]
         feather: Option<String>,
+        /// 부분 합성 경계 블렌딩 비율 (기본 0.12, 범위 0.02..0.45)
         #[arg(long)]
         feather_ratio: Option<f32>,
+        /// 편입 직후 가승인(staged) 적용
         #[arg(long)]
         stage: bool,
+        /// 이미 편집된 후보(hop>=1)의 재편입 허용
         #[arg(long)]
         allow_multi_hop: bool,
+    },
+    /// 폐기된 후보 이미지, 고아 썸네일, 임시 컨택트 시트를 정리합니다.
+    Gc {
+        /// 에셋 공방 폴더 경로
+        dir: PathBuf,
+        /// 실제 삭제 없이 정리 대상과 절감 용량만 확인
+        #[arg(long)]
+        dry_run: bool,
     },
 }
 
 #[derive(Subcommand)]
 enum AuthCommand {
+    /// NovelAI 토큰 설정 여부와 출처(env/wincred)를 확인합니다.
     Status,
+    /// stdin으로 전달받은 NovelAI Persistent 토큰을 WinCred에 저장합니다.
     SetNovelaiToken {
+        /// 셸 히스토리 노출 방지를 위해 stdin으로 토큰 입력 받기
         #[arg(long)]
         stdin: bool,
     },
+    /// WinCred에 저장된 NovelAI 토큰을 삭제합니다.
     ClearNovelaiToken,
 }
 
@@ -138,12 +197,14 @@ fn run(cli: Cli) -> Result<(), String> {
             dir,
             profile,
             filter,
+            preflight,
             json,
         } => {
             let summary = handle_plan(&PlanRequest {
                 workspace_dir: dir.to_string_lossy().to_string(),
                 profile,
                 slot_filter: filter,
+                preflight,
             })
             .map_err(|e| e.to_string())?;
             if json {
@@ -175,6 +236,18 @@ fn run(cli: Cli) -> Result<(), String> {
                         slot.output_rel_path,
                         deps
                     );
+                }
+                if !summary.preflight_issues.is_empty() {
+                    println!("Preflight issues ({}):", summary.preflight_issues.len());
+                    for issue in &summary.preflight_issues {
+                        println!(
+                            "  [{}] {}: {} ({})",
+                            issue.severity.to_uppercase(),
+                            issue.code,
+                            issue.message,
+                            issue.target
+                        );
+                    }
                 }
             }
             Ok(())
@@ -360,6 +433,14 @@ fn run(cli: Cli) -> Result<(), String> {
             if should_start {
                 report.worker_started = ensure_worker_spawned(&dir).map_err(|e| e.to_string())?;
             }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_default()
+            );
+            Ok(())
+        }
+        Command::Gc { dir, dry_run } => {
+            let report = gc_workspace(&dir, dry_run).map_err(|e| e.to_string())?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&report).unwrap_or_default()

@@ -1,9 +1,10 @@
 use crate::{
     error::{Result, UibeniError},
+    imgops::{resize_rgba_fast, ResizeQuality},
     profile::{ResolvedNovelAiCharacter, ResolvedNovelAiSpec},
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use image::{imageops::FilterType, DynamicImage, GenericImageView, ImageFormat, Rgb, RgbImage};
+use image::{DynamicImage, GenericImageView, ImageFormat, Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -293,7 +294,7 @@ pub fn normalize_nai_reference_canvas(bytes: &[u8]) -> Result<Vec<u8>> {
     let scale = (f64::from(canvas_w) / f64::from(src_w)).min(f64::from(canvas_h) / f64::from(src_h));
     let target_w = ((f64::from(src_w) * scale).round() as u32).clamp(1, canvas_w);
     let target_h = ((f64::from(src_h) * scale).round() as u32).clamp(1, canvas_h);
-    let resized = img.resize_exact(target_w, target_h, FilterType::Lanczos3).to_rgba8();
+    let resized = resize_rgba_fast(&img.to_rgba8(), target_w, target_h, ResizeQuality::High)?;
 
     let mut canvas = RgbImage::from_pixel(canvas_w, canvas_h, Rgb([0, 0, 0]));
     let offset_x = (canvas_w - target_w) / 2;

@@ -43,6 +43,13 @@ impl RenderProfile {
             Self::Comfyui(_) => "comfyui",
         }
     }
+
+    pub fn refine_profile(&self) -> Option<&str> {
+        match self {
+            Self::Novelai(nai) => nai.refine_profile.as_deref(),
+            Self::Comfyui(comfy) => comfy.refine_profile.as_deref(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -135,6 +142,8 @@ pub struct NovelAiProfile {
     pub reference_images: Vec<NovelAiReferenceSpec>,
     #[serde(default)]
     pub img2img: Option<NovelAiImg2ImgSpec>,
+    #[serde(default)]
+    pub refine_profile: Option<String>,
 }
 
 fn default_nai_model() -> String {
@@ -189,6 +198,12 @@ pub struct ComfyUiProfile {
     pub workflow: String,
     #[serde(default)]
     pub output_node: Option<String>,
+    #[serde(default)]
+    pub batch_size_binding: Option<String>,
+    #[serde(default = "default_comfy_max_batch_size")]
+    pub max_batch_size: u32,
+    #[serde(default)]
+    pub refine_profile: Option<String>,
     #[serde(default = "default_comfy_timeout_ms")]
     pub timeout_ms: u64,
     #[serde(default = "default_comfy_poll_interval_ms")]
@@ -197,6 +212,9 @@ pub struct ComfyUiProfile {
     pub bindings: BTreeMap<String, ComfyBindingValue>,
 }
 
+fn default_comfy_max_batch_size() -> u32 {
+    4
+}
 fn default_comfy_timeout_ms() -> u64 {
     300_000
 }
@@ -208,6 +226,7 @@ fn default_comfy_poll_interval_ms() -> u64 {
 pub enum ImageBindingRef {
     ImageFile(String),
     WinnerSlot(String),
+    ParentCandidate,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -278,6 +297,7 @@ pub enum ComfyNodeSelector {
 pub struct ResolvedComfyUiSpec {
     pub workflow_rel_path: String,
     pub output_node: Option<String>,
+    pub batch_size_target: Option<(String, String)>,
     pub timeout_ms: u64,
     pub poll_interval_ms: u64,
     pub workflow_template: BTreeMap<String, Value>,
@@ -307,15 +327,136 @@ pub fn resolve_slot_profile_path(
     sanitize_workspace_rel_path(raw)
 }
 
+pub fn resolve_slot_refine_profile_path(
+    manifest: &StudioManifest,
+    slot: &ResolvedSlot,
+    primary_profile: Option<&RenderProfile>,
+    override_profile: Option<&str>,
+) -> Result<String> {
+    let raw = override_profile
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(slot.refine_profile.as_deref())
+        .or_else(|| primary_profile.and_then(RenderProfile::refine_profile))
+        .or(manifest.default_refine_profile.as_deref())
+        .ok_or_else(|| {
+            UibeniError::Profile(format!(
+                "slot '{}' has no refine_profile configured (pass 'profile' or set refine_profile/default_refine_profile)",
+                slot.id
+            ))
+        })?;
+    sanitize_workspace_rel_path(raw)
+}
+
 pub fn load_profile(workspace_dir: &Path, rel_path: &str) -> Result<RenderProfile> {
+    let (profile, _) = load_profile_with_deps(workspace_dir, rel_path)?;
+    Ok(profile)
+}
+
+pub fn load_profile_with_deps(
+    workspace_dir: &Path,
+    rel_path: &str,
+) -> Result<(RenderProfile, Vec<PathBuf>)> {
+    let mut visited = BTreeSet::new();
+    let mut dep_paths = Vec::new();
+    let merged = load_profile_value_recursive(
+        workspace_dir,
+        rel_path,
+        &mut visited,
+        &mut dep_paths,
+        0,
+    )?;
+    let profile: RenderProfile = serde_json::from_value(merged).map_err(|err| {
+        UibeniError::Profile(format!("failed to parse profile '{rel_path}': {err}"))
+    })?;
+    validate_profile(workspace_dir, &profile)?;
+    Ok((profile, dep_paths))
+}
+
+fn load_profile_value_recursive(
+    workspace_dir: &Path,
+    rel_path: &str,
+    visited: &mut BTreeSet<String>,
+    dep_paths: &mut Vec<PathBuf>,
+    depth: usize,
+) -> Result<Value> {
+    if depth > 16 {
+        return Err(UibeniError::Profile(format!(
+            "profile extends chain exceeded max depth at '{rel_path}'"
+        )));
+    }
     let norm = sanitize_workspace_rel_path(rel_path)?;
+    if !visited.insert(norm.clone()) {
+        return Err(UibeniError::Profile(format!(
+            "cyclic profile inheritance detected involving '{norm}'"
+        )));
+    }
     let full = workspace_dir.join(&norm);
     let raw = fs::read_to_string(&full).map_err(|err| {
         UibeniError::Profile(format!("failed to read profile '{}': {err}", full.display()))
     })?;
-    let profile: RenderProfile = crate::from_yaml_str(&raw)?;
-    validate_profile(workspace_dir, &profile)?;
-    Ok(profile)
+    dep_paths.push(full);
+    let mut child_val: Value = crate::from_yaml_str(&raw)?;
+    let Some(child_obj) = child_val.as_object_mut() else {
+        return Err(UibeniError::Profile(format!(
+            "profile '{norm}' root must be a YAML mapping"
+        )));
+    };
+    let parent_rel = child_obj
+        .remove("extends")
+        .and_then(|v| match v {
+            Value::Null => None,
+            Value::String(s) if !s.trim().is_empty() => Some(Ok(s)),
+            other => Some(Err(UibeniError::Profile(format!(
+                "profile '{norm}' has non-string 'extends' value: {other}"
+            )))),
+        })
+        .transpose()?;
+
+    let result = if let Some(parent_path) = parent_rel {
+        let parent_val = load_profile_value_recursive(
+            workspace_dir,
+            &parent_path,
+            visited,
+            dep_paths,
+            depth + 1,
+        )?;
+        merge_profile_yaml(parent_val, child_val)
+    } else {
+        child_val
+    };
+    visited.remove(&norm);
+    Ok(result)
+}
+
+fn merge_profile_yaml(parent: Value, child: Value) -> Value {
+    match (parent, child) {
+        (Value::Object(mut p_map), Value::Object(c_map)) => {
+            for (k, v) in c_map {
+                if k == "bindings" {
+                    match (p_map.remove("bindings"), v) {
+                        (Some(Value::Object(mut pb)), Value::Object(cb)) => {
+                            for (bk, bv) in cb {
+                                if bv.is_null() {
+                                    pb.remove(&bk);
+                                } else {
+                                    pb.insert(bk, bv);
+                                }
+                            }
+                            p_map.insert(k, Value::Object(pb));
+                        }
+                        (_, other) => {
+                            p_map.insert(k, other);
+                        }
+                    }
+                } else {
+                    p_map.insert(k, v);
+                }
+            }
+            Value::Object(p_map)
+        }
+        (_, other) => other,
+    }
 }
 
 pub fn parse_profile_str(yaml: &str) -> Result<RenderProfile> {
@@ -424,6 +565,15 @@ pub fn validate_profile_structure(profile: &RenderProfile) -> Result<()> {
             if let Some(ref out_sel) = comfy.output_node {
                 parse_comfy_node_selector(out_sel)?;
             }
+            if let Some(ref batch_path) = comfy.batch_size_binding {
+                parse_comfy_binding_path(batch_path)?;
+            }
+            if !(1..=16).contains(&comfy.max_batch_size) {
+                return Err(UibeniError::Profile(format!(
+                    "ComfyUI max_batch_size must be 1..=16, got {}",
+                    comfy.max_batch_size
+                )));
+            }
             if !(50..=10_000).contains(&comfy.poll_interval_ms) {
                 return Err(UibeniError::Profile(format!(
                     "ComfyUI poll_interval_ms must be 50..=10000, got {}",
@@ -445,6 +595,15 @@ pub fn validate_profile(workspace_dir: &Path, profile: &RenderProfile) -> Result
         if let Some(ref out_sel) = comfy.output_node {
             let selector = parse_comfy_node_selector(out_sel)?;
             resolve_comfy_node_selector(&workflow, &selector, &comfy.workflow, "output_node")?;
+        }
+        if let Some(ref batch_path) = comfy.batch_size_binding {
+            let (selector, _) = parse_comfy_binding_path(batch_path)?;
+            resolve_comfy_node_selector(
+                &workflow,
+                &selector,
+                &comfy.workflow,
+                "batch_size_binding",
+            )?;
         }
         for target in comfy.bindings.keys() {
             let (selector, _) = parse_comfy_binding_path(target)?;
@@ -977,6 +1136,9 @@ pub fn render_slot_template(template: &str, slot: &ResolvedSlot) -> Result<Strin
 
 pub fn parse_image_binding_ref(raw: &str) -> Result<ImageBindingRef> {
     let trimmed = raw.trim();
+    if trimmed == "@candidate" || trimmed == "@parent" {
+        return Ok(ImageBindingRef::ParentCandidate);
+    }
     if let Some(inner) = trimmed
         .strip_prefix("@image(")
         .and_then(|s| s.strip_suffix(')'))
@@ -993,7 +1155,7 @@ pub fn parse_image_binding_ref(raw: &str) -> Result<ImageBindingRef> {
         return Ok(ImageBindingRef::WinnerSlot(slot_id.to_string()));
     }
     Err(UibeniError::Binding(format!(
-        "invalid image binding '{raw}' (expected @image(<rel_path>) or @winner(<slot_id>))"
+        "invalid image binding '{raw}' (expected @image(<rel_path>), @winner(<slot_id>), or @candidate)"
     )))
 }
 
@@ -1164,6 +1326,14 @@ pub fn resolve_comfyui_spec(
     slot: &ResolvedSlot,
 ) -> Result<ResolvedComfyUiSpec> {
     let workflow_template = load_comfy_workflow(workspace_dir, &comfy.workflow)?;
+    resolve_comfyui_spec_with_workflow(comfy, slot, workflow_template)
+}
+
+pub fn resolve_comfyui_spec_with_workflow(
+    comfy: &ComfyUiProfile,
+    slot: &ResolvedSlot,
+    workflow_template: BTreeMap<String, Value>,
+) -> Result<ResolvedComfyUiSpec> {
     let output_node = match comfy.output_node {
         Some(ref out_sel) => {
             let selector = parse_comfy_node_selector(out_sel)?;
@@ -1176,6 +1346,19 @@ pub fn resolve_comfyui_spec(
         }
         None => None,
     };
+    let batch_size_target = match comfy.batch_size_binding {
+        Some(ref batch_path) => {
+            let (selector, field) = parse_comfy_binding_path(batch_path)?;
+            let node_id = resolve_comfy_node_selector(
+                &workflow_template,
+                &selector,
+                &comfy.workflow,
+                "batch_size_binding",
+            )?;
+            Some((node_id, field))
+        }
+        None => None,
+    };
     let mut bindings = Vec::with_capacity(comfy.bindings.len());
 
     for (target, value) in &comfy.bindings {
@@ -1183,79 +1366,7 @@ pub fn resolve_comfyui_spec(
         let node_id =
             resolve_comfy_node_selector(&workflow_template, &selector, &comfy.workflow, target)?;
 
-        let resolved_val = match value {
-            ComfyBindingValue::Bool(b) => Some(ResolvedComfyValue::Json(Value::Bool(*b))),
-            ComfyBindingValue::Int(i) => Some(ResolvedComfyValue::Json(Value::from(*i))),
-            ComfyBindingValue::Float(f) => Some(ResolvedComfyValue::Json(Value::from(*f))),
-            ComfyBindingValue::ImageSpec {
-                image,
-                fallback,
-                optional,
-            } => {
-                let primary = render_slot_template(image, slot)?;
-                let chosen = if !primary.trim().is_empty() {
-                    Some(primary.trim().to_string())
-                } else if let Some(fb) = fallback {
-                    let fb_rendered = render_slot_template(fb, slot)?;
-                    if !fb_rendered.trim().is_empty() {
-                        Some(fb_rendered.trim().to_string())
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                match chosen {
-                    Some(raw_ref) => {
-                        let parsed = parse_image_binding_ref(&raw_ref)?;
-                        if matches!(&parsed, ImageBindingRef::WinnerSlot(t) if t == &slot.id) {
-                            if let Some(fb) = fallback {
-                                let fb_rendered = render_slot_template(fb, slot)?;
-                                if fb_rendered.trim().is_empty() {
-                                    None
-                                } else {
-                                    Some(ResolvedComfyValue::Image(parse_image_binding_ref(
-                                        &fb_rendered,
-                                    )?))
-                                }
-                            } else if *optional {
-                                None
-                            } else {
-                                return Err(UibeniError::Binding(format!(
-                                    "ComfyUI image binding '{target}' self-references '{}'",
-                                    slot.id
-                                )));
-                            }
-                        } else {
-                            Some(ResolvedComfyValue::Image(parsed))
-                        }
-                    }
-                    None if *optional => None,
-                    None => {
-                        return Err(UibeniError::Binding(format!(
-                            "ComfyUI image binding '{target}' resolved to empty for slot '{}'",
-                            slot.id
-                        )));
-                    }
-                }
-            }
-            ComfyBindingValue::Template(tpl) => {
-                let rendered = render_slot_template(tpl, slot)?;
-                let trimmed = rendered.trim();
-                if let Some(offset) = parse_seed_directive(trimmed) {
-                    Some(ResolvedComfyValue::Seed { offset })
-                } else if trimmed.starts_with("@image(") || trimmed.starts_with("@winner(") {
-                    let parsed = parse_image_binding_ref(trimmed)?;
-                    Some(ResolvedComfyValue::Image(parsed))
-                } else {
-                    Some(ResolvedComfyValue::Json(Value::String(
-                        normalize_prompt_commas(&rendered),
-                    )))
-                }
-            }
-        };
-
-        if let Some(val) = resolved_val {
+        if let Some(val) = resolve_comfy_binding_value(target, value, slot)? {
             bindings.push(ResolvedComfyBinding {
                 node_id,
                 field,
@@ -1267,6 +1378,7 @@ pub fn resolve_comfyui_spec(
     Ok(ResolvedComfyUiSpec {
         workflow_rel_path: sanitize_workspace_rel_path(&comfy.workflow)?,
         output_node,
+        batch_size_target,
         timeout_ms: comfy.timeout_ms,
         poll_interval_ms: comfy.poll_interval_ms,
         workflow_template,
@@ -1306,19 +1418,100 @@ pub fn collect_effective_dependencies(
             }
         }
         RenderProfile::Comfyui(comfy) => {
-            let resolved = resolve_comfyui_spec(workspace_dir, comfy, slot)?;
-            for binding in resolved.bindings {
-                if let ResolvedComfyValue::Image(ImageBindingRef::WinnerSlot(target)) =
-                    binding.value
+            for (target, value) in &comfy.bindings {
+                let resolved_val = resolve_comfy_binding_value(target, value, slot)?;
+                if let Some(ResolvedComfyValue::Image(ImageBindingRef::WinnerSlot(target_slot))) =
+                    resolved_val
                 {
-                    if target != slot.id {
-                        deps.insert(target);
+                    if target_slot != slot.id {
+                        deps.insert(target_slot);
                     }
                 }
             }
         }
     }
+    let _ = workspace_dir;
     Ok(deps.into_iter().collect())
+}
+
+fn resolve_comfy_binding_value(
+    target: &str,
+    value: &ComfyBindingValue,
+    slot: &ResolvedSlot,
+) -> Result<Option<ResolvedComfyValue>> {
+    match value {
+        ComfyBindingValue::Bool(b) => Ok(Some(ResolvedComfyValue::Json(Value::Bool(*b)))),
+        ComfyBindingValue::Int(i) => Ok(Some(ResolvedComfyValue::Json(Value::from(*i)))),
+        ComfyBindingValue::Float(f) => Ok(Some(ResolvedComfyValue::Json(Value::from(*f)))),
+        ComfyBindingValue::ImageSpec {
+            image,
+            fallback,
+            optional,
+        } => {
+            let primary = render_slot_template(image, slot)?;
+            let chosen = if !primary.trim().is_empty() {
+                Some(primary.trim().to_string())
+            } else if let Some(fb) = fallback {
+                let fb_rendered = render_slot_template(fb, slot)?;
+                if !fb_rendered.trim().is_empty() {
+                    Some(fb_rendered.trim().to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            match chosen {
+                Some(raw_ref) => {
+                    let parsed = parse_image_binding_ref(&raw_ref)?;
+                    if matches!(&parsed, ImageBindingRef::WinnerSlot(t) if t == &slot.id) {
+                        if let Some(fb) = fallback {
+                            let fb_rendered = render_slot_template(fb, slot)?;
+                            if fb_rendered.trim().is_empty() {
+                                Ok(None)
+                            } else {
+                                Ok(Some(ResolvedComfyValue::Image(parse_image_binding_ref(
+                                    &fb_rendered,
+                                )?)))
+                            }
+                        } else if *optional {
+                            Ok(None)
+                        } else {
+                            Err(UibeniError::Binding(format!(
+                                "ComfyUI image binding '{target}' self-references '{}'",
+                                slot.id
+                            )))
+                        }
+                    } else {
+                        Ok(Some(ResolvedComfyValue::Image(parsed)))
+                    }
+                }
+                None if *optional => Ok(None),
+                None => Err(UibeniError::Binding(format!(
+                    "ComfyUI image binding '{target}' resolved to empty for slot '{}'",
+                    slot.id
+                ))),
+            }
+        }
+        ComfyBindingValue::Template(tpl) => {
+            let rendered = render_slot_template(tpl, slot)?;
+            let trimmed = rendered.trim();
+            if let Some(offset) = parse_seed_directive(trimmed) {
+                Ok(Some(ResolvedComfyValue::Seed { offset }))
+            } else if trimmed == "@candidate"
+                || trimmed == "@parent"
+                || trimmed.starts_with("@image(")
+                || trimmed.starts_with("@winner(")
+            {
+                let parsed = parse_image_binding_ref(trimmed)?;
+                Ok(Some(ResolvedComfyValue::Image(parsed)))
+            } else {
+                Ok(Some(ResolvedComfyValue::Json(Value::String(
+                    normalize_prompt_commas(&rendered),
+                ))))
+            }
+        }
+    }
 }
 
 pub fn first_profile_static_ref_image(
@@ -1348,12 +1541,38 @@ pub fn first_profile_static_ref_image(
             None
         }
         RenderProfile::Comfyui(comfy) => {
-            let resolved = resolve_comfyui_spec(workspace_dir, comfy, slot).ok()?;
-            for b in resolved.bindings {
-                if let ResolvedComfyValue::Image(ImageBindingRef::ImageFile(rel)) = b.value {
-                    let full = workspace_dir.join(rel);
-                    if full.is_file() {
-                        return Some(full);
+            for value in comfy.bindings.values() {
+                let candidate_raw = match value {
+                    ComfyBindingValue::ImageSpec {
+                        image, fallback, ..
+                    } => {
+                        let primary = render_slot_template(image, slot).ok().unwrap_or_default();
+                        if !primary.trim().is_empty() {
+                            Some(primary)
+                        } else if let Some(fb) = fallback {
+                            render_slot_template(fb, slot)
+                                .ok()
+                                .filter(|s| !s.trim().is_empty())
+                        } else {
+                            None
+                        }
+                    }
+                    ComfyBindingValue::Template(tpl) => {
+                        let rendered = render_slot_template(tpl, slot).ok().unwrap_or_default();
+                        if rendered.trim().starts_with("@image(") {
+                            Some(rendered)
+                        } else {
+                            None
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some(raw) = candidate_raw {
+                    if let Ok(ImageBindingRef::ImageFile(rel)) = parse_image_binding_ref(&raw) {
+                        let full = workspace_dir.join(rel);
+                        if full.is_file() {
+                            return Some(full);
+                        }
                     }
                 }
             }
@@ -1364,6 +1583,81 @@ pub fn first_profile_static_ref_image(
 
 pub fn extract_profile_winner_refs(raw_text: &str) -> Vec<String> {
     extract_winner_refs(raw_text)
+}
+
+pub fn collect_profile_static_image_refs(profile: &RenderProfile, slot: &ResolvedSlot) -> Vec<String> {
+    let mut out = Vec::new();
+    match profile {
+        RenderProfile::Novelai(nai) => {
+            if let Ok(resolved) = resolve_novelai_spec(nai, slot) {
+                for r in resolved.references {
+                    if let ImageBindingRef::ImageFile(rel) = r.source {
+                        out.push(rel);
+                    }
+                }
+                if let Some(i2i) = resolved.img2img {
+                    if let ImageBindingRef::ImageFile(rel) = i2i.source {
+                        out.push(rel);
+                    }
+                }
+            }
+        }
+        RenderProfile::Comfyui(comfy) => {
+            for (target, value) in &comfy.bindings {
+                if let Ok(Some(ResolvedComfyValue::Image(ImageBindingRef::ImageFile(rel)))) =
+                    resolve_comfy_binding_value(target, value, slot)
+                {
+                    out.push(rel);
+                }
+            }
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComfyWorkflowNodeCheck {
+    pub node_id: String,
+    pub class_type: String,
+    pub combo_inputs: Vec<(String, String)>,
+}
+
+pub fn extract_comfy_workflow_preflight_checks(
+    workflow: &BTreeMap<String, Value>,
+) -> Vec<ComfyWorkflowNodeCheck> {
+    let mut out = Vec::new();
+    for (node_id, node_val) in workflow {
+        let Some(class_type) = node_val.get("class_type").and_then(Value::as_str) else {
+            continue;
+        };
+        let mut combo_inputs = Vec::new();
+        if let Some(inputs) = node_val.get("inputs").and_then(Value::as_object) {
+            let fields: &[&str] = match class_type {
+                "CheckpointLoaderSimple" | "CheckpointLoader" => &["ckpt_name"],
+                "UNETLoader" => &["unet_name"],
+                "CLIPLoader" => &["clip_name"],
+                "DualCLIPLoader" => &["clip_name1", "clip_name2"],
+                "LoraLoader" | "LoraLoaderModelOnly" => &["lora_name"],
+                "VAELoader" => &["vae_name"],
+                "UpscaleModelLoader" => &["model_name"],
+                "KSampler" | "KSamplerAdvanced" => &["sampler_name", "scheduler"],
+                _ => &[],
+            };
+            for field in fields {
+                if let Some(val) = inputs.get(*field).and_then(Value::as_str) {
+                    if !val.trim().is_empty() {
+                        combo_inputs.push(((*field).to_string(), val.to_string()));
+                    }
+                }
+            }
+        }
+        out.push(ComfyWorkflowNodeCheck {
+            node_id: node_id.clone(),
+            class_type: class_type.to_string(),
+            combo_inputs,
+        });
+    }
+    out
 }
 
 fn normalize_prompt_commas(input: &str) -> String {
@@ -1660,7 +1954,11 @@ bindings:
             id: "Riha_default".into(),
             role: crate::manifest::SlotRole::Inline,
             profile: Some("profiles/ui.yaml".into()),
+            refine_profile: None,
             output_rel_path: "assets/other/image/Riha_default.webp".into(),
+            export_format: None,
+            max_dimension: None,
+            axis_values: BTreeMap::new(),
             vars: ui_vars,
             depends_on: vec![],
             depth: 0,
@@ -1734,7 +2032,11 @@ bindings:
             id: "Char_default".into(),
             role: crate::manifest::SlotRole::Inline,
             profile: Some("profiles/dual.yaml".into()),
+            refine_profile: None,
             output_rel_path: "assets/other/image/Char_default.webp".into(),
+            export_format: None,
+            max_dimension: None,
+            axis_values: BTreeMap::new(),
             vars: vars_anchor,
             depends_on: vec![],
             depth: 0,
@@ -1764,5 +2066,70 @@ bindings:
             b.node_id == "20"
                 && b.value == ResolvedComfyValue::Image(ImageBindingRef::WinnerSlot("Char_default".into()))
         }));
+    }
+
+    #[test]
+    fn profile_extends_inheritance_merges_bindings_and_rejects_cycles() {
+        let dir = tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("profiles")).unwrap();
+        fs::create_dir_all(dir.path().join("workflows")).unwrap();
+        fs::write(
+            dir.path().join("workflows/wf.json"),
+            r#"{
+              "3": { "class_type": "KSampler", "inputs": { "seed": 0 } },
+              "6": { "class_type": "CLIPTextEncode", "inputs": { "text": "" } },
+              "7": { "class_type": "CLIPTextEncode", "inputs": { "text": "" } }
+            }"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("profiles/base.yaml"),
+            r#"
+backend: comfyui
+workflow: workflows/wf.json
+poll_interval_ms: 400
+bindings:
+  "3.inputs.seed": "@seed"
+  "6.inputs.text": "base pos"
+  "7.inputs.text": "base neg"
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("profiles/child.yaml"),
+            r#"
+extends: profiles/base.yaml
+bindings:
+  "6.inputs.text": "child pos"
+  "7.inputs.text": null
+"#,
+        )
+        .unwrap();
+
+        let RenderProfile::Comfyui(child) =
+            load_profile(dir.path(), "profiles/child.yaml").unwrap()
+        else {
+            panic!("expected comfyui");
+        };
+        assert_eq!(child.poll_interval_ms, 400);
+        assert!(child.bindings.contains_key("3.inputs.seed"));
+        assert_eq!(
+            child.bindings.get("6.inputs.text"),
+            Some(&ComfyBindingValue::Template("child pos".into()))
+        );
+        assert!(!child.bindings.contains_key("7.inputs.text"));
+
+        fs::write(
+            dir.path().join("profiles/cyc_a.yaml"),
+            "extends: profiles/cyc_b.yaml\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.path().join("profiles/cyc_b.yaml"),
+            "extends: profiles/cyc_a.yaml\n",
+        )
+        .unwrap();
+        let err = load_profile(dir.path(), "profiles/cyc_a.yaml").unwrap_err();
+        assert!(err.to_string().contains("cyclic profile inheritance"));
     }
 }

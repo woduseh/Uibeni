@@ -1,13 +1,16 @@
 use crate::{
+    comfyui::sha256_hex,
     error::{Result, UibeniError},
+    imgops::{fit_dimensions, resize_rgba_fast, ResizeQuality},
     manifest::{
         load_manifest, sanitize_workspace_rel_path, ExportFormat, SelectionState, SlotRole,
     },
-    planner::resolve_slot_plan,
-    store::{AtelierStore, CropRect},
+    planner::{resolve_slot_plan, ResolvedSlot},
+    store::{now_epoch_ms, AtelierStore, CandidateRecord, CropRect, ExportLedgerEntry},
     write_atomic,
 };
-use image::{imageops::FilterType, DynamicImage, GenericImageView, ImageFormat};
+use image::{DynamicImage, GenericImageView, ImageFormat};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -24,6 +27,10 @@ pub struct ExportOptions {
     pub dry_run: bool,
     #[serde(default)]
     pub slot_ids: Option<Vec<String>>,
+    #[serde(default)]
+    pub force: bool,
+    #[serde(default)]
+    pub prune_orphans: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,6 +45,8 @@ pub struct ExportedAssetItem {
     pub width: u32,
     pub height: u32,
     pub bytes: usize,
+    #[serde(default)]
+    pub status: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -46,6 +55,8 @@ pub struct CatalogInlineAsset {
     pub asset_stem: String,
     pub output_rel_path: String,
     pub img_tag: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub axis_values: BTreeMap<String, String>,
     pub vars: BTreeMap<String, String>,
 }
 
@@ -67,10 +78,55 @@ pub struct ExportReport {
     pub include_staged: bool,
     pub target_bot_dir: String,
     pub exported_count: usize,
+    #[serde(default)]
+    pub unchanged_count: usize,
     pub skipped_empty_count: usize,
     pub skipped_staged_count: usize,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub orphaned_outputs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pruned_orphans: Vec<String>,
     pub items: Vec<ExportedAssetItem>,
     pub catalog: SlotCatalog,
+}
+
+struct ExportJobSpec {
+    slot: ResolvedSlot,
+    norm_output: String,
+    sel_label: &'static str,
+    cand: CandidateRecord,
+    crop: Option<CropRect>,
+    src_path: PathBuf,
+    dest_path: PathBuf,
+    input_hash: String,
+    effective_format: ExportFormat,
+    effective_max_dimension: Option<u32>,
+    ledger_hit: Option<ExportLedgerEntry>,
+    existed_in_ledger: bool,
+}
+
+struct ProcessedExportRow {
+    item: ExportedAssetItem,
+    inline_asset: Option<CatalogInlineAsset>,
+    icon: Option<String>,
+    ledger_entry: Option<ExportLedgerEntry>,
+}
+
+fn compute_export_input_hash(
+    cand_sha256: &str,
+    crop: Option<&CropRect>,
+    max_dimension: Option<u32>,
+    output_rel_path: &str,
+    default_format: &ExportFormat,
+) -> Result<String> {
+    let payload = serde_json::json!({
+        "sha256": cand_sha256,
+        "crop": crop,
+        "max_dimension": max_dimension,
+        "output_rel_path": output_rel_path,
+        "format": default_format,
+    });
+    Ok(sha256_hex(&serde_json::to_vec(&payload)?))
 }
 
 pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result<ExportReport> {
@@ -81,36 +137,43 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
     let target_bot_dir = resolve_target_dir(workspace_dir, &target.uifumi_bot_dir);
     let plan = resolve_slot_plan(&manifest)?;
 
-    let store = AtelierStore::open(workspace_dir)?;
+    let mut store = AtelierStore::open(workspace_dir)?;
     let selections = store.list_selections()?;
+    let ledger = store.load_export_ledger()?;
     let slot_filter: Option<BTreeSet<&str>> = options
         .slot_ids
         .as_ref()
         .map(|ids| ids.iter().map(String::as_str).collect());
 
-    let mut items = Vec::new();
-    let mut inline_assets = Vec::new();
-    let mut icon_asset = None;
     let mut missing_slots = Vec::new();
     let mut skipped_empty_count = 0usize;
     let mut skipped_staged_count = 0usize;
+    let mut planned_outputs: BTreeSet<String> = BTreeSet::new();
+    let mut jobs: Vec<ExportJobSpec> = Vec::new();
+    let rt_dir = store.runtime_dir();
 
     for slot in &plan.slots {
+        let norm_output = validate_export_output_path(&slot.output_rel_path)?;
+        planned_outputs.insert(norm_output.clone());
+
         if let Some(ref filter) = slot_filter {
             if !filter.contains(slot.id.as_str()) {
                 continue;
             }
         }
 
-        let norm_output = validate_export_output_path(&slot.output_rel_path)?;
         let sel_rec = selections.get(&slot.id);
         let (sel_label, candidate_id, crop) = match sel_rec.map(|s| &s.state) {
-            Some(SelectionState::Locked { candidate_id }) => {
-                ("locked", candidate_id.clone(), sel_rec.and_then(|s| s.crop.clone()))
-            }
-            Some(SelectionState::Staged { candidate_id }) if options.include_staged => {
-                ("staged", candidate_id.clone(), sel_rec.and_then(|s| s.crop.clone()))
-            }
+            Some(SelectionState::Locked { candidate_id }) => (
+                "locked",
+                candidate_id.clone(),
+                sel_rec.and_then(|s| s.crop.clone()),
+            ),
+            Some(SelectionState::Staged { candidate_id }) if options.include_staged => (
+                "staged",
+                candidate_id.clone(),
+                sel_rec.and_then(|s| s.crop.clone()),
+            ),
             Some(SelectionState::Staged { .. }) => {
                 skipped_staged_count += 1;
                 missing_slots.push(slot.id.clone());
@@ -129,61 +192,199 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
                 slot.id
             ))
         })?;
-        let src_path = store.runtime_dir().join(&cand.file_rel_path);
-        let raw_bytes = fs::read(&src_path).map_err(|err| {
-            UibeniError::Export(format!(
-                "failed to read candidate '{}': {err}",
-                src_path.display()
-            ))
-        })?;
-
-        let (encoded_bytes, out_w, out_h, fmt_label) = process_and_encode_image(
-            &raw_bytes,
+        let src_path = rt_dir.join(&cand.file_rel_path);
+        let dest_path = target_bot_dir.join(norm_output.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let effective_format = slot
+            .export_format
+            .clone()
+            .unwrap_or_else(|| target.format.clone());
+        let effective_max_dimension = slot.max_dimension.or(target.max_dimension);
+        let input_hash = compute_export_input_hash(
+            &cand.sha256,
             crop.as_ref(),
-            target.max_dimension,
+            effective_max_dimension,
             &norm_output,
-            &target.format,
+            &effective_format,
         )?;
+        let prev_entry = ledger.get(&norm_output);
+        let ledger_hit = if !options.force && dest_path.is_file() {
+            prev_entry
+                .filter(|e| e.input_hash == input_hash)
+                .cloned()
+        } else {
+            None
+        };
 
-        if !options.dry_run {
-            let dest_path = target_bot_dir.join(norm_output.replace('/', std::path::MAIN_SEPARATOR_STR));
-            write_atomic(&dest_path, &encoded_bytes)?;
-        }
-
-        let asset_stem = Path::new(&norm_output)
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or(&slot.id)
-            .to_string();
-
-        match slot.role {
-            SlotRole::Inline => {
-                inline_assets.push(CatalogInlineAsset {
-                    slot_id: slot.id.clone(),
-                    asset_stem: asset_stem.clone(),
-                    output_rel_path: norm_output.clone(),
-                    img_tag: format!("<img src=\"{asset_stem}\">"),
-                    vars: slot.vars.clone(),
-                });
-            }
-            SlotRole::Icon => {
-                icon_asset = Some(norm_output.clone());
-            }
-            SlotRole::Reference => {}
-        }
-
-        items.push(ExportedAssetItem {
-            slot_id: slot.id.clone(),
-            role: slot.role,
-            selection_state: sel_label.to_string(),
-            candidate_id,
-            output_rel_path: norm_output,
-            asset_stem,
-            format: fmt_label,
-            width: out_w,
-            height: out_h,
-            bytes: encoded_bytes.len(),
+        jobs.push(ExportJobSpec {
+            slot: slot.clone(),
+            norm_output,
+            sel_label,
+            cand,
+            crop,
+            src_path,
+            dest_path,
+            input_hash,
+            effective_format,
+            effective_max_dimension,
+            existed_in_ledger: prev_entry.is_some(),
+            ledger_hit,
         });
+    }
+
+    let dry_run = options.dry_run;
+    let now = now_epoch_ms();
+
+    let processed: Vec<Result<ProcessedExportRow>> = jobs
+        .into_par_iter()
+        .map(|spec| {
+            let asset_stem = Path::new(&spec.norm_output)
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(&spec.slot.id)
+                .to_string();
+
+            let (out_w, out_h, out_bytes_len, fmt_label, status, ledger_entry) =
+                if let Some(hit) = spec.ledger_hit {
+                    (
+                        hit.width,
+                        hit.height,
+                        hit.bytes,
+                        hit.format,
+                        "unchanged".to_string(),
+                        None,
+                    )
+                } else {
+                    let raw_bytes = fs::read(&spec.src_path).map_err(|err| {
+                        UibeniError::Export(format!(
+                            "failed to read candidate '{}': {err}",
+                            spec.src_path.display()
+                        ))
+                    })?;
+                    let (encoded_bytes, out_w, out_h, fmt_label) = process_and_encode_image(
+                        &raw_bytes,
+                        spec.crop.as_ref(),
+                        spec.effective_max_dimension,
+                        &spec.norm_output,
+                        &spec.effective_format,
+                    )?;
+                    if !dry_run {
+                        write_atomic(&spec.dest_path, &encoded_bytes)?;
+                    }
+                    let status = if spec.existed_in_ledger || spec.dest_path.is_file() {
+                        "updated"
+                    } else {
+                        "added"
+                    }
+                    .to_string();
+                    let entry = ExportLedgerEntry {
+                        output_rel_path: spec.norm_output.clone(),
+                        slot_id: spec.slot.id.clone(),
+                        candidate_id: spec.cand.id.clone(),
+                        input_hash: spec.input_hash,
+                        format: fmt_label.clone(),
+                        width: out_w,
+                        height: out_h,
+                        bytes: encoded_bytes.len(),
+                        updated_at: now,
+                    };
+                    (
+                        out_w,
+                        out_h,
+                        encoded_bytes.len(),
+                        fmt_label,
+                        status,
+                        Some(entry),
+                    )
+                };
+
+            let inline_asset = if spec.slot.role == SlotRole::Inline {
+                Some(CatalogInlineAsset {
+                    slot_id: spec.slot.id.clone(),
+                    asset_stem: asset_stem.clone(),
+                    output_rel_path: spec.norm_output.clone(),
+                    img_tag: format!("<img src=\"{asset_stem}\">"),
+                    axis_values: spec.slot.axis_values.clone(),
+                    vars: spec.slot.vars.clone(),
+                })
+            } else {
+                None
+            };
+            let icon = if spec.slot.role == SlotRole::Icon {
+                Some(spec.norm_output.clone())
+            } else {
+                None
+            };
+
+            let item = ExportedAssetItem {
+                slot_id: spec.slot.id,
+                role: spec.slot.role,
+                selection_state: spec.sel_label.to_string(),
+                candidate_id: spec.cand.id,
+                output_rel_path: spec.norm_output,
+                asset_stem,
+                format: fmt_label,
+                width: out_w,
+                height: out_h,
+                bytes: out_bytes_len,
+                status,
+            };
+
+            Ok(ProcessedExportRow {
+                item,
+                inline_asset,
+                icon,
+                ledger_entry,
+            })
+        })
+        .collect();
+
+    let mut items = Vec::with_capacity(processed.len());
+    let mut inline_assets = Vec::new();
+    let mut icon_asset = None;
+    let mut ledger_updates = Vec::new();
+    let mut unchanged_count = 0usize;
+
+    for res in processed {
+        let row = res?;
+        if row.item.status == "unchanged" {
+            unchanged_count += 1;
+        }
+        if let Some(inline) = row.inline_asset {
+            inline_assets.push(inline);
+        }
+        if let Some(icon) = row.icon {
+            icon_asset = Some(icon);
+        }
+        if let Some(entry) = row.ledger_entry {
+            ledger_updates.push(entry);
+        }
+        items.push(row.item);
+    }
+
+    if !options.dry_run && !ledger_updates.is_empty() {
+        store.upsert_export_ledger_entries(&ledger_updates)?;
+    }
+
+    let mut orphaned_outputs = Vec::new();
+    let mut pruned_orphans = Vec::new();
+    if options.slot_ids.is_none() {
+        for tracked_path in ledger.keys() {
+            if !planned_outputs.contains(tracked_path) {
+                orphaned_outputs.push(tracked_path.clone());
+            }
+        }
+        if options.prune_orphans && !options.dry_run && !orphaned_outputs.is_empty() {
+            for rel in &orphaned_outputs {
+                if validate_export_output_path(rel).is_ok() {
+                    let full = target_bot_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
+                    if full.is_file() {
+                        let _ = fs::remove_file(&full);
+                    }
+                    pruned_orphans.push(rel.clone());
+                }
+            }
+            store.delete_export_ledger_paths(&pruned_orphans)?;
+        }
     }
 
     let axes_summary = build_axes_summary(&manifest.axes, &inline_assets);
@@ -194,8 +395,11 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
         include_staged: options.include_staged,
         target_bot_dir: target_bot_dir.to_string_lossy().to_string(),
         exported_count: items.len(),
+        unchanged_count,
         skipped_empty_count,
         skipped_staged_count,
+        orphaned_outputs,
+        pruned_orphans,
         items,
         catalog: SlotCatalog {
             workspace_name: manifest.name,
@@ -219,14 +423,16 @@ fn build_axes_summary(
             let present = inline_assets.is_empty()
                 || inline_assets.iter().any(|asset| {
                     asset
-                        .asset_stem
-                        .split('_')
-                        .any(|seg| seg == item.id)
+                        .axis_values
+                        .get(axis_name)
+                        .map(|v| v == &item.id)
+                        .unwrap_or(false)
                         || asset
                             .vars
                             .get(axis_name)
                             .map(|v| v == &item.id)
                             .unwrap_or(false)
+                        || asset.asset_stem.split('_').any(|seg| seg == item.id)
                 });
             if present && !values.contains(&item.id) {
                 values.push(item.id.clone());
@@ -308,14 +514,15 @@ pub fn process_and_encode_image(
         img = img.crop_imm(x, y, cw, ch);
     }
 
+    let mut rgba = img.to_rgba8();
     if let Some(max_dim) = max_dimension {
-        let (w, h) = img.dimensions();
+        let (w, h) = rgba.dimensions();
         if max_dim > 0 && (w > max_dim || h > max_dim) {
-            img = img.resize(max_dim, max_dim, FilterType::Lanczos3);
+            let (dw, dh) = fit_dimensions(w, h, max_dim);
+            rgba = resize_rgba_fast(&rgba, dw, dh, ResizeQuality::High)?;
         }
     }
 
-    let rgba = img.to_rgba8();
     let (out_w, out_h) = rgba.dimensions();
     let has_alpha = rgba.pixels().any(|p| p.0[3] < 255);
 
@@ -515,10 +722,26 @@ rules:
                 include_staged: true,
                 dry_run: false,
                 slot_ids: None,
+                ..Default::default()
             },
         )
         .unwrap();
         assert_eq!(all_report.exported_count, 2);
+        assert_eq!(all_report.unchanged_count, 1);
+
+        let repeat_report = export_workspace(
+            &ws,
+            &ExportOptions {
+                include_staged: true,
+                dry_run: false,
+                slot_ids: None,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(repeat_report.exported_count, 2);
+        assert_eq!(repeat_report.unchanged_count, 2);
+        assert!(repeat_report.items.iter().all(|i| i.status == "unchanged"));
         assert_eq!(all_report.catalog.inline_assets.len(), 1);
         assert_eq!(
             all_report.catalog.inline_assets[0].img_tag,
@@ -561,5 +784,119 @@ rules:
         assert!(!lossless_bytes.windows(secret.len()).any(|w| w == secret.as_bytes()));
         let decoded_ll = image::load_from_memory(&lossless_bytes).unwrap().to_rgba8();
         assert_eq!(decoded_ll.get_pixel(2, 2).0[3], 64);
+    }
+
+    #[test]
+    fn axes_summary_preserves_axis_items_containing_underscores() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("atelier");
+        let bot = dir.path().join("bot");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&bot).unwrap();
+
+        let manifest_yaml = format!(
+            r#"
+version: 1
+name: underscore-axis
+target:
+  uifumi_bot_dir: "{}"
+axes:
+  outfit:
+    - id: school_uniform
+      fields: {{ tags: "uniform" }}
+  emotion:
+    - id: very_happy
+      fields: {{ tags: "smile" }}
+rules:
+  - id_template: "Char_{{{{outfit.id}}}}_{{{{emotion.id}}}}"
+    role: inline
+    matrix:
+      outfit: all
+      emotion: all
+"#,
+            bot.to_string_lossy().replace('\\', "/")
+        );
+        fs::write(ws.join("uibeni.yaml"), manifest_yaml).unwrap();
+
+        let mut store = AtelierStore::open(&ws).unwrap();
+        let raw_png = png_with_secret_text_chunk(32, 32, 255, "none");
+        let rel = "candidates/Char_school_uniform_very_happy/cand_u1.png";
+        write_atomic(&store.runtime_dir().join(rel), &raw_png).unwrap();
+        store
+            .insert_candidate_standalone(&CandidateRecord {
+                id: "cand_u1".into(),
+                slot_id: "Char_school_uniform_very_happy".into(),
+                job_id: None,
+                backend: "comfyui".into(),
+                profile_path: "profiles/c.yaml".into(),
+                file_rel_path: rel.into(),
+                sha256: sha256_hex(&raw_png),
+                width: 32,
+                height: 32,
+                seed: 1,
+                rejected: false,
+                meta: json!({}),
+                created_at: now_epoch_ms(),
+            })
+            .unwrap();
+        store
+            .lock_pick("Char_school_uniform_very_happy", "cand_u1")
+            .unwrap();
+
+        let report = export_workspace(&ws, &ExportOptions::default()).unwrap();
+        assert_eq!(
+            report.catalog.axes_summary.get("outfit"),
+            Some(&vec!["school_uniform".to_string()])
+        );
+        assert_eq!(
+            report.catalog.axes_summary.get("emotion"),
+            Some(&vec!["very_happy".to_string()])
+        );
+
+        let updated_manifest = format!(
+            r#"
+version: 1
+name: underscore-axis
+target:
+  uifumi_bot_dir: "{}"
+rules: []
+"#,
+            bot.to_string_lossy().replace('\\', "/")
+        );
+        fs::write(ws.join("uibeni.yaml"), updated_manifest).unwrap();
+
+        let orphan_dry = export_workspace(
+            &ws,
+            &ExportOptions {
+                dry_run: true,
+                prune_orphans: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            orphan_dry.orphaned_outputs,
+            vec!["assets/other/image/Char_school_uniform_very_happy.webp".to_string()]
+        );
+        assert!(orphan_dry.pruned_orphans.is_empty());
+        assert!(bot
+            .join("assets/other/image/Char_school_uniform_very_happy.webp")
+            .is_file());
+
+        let orphan_pruned = export_workspace(
+            &ws,
+            &ExportOptions {
+                prune_orphans: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(orphan_pruned.pruned_orphans.len(), 1);
+        assert!(!bot
+            .join("assets/other/image/Char_school_uniform_very_happy.webp")
+            .is_file());
+
+        let gc_res = crate::service::gc_workspace(&ws, false).unwrap();
+        assert_eq!(gc_res.removed_rejected_files, 0);
     }
 }

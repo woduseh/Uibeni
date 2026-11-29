@@ -16,8 +16,8 @@ use uibeni_core::{
     config::RuntimeConfig,
     error::UibeniError,
     service::{
-        handle_batch, handle_env, handle_review, BatchRequest, EnvRequest, ReviewRequest,
-        WorkerLauncher,
+        handle_batch, handle_env, handle_plan_with_runtime, handle_review, BatchRequest,
+        EnvRequest, PlanRequest, ReviewRequest, WorkerLauncher,
     },
     store::{AtelierStore, JobStatus, NewJobInput},
     worker::WorkerOptions,
@@ -192,6 +192,7 @@ reference_images:
             wait_ms: None,
             batch_id: None,
             acknowledge_discard: None,
+            stage: None,
         },
         &runtime,
         &fast_worker_launcher(),
@@ -219,6 +220,7 @@ reference_images:
             wait_ms: None,
             batch_id: None,
             acknowledge_discard: None,
+            stage: None,
         },
         &runtime,
         &fast_worker_launcher(),
@@ -312,6 +314,7 @@ reference_images:
             wait_ms: None,
             batch_id: None,
             acknowledge_discard: None,
+            stage: None,
         },
         &runtime,
         &fast_worker_launcher(),
@@ -332,6 +335,7 @@ reference_images:
             wait_ms: None,
             batch_id: None,
             acknowledge_discard: Some(false),
+            stage: None,
         },
         &runtime,
         &fast_worker_launcher(),
@@ -352,6 +356,7 @@ reference_images:
             wait_ms: None,
             batch_id: None,
             acknowledge_discard: Some(true),
+            stage: None,
         },
         &runtime,
         &fast_worker_launcher(),
@@ -360,8 +365,532 @@ reference_images:
     assert_eq!(rec_discard["marked_failed"].as_array().unwrap().len(), 1);
     assert_eq!(gen_hits.load(Ordering::SeqCst), 3);
 
+    let smile_staged = handle_review(
+        &ReviewRequest {
+            workspace_dir: ws.to_string_lossy().to_string(),
+            action: "stage_pick".into(),
+            slot_id: Some("Hina_smile".into()),
+            candidate_id: Some("#1".into()),
+            ..Default::default()
+        },
+        &runtime,
+        &fast_worker_launcher(),
+    )
+    .unwrap();
+    let smile_cid = smile_staged["selection"]["state"]["candidate_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+
+    let reroll_blocked = handle_review(
+        &ReviewRequest {
+            workspace_dir: ws.to_string_lossy().to_string(),
+            action: "reroll".into(),
+            slot_id: Some("Hina_smile".into()),
+            max_anlas: Some(0),
+            ..Default::default()
+        },
+        &runtime,
+        &fast_worker_launcher(),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        reroll_blocked,
+        UibeniError::BudgetExceeded {
+            estimated_anlas: 5,
+            max_anlas: 0,
+            ..
+        }
+    ));
+    let check_store = AtelierStore::open(ws).unwrap();
+    assert_eq!(
+        check_store.get_selection("Hina_smile").unwrap().state.candidate_id(),
+        Some(smile_cid.as_str())
+    );
+    drop(check_store);
+
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
+}
+
+#[test]
+fn comfyui_native_batch_size_refine_extends_and_preflight() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", server.server_addr());
+
+    let prompt_payloads: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let upload_hits = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let payloads_bg = Arc::clone(&prompt_payloads);
+    let upload_bg = Arc::clone(&upload_hits);
+    let stop_bg = Arc::clone(&stop);
+
+    let img_a = make_png_bytes(128, 192, [200, 40, 40, 255]);
+    let img_b = make_png_bytes(128, 192, [40, 200, 40, 255]);
+    let img_c = make_png_bytes(128, 192, [40, 40, 200, 255]);
+    let img_hi = make_png_bytes(256, 384, [240, 220, 80, 255]);
+
+    let handle = thread::spawn(move || {
+        let mut batch_sizes: std::collections::HashMap<String, usize> =
+            std::collections::HashMap::new();
+        let mut seq = 0usize;
+        while !stop_bg.load(Ordering::Relaxed) {
+            let Ok(Some(mut req)) = server.recv_timeout(std::time::Duration::from_millis(50))
+            else {
+                continue;
+            };
+            let url = req.url().to_string();
+            if url == "/object_info" {
+                let body = json!({
+                    "CheckpointLoaderSimple": { "input": { "required": { "ckpt_name": [["ok_model.safetensors"]] } } },
+                    "EmptyLatentImage": { "input": { "required": { "batch_size": ["INT", {}] } } },
+                    "CLIPTextEncode": { "input": { "required": { "text": ["STRING", {}] } } },
+                    "LoadImage": { "input": { "required": { "image": [["a.png"]] } } },
+                    "KSampler": { "input": { "required": { "sampler_name": [["euler"]], "scheduler": [["karras"]] } } },
+                    "SaveImage": { "input": { "required": {} } }
+                })
+                .to_string();
+                let _ = req.respond(Response::from_string(body));
+            } else if url == "/upload/image" {
+                let n = upload_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                let body = json!({ "name": format!("uploaded_{n}.png"), "subfolder": "" }).to_string();
+                let _ = req.respond(Response::from_string(body));
+            } else if url == "/prompt" {
+                let mut raw = String::new();
+                let _ = req.as_reader().read_to_string(&mut raw);
+                let parsed: Value = serde_json::from_str(&raw).unwrap_or(Value::Null);
+                let bs = parsed["prompt"]["10"]["inputs"]["batch_size"]
+                    .as_u64()
+                    .unwrap_or(1) as usize;
+                let is_refine = parsed["prompt"].get("20").is_some();
+                payloads_bg.lock().unwrap().push(parsed);
+                seq += 1;
+                let pid = if is_refine {
+                    format!("refine-{seq}")
+                } else {
+                    format!("draft-{seq}")
+                };
+                batch_sizes.insert(pid.clone(), bs);
+                let _ = req.respond(Response::from_string(json!({ "prompt_id": pid }).to_string()));
+            } else if let Some(pid) = url.strip_prefix("/history/") {
+                let count = batch_sizes.get(pid).copied().unwrap_or(1);
+                let images: Vec<Value> = (0..count)
+                    .map(|idx| {
+                        json!({
+                            "filename": format!("{pid}_{idx}.png"),
+                            "subfolder": "",
+                            "type": "output"
+                        })
+                    })
+                    .collect();
+                let body = json!({
+                    pid: {
+                        "status": { "status_str": "success", "messages": [] },
+                        "outputs": { "9": { "images": images } }
+                    }
+                })
+                .to_string();
+                let _ = req.respond(Response::from_string(body));
+            } else if url.starts_with("/view?") {
+                if url.contains("refine-") {
+                    let _ = req.respond(Response::from_data(img_hi.clone()));
+                } else if url.contains("_1.png") {
+                    let _ = req.respond(Response::from_data(img_b.clone()));
+                } else if url.contains("_2.png") {
+                    let _ = req.respond(Response::from_data(img_c.clone()));
+                } else {
+                    let _ = req.respond(Response::from_data(img_a.clone()));
+                }
+            } else {
+                let _ = req.respond(Response::from_string("not found").with_status_code(404));
+            }
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let ws = dir.path();
+    fs::create_dir_all(ws.join("profiles")).unwrap();
+    fs::create_dir_all(ws.join("workflows")).unwrap();
+    fs::create_dir_all(ws.join("refs")).unwrap();
+
+    fs::write(
+        ws.join("workflows/bad_preflight.json"),
+        r#"{
+          "1": { "class_type": "CheckpointLoaderSimple", "inputs": { "ckpt_name": "missing_ckpt.safetensors" } },
+          "2": { "class_type": "UnknownCustomNode", "inputs": {} },
+          "9": { "class_type": "SaveImage", "inputs": {} }
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        ws.join("workflows/draft.json"),
+        r#"{
+          "1": { "class_type": "CheckpointLoaderSimple", "inputs": { "ckpt_name": "ok_model.safetensors" } },
+          "3": { "class_type": "KSampler", "inputs": { "seed": 0, "sampler_name": "euler", "scheduler": "karras" } },
+          "6": { "class_type": "CLIPTextEncode", "inputs": { "text": "" } },
+          "9": { "class_type": "SaveImage", "inputs": {} },
+          "10": { "class_type": "EmptyLatentImage", "inputs": { "batch_size": 1 } }
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        ws.join("workflows/refine.json"),
+        r#"{
+          "1": { "class_type": "CheckpointLoaderSimple", "inputs": { "ckpt_name": "ok_model.safetensors" } },
+          "3": { "class_type": "KSampler", "inputs": { "seed": 0, "sampler_name": "euler", "scheduler": "karras" } },
+          "6": { "class_type": "CLIPTextEncode", "inputs": { "text": "" } },
+          "9": { "class_type": "SaveImage", "inputs": {} },
+          "20": { "class_type": "LoadImage", "inputs": { "image": "" } }
+        }"#,
+    )
+    .unwrap();
+
+    fs::write(
+        ws.join("profiles/base.yaml"),
+        r#"
+backend: comfyui
+workflow: workflows/draft.json
+output_node: "9"
+batch_size_binding: "10.inputs.batch_size"
+max_batch_size: 4
+poll_interval_ms: 50
+bindings:
+  "3.inputs.seed": "@seed"
+  "6.inputs.text": "base prompt, {{mood}}"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        ws.join("profiles/draft.yaml"),
+        r#"
+extends: profiles/base.yaml
+refine_profile: profiles/refine.yaml
+bindings:
+  "6.inputs.text": "draft prompt, {{mood}}"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        ws.join("profiles/refine.yaml"),
+        r#"
+extends: profiles/base.yaml
+workflow: workflows/refine.json
+batch_size_binding: null
+bindings:
+  "20.inputs.image": "@candidate"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        ws.join("profiles/bad.yaml"),
+        r#"
+backend: comfyui
+workflow: workflows/bad_preflight.json
+bindings:
+  "9.inputs.image": "@image(refs/does_not_exist.png)"
+"#,
+    )
+    .unwrap();
+
+    fs::write(
+        ws.join("uibeni.yaml"),
+        r#"
+version: 1
+name: track4-batch-refine
+default_profile: profiles/draft.yaml
+rules:
+  - id_template: "Hero_default"
+    vars:
+      mood: "calm"
+"#,
+    )
+    .unwrap();
+
+    let runtime = RuntimeConfig::for_tests("http://127.0.0.1:1".into(), None, base_url);
+
+    let bad_plan = handle_plan_with_runtime(
+        &PlanRequest {
+            workspace_dir: ws.to_string_lossy().to_string(),
+            profile: Some("profiles/bad.yaml".into()),
+            slot_filter: None,
+            preflight: true,
+        },
+        Some(&runtime),
+    )
+    .unwrap();
+    let codes: Vec<&str> = bad_plan
+        .preflight_issues
+        .iter()
+        .map(|i| i.code.as_str())
+        .collect();
+    assert!(codes.contains(&"REF_IMAGE_MISSING"));
+    assert!(codes.contains(&"COMFYUI_NODE_MISSING"));
+    assert!(codes.contains(&"COMFYUI_ASSET_MISSING"));
+
+    let ok_plan = handle_plan_with_runtime(
+        &PlanRequest {
+            workspace_dir: ws.to_string_lossy().to_string(),
+            profile: None,
+            slot_filter: None,
+            preflight: true,
+        },
+        Some(&runtime),
+    )
+    .unwrap();
+    assert!(ok_plan.preflight_issues.is_empty());
+
+    let draft_batch = handle_batch(
+        &BatchRequest {
+            workspace_dir: ws.to_string_lossy().to_string(),
+            action: "enqueue".into(),
+            profile: None,
+            slot_ids: Some(vec!["Hero_default".into()]),
+            samples_per_slot: Some(3),
+            max_anlas: Some(0),
+            max_images: None,
+            wait_ms: None,
+            batch_id: None,
+            acknowledge_discard: None,
+            stage: Some("draft".into()),
+        },
+        &runtime,
+        &fast_worker_launcher(),
+    )
+    .unwrap();
+    assert_eq!(draft_batch["enqueued"], json!(1));
+    assert_eq!(draft_batch["counts"]["completed"], json!(1));
+
+    {
+        let payloads = prompt_payloads.lock().unwrap();
+        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads[0]["prompt"]["10"]["inputs"]["batch_size"], json!(3));
+        assert_eq!(
+            payloads[0]["prompt"]["6"]["inputs"]["text"],
+            json!("draft prompt, calm")
+        );
+    }
+
+    let store = AtelierStore::open(ws).unwrap();
+    let cands = store.list_candidates("Hero_default", false).unwrap();
+    assert_eq!(cands.len(), 3);
+    assert_eq!(cands[0].meta["stage"], json!("draft"));
+    assert_eq!(cands[0].meta["batch_size"], json!(3));
+    assert_eq!(cands[2].meta["batch_index"], json!(2));
+    let picked_id = cands[1].id.clone();
+    drop(store);
+
+    handle_review(
+        &ReviewRequest {
+            workspace_dir: ws.to_string_lossy().to_string(),
+            action: "stage_pick".into(),
+            slot_id: Some("Hero_default".into()),
+            candidate_id: Some("#2".into()),
+            ..Default::default()
+        },
+        &runtime,
+        &fast_worker_launcher(),
+    )
+    .unwrap();
+
+    let refine_batch = handle_batch(
+        &BatchRequest {
+            workspace_dir: ws.to_string_lossy().to_string(),
+            action: "refine".into(),
+            profile: None,
+            slot_ids: None,
+            samples_per_slot: Some(1),
+            max_anlas: Some(0),
+            max_images: None,
+            wait_ms: None,
+            batch_id: None,
+            acknowledge_discard: None,
+            stage: None,
+        },
+        &runtime,
+        &fast_worker_launcher(),
+    )
+    .unwrap();
+    assert_eq!(refine_batch["enqueued"], json!(1));
+    assert_eq!(refine_batch["counts"]["completed"], json!(1));
+    assert_eq!(upload_hits.load(Ordering::SeqCst), 1);
+
+    let store = AtelierStore::open(ws).unwrap();
+    let all_cands = store.list_candidates("Hero_default", false).unwrap();
+    assert_eq!(all_cands.len(), 4);
+    let refined = all_cands.last().unwrap();
+    assert_eq!(refined.width, 256);
+    assert_eq!(refined.height, 384);
+    assert_eq!(refined.meta["stage"], json!("refine"));
+    assert_eq!(refined.meta["parent_candidate_id"], json!(picked_id));
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+#[test]
+fn hybrid_multi_lane_worker_runs_novelai_and_comfyui_concurrently() {
+    let nai_server = Server::http("127.0.0.1:0").unwrap();
+    let nai_url = format!("http://{}", nai_server.server_addr());
+    let comfy_server = Server::http("127.0.0.1:0").unwrap();
+    let comfy_url = format!("http://{}", comfy_server.server_addr());
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let sync_gate = Arc::new((Mutex::new((0usize, 0usize)), std::sync::Condvar::new()));
+
+    let wait_for_overlap = |gate: &Arc<(Mutex<(usize, usize)>, std::sync::Condvar)>| {
+        let (lock, cvar) = &**gate;
+        let mut guard = lock.lock().unwrap();
+        guard.0 += 1;
+        if guard.0 > guard.1 {
+            guard.1 = guard.0;
+        }
+        cvar.notify_all();
+        if guard.1 < 2 {
+            let (g2, _) = cvar
+                .wait_timeout_while(guard, std::time::Duration::from_secs(3), |st| st.1 < 2)
+                .unwrap();
+            guard = g2;
+        }
+        guard.0 -= 1;
+    };
+
+    let nai_png = make_png_bytes(64, 64, [250, 90, 90, 255]);
+    let nai_zip = zip_single_png(&nai_png);
+    let comfy_png = make_png_bytes(64, 64, [90, 90, 250, 255]);
+
+    let stop_nai = Arc::clone(&stop);
+    let gate_nai = Arc::clone(&sync_gate);
+    let nai_handle = thread::spawn(move || {
+        while !stop_nai.load(Ordering::Relaxed) {
+            let Ok(Some(req)) = nai_server.recv_timeout(std::time::Duration::from_millis(50))
+            else {
+                continue;
+            };
+            if req.url() == "/ai/generate-image" {
+                wait_for_overlap(&gate_nai);
+                let resp = Response::from_data(nai_zip.clone())
+                    .with_header(Header::from_bytes("Content-Type", "application/zip").unwrap());
+                let _ = req.respond(resp);
+            } else {
+                let _ = req.respond(Response::from_string("not found").with_status_code(404));
+            }
+        }
+    });
+
+    let stop_comfy = Arc::clone(&stop);
+    let gate_comfy = Arc::clone(&sync_gate);
+    let comfy_handle = thread::spawn(move || {
+        while !stop_comfy.load(Ordering::Relaxed) {
+            let Ok(Some(req)) = comfy_server.recv_timeout(std::time::Duration::from_millis(50))
+            else {
+                continue;
+            };
+            let url = req.url().to_string();
+            if url == "/prompt" {
+                wait_for_overlap(&gate_comfy);
+                let _ = req.respond(Response::from_string(r#"{"prompt_id":"pid-hybrid-1"}"#));
+            } else if let Some(pid) = url.strip_prefix("/history/") {
+                let body = json!({
+                    pid: {
+                        "status": { "status_str": "success", "messages": [] },
+                        "outputs": {
+                            "9": { "images": [{ "filename": "out.png", "subfolder": "", "type": "output" }] }
+                        }
+                    }
+                })
+                .to_string();
+                let _ = req.respond(Response::from_string(body));
+            } else if url.starts_with("/view?") {
+                let _ = req.respond(Response::from_data(comfy_png.clone()));
+            } else {
+                let _ = req.respond(Response::from_string("not found").with_status_code(404));
+            }
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let ws = dir.path();
+    fs::create_dir_all(ws.join("profiles")).unwrap();
+    fs::create_dir_all(ws.join("workflows")).unwrap();
+    fs::write(
+        ws.join("workflows/simple.json"),
+        r#"{
+          "3": { "class_type": "KSampler", "inputs": { "seed": 0 } },
+          "9": { "class_type": "SaveImage", "inputs": {} }
+        }"#,
+    )
+    .unwrap();
+    fs::write(
+        ws.join("profiles/nai.yaml"),
+        r#"
+backend: novelai
+model: nai-diffusion-5-full
+width: 832
+height: 1216
+steps: 24
+jitter_min_ms: 0
+jitter_max_ms: 0
+base_caption: "1girl, smile"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        ws.join("profiles/comfy.yaml"),
+        r#"
+backend: comfyui
+workflow: workflows/simple.json
+output_node: "9"
+poll_interval_ms: 50
+bindings:
+  "3.inputs.seed": "@seed"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        ws.join("uibeni.yaml"),
+        r#"
+version: 1
+name: hybrid-parallel
+rules:
+  - id_template: "Slot_NAI"
+    profile: profiles/nai.yaml
+  - id_template: "Slot_Comfy"
+    profile: profiles/comfy.yaml
+"#,
+    )
+    .unwrap();
+
+    let runtime = RuntimeConfig::for_tests(nai_url, Some("tok".into()), comfy_url);
+    let res = handle_batch(
+        &BatchRequest {
+            workspace_dir: ws.to_string_lossy().to_string(),
+            action: "enqueue".into(),
+            profile: None,
+            slot_ids: Some(vec!["Slot_NAI".into(), "Slot_Comfy".into()]),
+            samples_per_slot: Some(1),
+            max_anlas: Some(0),
+            max_images: None,
+            wait_ms: None,
+            batch_id: None,
+            acknowledge_discard: None,
+            stage: None,
+        },
+        &runtime,
+        &fast_worker_launcher(),
+    )
+    .unwrap();
+    assert_eq!(res["counts"]["completed"], json!(2));
+
+    let max_concurrent = sync_gate.0.lock().unwrap().1;
+    assert_eq!(
+        max_concurrent, 2,
+        "NovelAI lane and ComfyUI lane must overlap concurrently"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = nai_handle.join();
+    let _ = comfy_handle.join();
 }
 
 #[test]
@@ -541,6 +1070,7 @@ rules:
             wait_ms: None,
             batch_id: None,
             acknowledge_discard: None,
+            stage: None,
         },
         &runtime,
         &fast_worker_launcher(),
@@ -549,6 +1079,7 @@ rules:
     assert_eq!(batch["counts"]["completed"], json!(2));
     assert_eq!(upload_hits.load(Ordering::SeqCst), 1);
     assert_eq!(prompt_hits.load(Ordering::SeqCst), 2);
+    assert!(!ws.join(".uibeni/upload-cache.json").exists());
     let check_store = AtelierStore::open(ws).unwrap();
     let cands = check_store.list_candidates("Char_default", false).unwrap();
     assert_eq!(cands.len(), 2);
@@ -568,6 +1099,9 @@ rules:
                 seed: 777,
                 depends_on: vec![],
                 estimated_anlas: 0,
+                batch_size: 1,
+                stage: "final".into(),
+                parent_candidate_id: None,
             },
             NewJobInput {
                 id: "job-cancel".into(),
@@ -579,6 +1113,9 @@ rules:
                 seed: 888,
                 depends_on: vec![],
                 estimated_anlas: 0,
+                batch_size: 1,
+                stage: "final".into(),
+                parent_candidate_id: None,
             },
         ])
         .unwrap();
@@ -608,6 +1145,7 @@ rules:
             wait_ms: None,
             batch_id: Some("b-rec".into()),
             acknowledge_discard: None,
+            stage: None,
         },
         &runtime,
         &fast_worker_launcher(),
@@ -628,6 +1166,7 @@ rules:
             wait_ms: None,
             batch_id: Some("b-can".into()),
             acknowledge_discard: None,
+            stage: None,
         },
         &runtime,
         &fast_worker_launcher(),

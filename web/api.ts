@@ -1,12 +1,20 @@
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { type UnlistenFn, listen } from '@tauri-apps/api/event';
-import type { CropRect, ExportReport, StudioSnapshot } from './types';
+import type { CropRect, ExportReport, StudioCandidateView, StudioSnapshot } from './types';
+
+export interface GcReport {
+  dry_run: boolean;
+  removed_rejected_files: number;
+  removed_orphan_thumbs: number;
+  removed_temp_sheets: number;
+  freed_bytes: number;
+}
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
 }
 
-export function resolveImageSrc(absPath: string | null): string | null {
+export function resolveImageSrc(absPath: string | null | undefined): string | null {
   if (!absPath) return null;
   if (
     absPath.startsWith('data:') ||
@@ -19,6 +27,11 @@ export function resolveImageSrc(absPath: string | null): string | null {
     return convertFileSrc(absPath);
   }
   return absPath;
+}
+
+export function resolveThumbSrc(cand: StudioCandidateView | null | undefined): string | null {
+  if (!cand) return null;
+  return resolveImageSrc(cand.thumb_path ?? cand.abs_path);
 }
 
 export async function getInitialWorkspace(): Promise<string | null> {
@@ -47,6 +60,20 @@ async function rpc<T>(method: string, params?: Record<string, unknown>): Promise
 
 export async function loadStudioSnapshot(workspaceDir: string): Promise<StudioSnapshot> {
   return rpc<StudioSnapshot>('load_studio_snapshot', { workspace_dir: workspaceDir });
+}
+
+export async function initWorkspace(
+  dir: string,
+  name: string,
+  targetBotDir: string | null,
+  preset: string,
+): Promise<{ workspace_dir: string; manifest_path: string }> {
+  return rpc<{ workspace_dir: string; manifest_path: string }>('init_workspace', {
+    dir,
+    name,
+    target_bot_dir: targetBotDir,
+    preset,
+  });
 }
 
 export async function stagePick(
@@ -100,6 +127,18 @@ export async function setSlotCrop(
   });
 }
 
+export async function setCropBatch(
+  workspaceDir: string,
+  slotIds: string[],
+  crop: CropRect | null,
+): Promise<{ updated_count: number }> {
+  return rpc<{ updated_count: number }>('set_crop_batch', {
+    workspace_dir: workspaceDir,
+    slot_ids: slotIds,
+    crop,
+  });
+}
+
 export async function rejectCandidate(
   workspaceDir: string,
   slotId: string,
@@ -144,10 +183,21 @@ export async function exportAtelier(
   workspaceDir: string,
   includeStaged: boolean,
   dryRun: boolean,
+  force = false,
+  pruneOrphans = false,
 ): Promise<ExportReport> {
   return rpc<ExportReport>('export', {
     workspace_dir: workspaceDir,
     include_staged: includeStaged,
+    dry_run: dryRun,
+    force,
+    prune_orphans: pruneOrphans,
+  });
+}
+
+export async function gcAtelier(workspaceDir: string, dryRun = false): Promise<GcReport> {
+  return rpc<GcReport>('gc', {
+    workspace_dir: workspaceDir,
     dry_run: dryRun,
   });
 }

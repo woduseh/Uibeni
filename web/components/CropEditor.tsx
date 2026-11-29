@@ -1,4 +1,4 @@
-import { RotateCcw, Save } from 'lucide-react';
+import { Layers, RotateCcw, Save } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
 import type { CropRect } from '../types';
 
@@ -8,14 +8,19 @@ interface CropEditorProps {
   imageHeight: number;
   initialCrop: CropRect | null;
   saving: boolean;
+  groupSlotCount?: number;
+  groupLabel?: string;
   onSave: (crop: CropRect | null) => Promise<void>;
+  onSaveBatch?: (crop: CropRect | null) => Promise<void>;
 }
 
 const DEFAULT_CROP: CropRect = { x: 0, y: 0, w: 1, h: 1 };
+type AspectPreset = 'free' | '1:1' | '3:4' | '4:5';
+type DragHandle = 'move' | 'nw' | 'ne' | 'sw' | 'se';
 
 function clampCrop(rect: CropRect): CropRect {
-  const w = Math.min(1, Math.max(0.15, rect.w));
-  const h = Math.min(1, Math.max(0.15, rect.h));
+  const w = Math.min(1, Math.max(0.12, rect.w));
+  const h = Math.min(1, Math.max(0.12, rect.h));
   const x = Math.min(1 - w, Math.max(0, rect.x));
   const y = Math.min(1 - h, Math.max(0, rect.y));
   return {
@@ -32,14 +37,20 @@ export function CropEditor({
   imageHeight,
   initialCrop,
   saving,
+  groupSlotCount = 0,
+  groupLabel,
   onSave,
+  onSaveBatch,
 }: CropEditorProps) {
   const [rect, setRect] = useState<CropRect>(initialCrop ?? DEFAULT_CROP);
-  const [aspectPreset, setAspectPreset] = useState<'free' | '1:1' | '3:4' | '4:5'>('free');
+  const [aspectPreset, setAspectPreset] = useState<AspectPreset>('free');
   const stageRef = useRef<HTMLDivElement | null>(null);
-  const dragRef = useRef<{ startX: number; startY: number; origX: number; origY: number } | null>(
-    null,
-  );
+  const dragRef = useRef<{
+    handle: DragHandle;
+    startX: number;
+    startY: number;
+    orig: CropRect;
+  } | null>(null);
 
   useEffect(() => {
     setRect(initialCrop ?? DEFAULT_CROP);
@@ -50,7 +61,13 @@ export function CropEditor({
 
   const imgRatio = imageWidth > 0 && imageHeight > 0 ? imageWidth / imageHeight : 0.8;
 
-  function applyAspectPreset(preset: 'free' | '1:1' | '3:4' | '4:5') {
+  function presetNormalizedRatio(preset: AspectPreset): number | null {
+    if (preset === 'free') return null;
+    const targetRatio = preset === '1:1' ? 1 : preset === '3:4' ? 3 / 4 : 4 / 5;
+    return targetRatio / imgRatio;
+  }
+
+  function applyAspectPreset(preset: AspectPreset) {
     setAspectPreset(preset);
     if (preset === 'free') {
       setRect(DEFAULT_CROP);
@@ -73,12 +90,12 @@ export function CropEditor({
     );
   }
 
-  function handleScaleChange(nextWidth: number) {
-    const ratio = rect.w > 0 ? rect.h / rect.w : 1;
-    const w = Math.min(1, Math.max(0.2, nextWidth));
-    const h = Math.min(1, Math.max(0.2, w * ratio));
+  function handleWidthChange(nextW: number) {
+    const lockedNormRatio = presetNormalizedRatio(aspectPreset);
     const centerX = rect.x + rect.w / 2;
     const centerY = rect.y + rect.h / 2;
+    const w = Math.min(1, Math.max(0.15, nextW));
+    const h = lockedNormRatio ? Math.min(1, Math.max(0.15, w / lockedNormRatio)) : rect.h;
     setRect(
       clampCrop({
         x: centerX - w / 2,
@@ -89,32 +106,105 @@ export function CropEditor({
     );
   }
 
-  function handlePointerDown(event: React.PointerEvent<HTMLDivElement>) {
-    event.currentTarget.setPointerCapture(event.pointerId);
-    dragRef.current = {
-      startX: event.clientX,
-      startY: event.clientY,
-      origX: rect.x,
-      origY: rect.y,
-    };
-  }
-
-  function handlePointerMove(event: React.PointerEvent<HTMLDivElement>) {
-    if (!dragRef.current || !stageRef.current) return;
-    const bounds = stageRef.current.getBoundingClientRect();
-    if (bounds.width <= 0 || bounds.height <= 0) return;
-    const dx = (event.clientX - dragRef.current.startX) / bounds.width;
-    const dy = (event.clientY - dragRef.current.startY) / bounds.height;
-    setRect((prev) =>
+  function handleHeightChange(nextH: number) {
+    const lockedNormRatio = presetNormalizedRatio(aspectPreset);
+    const centerX = rect.x + rect.w / 2;
+    const centerY = rect.y + rect.h / 2;
+    const h = Math.min(1, Math.max(0.15, nextH));
+    const w = lockedNormRatio ? Math.min(1, Math.max(0.15, h * lockedNormRatio)) : rect.w;
+    setRect(
       clampCrop({
-        ...prev,
-        x: dragRef.current ? dragRef.current.origX + dx : prev.x,
-        y: dragRef.current ? dragRef.current.origY + dy : prev.y,
+        x: centerX - w / 2,
+        y: centerY - h / 2,
+        w,
+        h,
       }),
     );
   }
 
-  function handlePointerUp(event: React.PointerEvent<HTMLDivElement>) {
+  function beginDrag(handle: DragHandle, event: React.PointerEvent<HTMLElement>) {
+    event.stopPropagation();
+    event.currentTarget.setPointerCapture(event.pointerId);
+    dragRef.current = {
+      handle,
+      startX: event.clientX,
+      startY: event.clientY,
+      orig: { ...rect },
+    };
+  }
+
+  function handlePointerMove(event: React.PointerEvent<HTMLElement>) {
+    if (!dragRef.current || !stageRef.current) return;
+    const bounds = stageRef.current.getBoundingClientRect();
+    if (bounds.width <= 0 || bounds.height <= 0) return;
+
+    const dx = (event.clientX - dragRef.current.startX) / bounds.width;
+    const dy = (event.clientY - dragRef.current.startY) / bounds.height;
+    const { handle, orig } = dragRef.current;
+
+    if (handle === 'move') {
+      setRect(
+        clampCrop({
+          ...orig,
+          x: orig.x + dx,
+          y: orig.y + dy,
+        }),
+      );
+      return;
+    }
+
+    const minSize = 0.15;
+    let x1 = orig.x;
+    let y1 = orig.y;
+    let x2 = orig.x + orig.w;
+    let y2 = orig.y + orig.h;
+
+    if (handle === 'nw' || handle === 'sw') {
+      x1 = Math.min(x2 - minSize, Math.max(0, orig.x + dx));
+    } else {
+      x2 = Math.max(x1 + minSize, Math.min(1, orig.x + orig.w + dx));
+    }
+    if (handle === 'nw' || handle === 'ne') {
+      y1 = Math.min(y2 - minSize, Math.max(0, orig.y + dy));
+    } else {
+      y2 = Math.max(y1 + minSize, Math.min(1, orig.y + orig.h + dy));
+    }
+
+    const lockedNormRatio = presetNormalizedRatio(aspectPreset);
+    if (lockedNormRatio) {
+      let w = x2 - x1;
+      let h = w / lockedNormRatio;
+      if (handle === 'nw' || handle === 'ne') {
+        if (y2 - h < 0) {
+          h = y2;
+          w = h * lockedNormRatio;
+        }
+        y1 = y2 - h;
+      } else {
+        if (y1 + h > 1) {
+          h = 1 - y1;
+          w = h * lockedNormRatio;
+        }
+        y2 = y1 + h;
+      }
+      if (handle === 'nw' || handle === 'sw') {
+        x1 = Math.max(0, x2 - w);
+      } else {
+        x2 = Math.min(1, x1 + w);
+      }
+    }
+
+    setRect(
+      clampCrop({
+        x: x1,
+        y: y1,
+        w: x2 - x1,
+        h: y2 - y1,
+      }),
+    );
+  }
+
+  function endDrag(event: React.PointerEvent<HTMLElement>) {
     if (dragRef.current) {
       event.currentTarget.releasePointerCapture(event.pointerId);
       dragRef.current = null;
@@ -122,6 +212,7 @@ export function CropEditor({
   }
 
   const isFullFrame = rect.x <= 0.002 && rect.y <= 0.002 && rect.w >= 0.998 && rect.h >= 0.998;
+  const payload = isFullFrame ? null : rect;
 
   return (
     <div className="crop-workspace">
@@ -141,24 +232,35 @@ export function CropEditor({
               width: `${rect.w * 100}%`,
               height: `${rect.h * 100}%`,
             }}
-            onPointerDown={handlePointerDown}
+            onPointerDown={(e) => beginDrag('move', e)}
             onPointerMove={handlePointerMove}
-            onPointerUp={handlePointerUp}
+            onPointerUp={endDrag}
           >
-            <img
-              src={imageSrc}
-              alt=""
-              aria-hidden="true"
-              draggable={false}
-              style={{
-                width: `${(1 / rect.w) * 100}%`,
-                height: `${(1 / rect.h) * 100}%`,
-                left: `${-(rect.x / rect.w) * 100}%`,
-                top: `${-(rect.y / rect.h) * 100}%`,
-              }}
-            />
-            <span className="crop-rule-h" />
-            <span className="crop-rule-v" />
+            <div className="crop-window-clip">
+              <img
+                src={imageSrc}
+                alt=""
+                aria-hidden="true"
+                draggable={false}
+                style={{
+                  width: `${(1 / rect.w) * 100}%`,
+                  height: `${(1 / rect.h) * 100}%`,
+                  left: `${-(rect.x / rect.w) * 100}%`,
+                  top: `${-(rect.y / rect.h) * 100}%`,
+                }}
+              />
+              <span className="crop-rule-h" />
+              <span className="crop-rule-v" />
+            </div>
+            {(['nw', 'ne', 'sw', 'se'] as const).map((corner) => (
+              <span
+                key={corner}
+                className={`crop-handle handle-${corner}`}
+                onPointerDown={(e) => beginDrag(corner, e)}
+                onPointerMove={handlePointerMove}
+                onPointerUp={endDrag}
+              />
+            ))}
           </div>
         </div>
       </div>
@@ -169,10 +271,10 @@ export function CropEditor({
           <div className="segmented-control" role="tablist" aria-label="크롭 비율 프리셋">
             {(
               [
-                ['free', '원본'],
-                ['1:1', '1:1 아이콘'],
-                ['3:4', '3:4 상반신'],
-                ['4:5', '4:5 스탠딩'],
+                ['free', '자유'],
+                ['1:1', '1:1'],
+                ['3:4', '3:4'],
+                ['4:5', '4:5'],
               ] as const
             ).map(([key, label]) => (
               <button
@@ -191,7 +293,7 @@ export function CropEditor({
 
         <div className="crop-sliders">
           <label className="slider-row">
-            <span>가로 위치 X</span>
+            <span>가로 X</span>
             <input
               type="range"
               min={0}
@@ -203,7 +305,7 @@ export function CropEditor({
             <strong className="num">{Math.round(rect.x * 100)}%</strong>
           </label>
           <label className="slider-row">
-            <span>세로 위치 Y</span>
+            <span>세로 Y</span>
             <input
               type="range"
               min={0}
@@ -215,23 +317,33 @@ export function CropEditor({
             <strong className="num">{Math.round(rect.y * 100)}%</strong>
           </label>
           <label className="slider-row">
-            <span>프레임 크기</span>
+            <span>너비 W</span>
             <input
               type="range"
-              min={0.25}
+              min={0.15}
               max={1}
               step={0.01}
               value={rect.w}
-              onChange={(e) => handleScaleChange(Number(e.target.value))}
+              onChange={(e) => handleWidthChange(Number(e.target.value))}
             />
-            <strong className="num">
-              {Math.round(rect.w * imageWidth)} × {Math.round(rect.h * imageHeight)}
-            </strong>
+            <strong className="num">{Math.round(rect.w * imageWidth)}px</strong>
+          </label>
+          <label className="slider-row">
+            <span>높이 H</span>
+            <input
+              type="range"
+              min={0.15}
+              max={1}
+              step={0.01}
+              value={rect.h}
+              onChange={(e) => handleHeightChange(Number(e.target.value))}
+            />
+            <strong className="num">{Math.round(rect.h * imageHeight)}px</strong>
           </label>
         </div>
 
         <p className="crop-hint">
-          이미지 위의 밝은 프레임을 드래그해 얼굴 중심과 여백 오프셋을 바로 맞출 수 있어요.
+          프레임 내부를 드래그해 이동하고 네 모서리 핸들을 끌어 크기를 직접 맞출 수 있어요.
         </p>
 
         <div className="crop-actions">
@@ -248,11 +360,24 @@ export function CropEditor({
             <RotateCcw size={15} />
             초기화
           </button>
+          {onSaveBatch && groupSlotCount > 1 ? (
+            <button
+              type="button"
+              className="btn-secondary"
+              disabled={saving}
+              onClick={() => void onSaveBatch(payload)}
+            >
+              <Layers size={15} />
+              {groupLabel
+                ? `${groupLabel} 전체 적용 (${groupSlotCount})`
+                : `그룹 전체 적용 (${groupSlotCount})`}
+            </button>
+          ) : null}
           <button
             type="button"
             className="btn-primary"
             disabled={saving}
-            onClick={() => void onSave(isFullFrame ? null : rect)}
+            onClick={() => void onSave(payload)}
           >
             <Save size={15} />
             {saving ? '저장 중...' : '프레이밍 저장'}

@@ -9,8 +9,26 @@ interface ExportModalProps {
   stagedSlots: number;
   busy: boolean;
   report: ExportReport | null;
-  onRunExport: (includeStaged: boolean, dryRun: boolean) => Promise<void>;
+  onRunExport: (
+    includeStaged: boolean,
+    dryRun: boolean,
+    force: boolean,
+    pruneOrphans: boolean,
+  ) => Promise<void>;
   onClose: () => void;
+}
+
+function statusLabel(status?: string): string {
+  switch (status) {
+    case 'added':
+      return '신규';
+    case 'updated':
+      return '갱신';
+    case 'unchanged':
+      return '캐시 스킵';
+    default:
+      return '배포';
+  }
 }
 
 export function ExportModal({
@@ -24,13 +42,20 @@ export function ExportModal({
   onClose,
 }: ExportModalProps) {
   const [includeStaged, setIncludeStaged] = useState(false);
-  const [copied, setCopied] = useState(false);
+  const [force, setForce] = useState(false);
+  const [pruneOrphans, setPruneOrphans] = useState(false);
+  const [copiedMode, setCopiedMode] = useState<'none' | 'lorebook' | 'json'>('none');
 
-  async function handleCopyCatalog() {
+  async function handleCopy(mode: 'lorebook' | 'json') {
     if (!report) return;
-    await navigator.clipboard.writeText(JSON.stringify(report.catalog, null, 2));
-    setCopied(true);
-    window.setTimeout(() => setCopied(false), 1800);
+    const text =
+      mode === 'lorebook'
+        ? (report.catalog.uifumi_lorebook_block ?? '')
+        : JSON.stringify(report.catalog, null, 2);
+    if (!text) return;
+    await navigator.clipboard.writeText(text);
+    setCopiedMode(mode);
+    window.setTimeout(() => setCopiedMode('none'), 1800);
   }
 
   return (
@@ -47,9 +72,9 @@ export function ExportModal({
       <div className="export-modal">
         <header className="export-header">
           <div>
-            <h2>에셋 WebP 배포</h2>
+            <h2>에셋 WebP 증분 배포</h2>
             <p className="export-sub">
-              {workspaceName} · 대상 폴더: {targetBotDir ?? '미설정'}
+              {workspaceName} · 대상 {targetBotDir ?? '미설정'}
             </p>
           </div>
           <button type="button" className="icon-btn" aria-label="닫기" onClick={onClose}>
@@ -59,23 +84,40 @@ export function ExportModal({
 
         <div className="export-body">
           <div className="export-summary-line num">
-            <span>최종 잠금 슬롯 {lockedSlots}개</span>
-            <span>AI 가승인 슬롯 {stagedSlots}개</span>
+            <span>최종 잠금 {lockedSlots}개</span>
+            <span>AI 가승인 {stagedSlots}개</span>
           </div>
 
-          <label className="switch-row">
-            <input
-              type="checkbox"
-              checked={includeStaged}
-              onChange={(event) => setIncludeStaged(event.target.checked)}
-            />
-            <span>가승인(staged) 슬롯도 함께 배포하기 (기본은 잠금 슬롯만 배포)</span>
-          </label>
+          <div className="export-options">
+            <label className="switch-row">
+              <input
+                type="checkbox"
+                checked={includeStaged}
+                onChange={(event) => setIncludeStaged(event.target.checked)}
+              />
+              <span>가승인(staged) 슬롯도 함께 배포하기</span>
+            </label>
+            <label className="switch-row">
+              <input
+                type="checkbox"
+                checked={force}
+                onChange={(event) => setForce(event.target.checked)}
+              />
+              <span>증분 캐시 무시하고 모든 대상 다시 인코딩</span>
+            </label>
+            <label className="switch-row">
+              <input
+                type="checkbox"
+                checked={pruneOrphans}
+                onChange={(event) => setPruneOrphans(event.target.checked)}
+              />
+              <span>매니페스트에서 제거된 이전 배포 고아 파일 정리</span>
+            </label>
+          </div>
 
           <p className="export-note">
-            배포 시 설정된 프레이밍 크롭과 최대 해상도를 적용하고, 생성 프롬프트·워크플로
-            메타데이터를 완전히 제거한 뒤 손실/무손실 WebP(아이콘은 PNG)로 타겟 봇 assets/ 폴더에만
-            기록합니다.
+            변경이 없는 슬롯은 SQLite 배포 원장으로 즉시 건너뛰고, 새 이미지와 수정된 크롭만
+            멀티코어 SIMD 리사이즈와 메타데이터 제거를 거쳐 배포합니다.
           </p>
 
           <div className="export-actions">
@@ -83,7 +125,7 @@ export function ExportModal({
               type="button"
               className="btn-secondary"
               disabled={busy}
-              onClick={() => void onRunExport(includeStaged, true)}
+              onClick={() => void onRunExport(includeStaged, true, force, pruneOrphans)}
             >
               <FileCheck2 size={15} />
               모의 실행
@@ -92,7 +134,7 @@ export function ExportModal({
               type="button"
               className="btn-primary"
               disabled={busy}
-              onClick={() => void onRunExport(includeStaged, false)}
+              onClick={() => void onRunExport(includeStaged, false, force, pruneOrphans)}
             >
               <Download size={15} />
               {busy ? '배포 처리 중...' : '봇 폴더로 WebP 배포'}
@@ -103,19 +145,41 @@ export function ExportModal({
             <section className="export-report">
               <div className="export-report-top">
                 <strong className="num">
-                  {report.dry_run ? '모의 실행 결과' : '배포 완료'}: {report.exported_count}장
-                  (미선정 스킵 {report.skipped_empty_count}, 가승인 스킵{' '}
+                  {report.dry_run ? '모의 결과' : '배포 완료'} {report.exported_count}장 (캐시 스킵{' '}
+                  {report.unchanged_count ?? 0}, 미선정 {report.skipped_empty_count}, 가승인 스킵{' '}
                   {report.skipped_staged_count})
                 </strong>
-                <button
-                  type="button"
-                  className="btn-secondary"
-                  onClick={() => void handleCopyCatalog()}
-                >
-                  {copied ? <Check size={15} /> : <Copy size={15} />}
-                  {copied ? '복사됨' : '카탈로그 JSON 복사'}
-                </button>
+                <div className="export-copy-pair">
+                  {report.catalog.uifumi_lorebook_block ? (
+                    <button
+                      type="button"
+                      className="btn-secondary"
+                      onClick={() => void handleCopy('lorebook')}
+                    >
+                      {copiedMode === 'lorebook' ? <Check size={15} /> : <Copy size={15} />}
+                      {copiedMode === 'lorebook' ? '로어북 복사됨' : '로어북 블록 복사'}
+                    </button>
+                  ) : null}
+                  <button
+                    type="button"
+                    className="btn-secondary"
+                    onClick={() => void handleCopy('json')}
+                  >
+                    {copiedMode === 'json' ? <Check size={15} /> : <Copy size={15} />}
+                    {copiedMode === 'json' ? 'JSON 복사됨' : '카탈로그 JSON'}
+                  </button>
+                </div>
               </div>
+
+              {(report.orphaned_outputs?.length ?? 0) > 0 ? (
+                <p className="export-orphan-note num">
+                  고아 파일 {report.orphaned_outputs?.length}건 감지
+                  {(report.pruned_orphans?.length ?? 0) > 0
+                    ? ` (${report.pruned_orphans?.length}건 정리 완료)`
+                    : ' (고아 파일 정리 옵션으로 제거 가능)'}
+                </p>
+              ) : null}
+
               {report.items.length === 0 ? (
                 <p className="export-empty">조건에 맞는 배포 대상 슬롯이 없습니다.</p>
               ) : (
@@ -123,8 +187,9 @@ export function ExportModal({
                   {report.items.map((item) => (
                     <li key={item.slot_id} className="export-list-row">
                       <span>{item.output_rel_path}</span>
-                      <span className="num">
-                        {item.width}×{item.height} · {Math.max(1, Math.round(item.bytes / 1024))} KB
+                      <span className="num tone-muted">
+                        {statusLabel(item.status)} · {item.width}×{item.height} ·{' '}
+                        {Math.max(1, Math.round(item.bytes / 1024))} KB
                       </span>
                     </li>
                   ))}

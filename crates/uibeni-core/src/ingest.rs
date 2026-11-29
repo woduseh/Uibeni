@@ -1,16 +1,14 @@
 use crate::{
     comfyui::sha256_hex,
     error::{Result, UibeniError},
+    imgops::{ensure_thumbnail_from_bytes, resize_rgba_fast, ResizeQuality},
     manifest::{load_manifest, SelectionState, SlotRole},
     planner::resolve_slot_plan,
     service::resolve_candidate_id_or_badge,
     store::{now_epoch_ms, AtelierStore, CandidateRecord, CropRect},
     write_atomic,
 };
-use image::{
-    imageops::{crop_imm, resize, FilterType},
-    DynamicImage, ImageFormat, Rgba, RgbaImage,
-};
+use image::{imageops::crop_imm, DynamicImage, ImageFormat, Rgba, RgbaImage};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -390,8 +388,11 @@ pub fn ingest_candidates(
 
         let candidate_id = format!("cand_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
         let file_rel_path = format!("candidates/{}/{candidate_id}.png", slot.id);
-        let full_path = store.runtime_dir().join(&file_rel_path);
+        let rt_dir = store.runtime_dir();
+        let full_path = rt_dir.join(&file_rel_path);
         write_atomic(&full_path, &png_bytes)?;
+        let sha = sha256_hex(&png_bytes);
+        let _ = ensure_thumbnail_from_bytes(&rt_dir, &sha, &png_bytes);
 
         let meta = json!({
             "backend": backend,
@@ -413,7 +414,7 @@ pub fn ingest_candidates(
             backend: backend.clone(),
             profile_path: format!("ingest:{backend}"),
             file_rel_path,
-            sha256: sha256_hex(&png_bytes),
+            sha256: sha,
             width: out_w,
             height: out_h,
             seed: 0,
@@ -491,7 +492,98 @@ pub fn cover_fit_rgba(src: &RgbaImage, target_w: u32, target_h: u32) -> RgbaImag
         src.clone()
     };
 
-    resize(&cropped, target_w, target_h, FilterType::Lanczos3)
+    resize_rgba_fast(&cropped, target_w, target_h, ResizeQuality::High)
+        .unwrap_or(cropped)
+}
+
+#[derive(Debug, Clone, Copy)]
+struct RingColorStats {
+    base_mean: [f32; 3],
+    base_std: [f32; 3],
+    edit_mean: [f32; 3],
+    edit_std: [f32; 3],
+}
+
+#[allow(clippy::too_many_arguments)]
+fn estimate_ring_color_transfer(
+    base: &RgbaImage,
+    edited: &RgbaImage,
+    rx: u32,
+    ry: u32,
+    rw: u32,
+    rh: u32,
+    dx: i32,
+    dy: i32,
+) -> Option<RingColorStats> {
+    let w = base.width();
+    let h = base.height();
+    let pad_x = ((rw as f32) * 0.25).ceil().max(6.0) as u32;
+    let pad_y = ((rh as f32) * 0.25).ceil().max(6.0) as u32;
+    let ox0 = rx.saturating_sub(pad_x);
+    let oy0 = ry.saturating_sub(pad_y);
+    let ox1 = (rx + rw + pad_x).min(w);
+    let oy1 = (ry + rh + pad_y).min(h);
+    let step = (w.max(h) / 256).max(1);
+
+    let mut b_sum = [0.0f64; 3];
+    let mut b_sq = [0.0f64; 3];
+    let mut e_sum = [0.0f64; 3];
+    let mut e_sq = [0.0f64; 3];
+    let mut n = 0u64;
+
+    let mut y = oy0;
+    while y < oy1 {
+        let sy = y as i32 - dy;
+        if sy >= 0 && sy < h as i32 {
+            let mut x = ox0;
+            while x < ox1 {
+                let inside = x >= rx && x < rx + rw && y >= ry && y < ry + rh;
+                if !inside {
+                    let sx = x as i32 - dx;
+                    if sx >= 0 && sx < w as i32 {
+                        let bp = base.get_pixel(x, y).0;
+                        let ep = edited.get_pixel(sx as u32, sy as u32).0;
+                        for c in 0..3 {
+                            let bv = f64::from(bp[c]);
+                            let ev = f64::from(ep[c]);
+                            b_sum[c] += bv;
+                            b_sq[c] += bv * bv;
+                            e_sum[c] += ev;
+                            e_sq[c] += ev * ev;
+                        }
+                        n += 1;
+                    }
+                }
+                x += step;
+            }
+        }
+        y += step;
+    }
+
+    if n < 32 {
+        return None;
+    }
+    let nf = n as f64;
+    let mut base_mean = [0.0f32; 3];
+    let mut base_std = [1.0f32; 3];
+    let mut edit_mean = [0.0f32; 3];
+    let mut edit_std = [1.0f32; 3];
+    for c in 0..3 {
+        let bm = b_sum[c] / nf;
+        let em = e_sum[c] / nf;
+        let bv = ((b_sq[c] / nf) - bm * bm).max(0.0).sqrt();
+        let ev = ((e_sq[c] / nf) - em * em).max(0.0).sqrt();
+        base_mean[c] = bm as f32;
+        edit_mean[c] = em as f32;
+        base_std[c] = bv as f32;
+        edit_std[c] = ev as f32;
+    }
+    Some(RingColorStats {
+        base_mean,
+        base_std,
+        edit_mean,
+        edit_std,
+    })
 }
 
 pub fn composite_feather_region(
@@ -512,6 +604,7 @@ pub fn composite_feather_region(
         .min(h - ry);
 
     let (dx, dy) = align_translation_outside_region(base, edited, rx, ry, rw, rh);
+    let color_stats = estimate_ring_color_transfer(base, edited, rx, ry, rw, rh, dx, dy);
 
     let mut out = base.clone();
     let margin_x = ((rw as f32) * feather_ratio).max(4.0);
@@ -537,12 +630,23 @@ pub fn composite_feather_region(
             let bp = base.get_pixel(x, y).0;
             let ep = edited.get_pixel(sx, sy).0;
             let inv = 1.0 - alpha;
-            let blended = [
-                (f32::from(bp[0]) * inv + f32::from(ep[0]) * alpha).round() as u8,
-                (f32::from(bp[1]) * inv + f32::from(ep[1]) * alpha).round() as u8,
-                (f32::from(bp[2]) * inv + f32::from(ep[2]) * alpha).round() as u8,
-                (f32::from(bp[3]) * inv + f32::from(ep[3]) * alpha).round() as u8,
-            ];
+
+            let mut blended = [0u8; 4];
+            for c in 0..3 {
+                let mut ev = f32::from(ep[c]);
+                if let Some(stats) = color_stats {
+                    let gain = if stats.edit_std[c] > 4.0 && stats.base_std[c] > 4.0 {
+                        (stats.base_std[c] / stats.edit_std[c]).clamp(0.86, 1.16)
+                    } else {
+                        1.0
+                    };
+                    let delta = (stats.base_mean[c] - stats.edit_mean[c]).clamp(-18.0, 18.0);
+                    ev = ((ev - stats.edit_mean[c]) * gain + stats.edit_mean[c] + delta)
+                        .clamp(0.0, 255.0);
+                }
+                blended[c] = (f32::from(bp[c]) * inv + ev * alpha).round() as u8;
+            }
+            blended[3] = (f32::from(bp[3]) * inv + f32::from(ep[3]) * alpha).round() as u8;
             out.put_pixel(x, y, Rgba(blended));
         }
     }
@@ -565,12 +669,12 @@ fn align_translation_outside_region(
     let sh = (h / scale).max(1);
 
     let base_small = if scale > 1 {
-        resize(base, sw, sh, FilterType::Triangle)
+        resize_rgba_fast(base, sw, sh, ResizeQuality::Fast).unwrap_or_else(|_| base.clone())
     } else {
         base.clone()
     };
     let edit_small = if scale > 1 {
-        resize(edited, sw, sh, FilterType::Triangle)
+        resize_rgba_fast(edited, sw, sh, ResizeQuality::Fast).unwrap_or_else(|_| edited.clone())
     } else {
         edited.clone()
     };

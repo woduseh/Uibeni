@@ -1,8 +1,7 @@
 use crate::{
     error::{Result, UibeniError},
     novelai::detect_image_ext,
-    store::runtime_dir,
-    write_atomic,
+    store::{runtime_dir, AtelierStore},
 };
 use image::GenericImageView;
 use serde::{Deserialize, Serialize};
@@ -10,10 +9,15 @@ use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
-    fs,
+    fs, io,
+    net::TcpStream,
     path::Path,
     thread,
     time::{Duration, Instant},
+};
+use tungstenite::{
+    client::IntoClientRequest, http::header::HeaderValue, stream::MaybeTlsStream, Message,
+    WebSocket,
 };
 use ureq::{
     tls::{RootCerts, TlsConfig, TlsProvider},
@@ -79,6 +83,52 @@ pub enum ComfyHistoryPoll {
 pub struct ComfyCancelResult {
     pub targeted: bool,
     pub removed_from_queue: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComfyProgressEvent {
+    pub prompt_id: String,
+    pub node: Option<String>,
+    pub value: u32,
+    pub max: u32,
+}
+
+pub struct ComfyWsStream {
+    socket: WebSocket<MaybeTlsStream<TcpStream>>,
+}
+
+enum WsReadOutcome {
+    Json(Value),
+    Timeout,
+    Closed,
+}
+
+impl ComfyWsStream {
+    fn read_json(&mut self) -> WsReadOutcome {
+        loop {
+            match self.socket.read() {
+                Ok(Message::Text(text)) => {
+                    if let Ok(val) = serde_json::from_str::<Value>(text.as_str()) {
+                        return WsReadOutcome::Json(val);
+                    }
+                }
+                Ok(Message::Ping(payload)) => {
+                    let _ = self.socket.send(Message::Pong(payload));
+                }
+                Ok(Message::Close(_)) => return WsReadOutcome::Closed,
+                Ok(Message::Binary(_) | Message::Pong(_) | Message::Frame(_)) => continue,
+                Err(tungstenite::Error::Io(ref err))
+                    if matches!(
+                        err.kind(),
+                        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    return WsReadOutcome::Timeout;
+                }
+                Err(_) => return WsReadOutcome::Closed,
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -221,11 +271,7 @@ impl ComfyUiClient {
         })
     }
 
-    pub fn inspect_environment(
-        &self,
-        node_classes: Option<&[String]>,
-    ) -> Result<ComfyInspectReport> {
-        let system = self.system_stats()?;
+    pub fn fetch_object_info_map(&self) -> Result<serde_json::Map<String, Value>> {
         let (status, body) = self.get_bytes("object_info", MAX_OBJECT_INFO_BYTES)?;
         if !(200..300).contains(&status) {
             return Err(UibeniError::Backend {
@@ -241,23 +287,32 @@ impl ComfyUiClient {
             message: err.to_string(),
             uncertain: false,
         })?;
-        let Some(obj) = parsed.as_object() else {
-            return Err(UibeniError::Backend {
+        match parsed {
+            Value::Object(map) => Ok(map),
+            _ => Err(UibeniError::Backend {
                 backend: "comfyui",
                 code: "COMFYUI_RESPONSE_INVALID".to_string(),
                 message: "/object_info root is not an object".to_string(),
                 uncertain: false,
-            });
-        };
+            }),
+        }
+    }
+
+    pub fn inspect_environment(
+        &self,
+        node_classes: Option<&[String]>,
+    ) -> Result<ComfyInspectReport> {
+        let system = self.system_stats()?;
+        let obj = self.fetch_object_info_map()?;
 
         let mut node_names: Vec<String> = obj.keys().cloned().collect();
         node_names.sort();
 
         let mut lora_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        for item in extract_input_choices(obj, "LoraLoader", "lora_name") {
+        for item in extract_comfy_input_choices(&obj, "LoraLoader", "lora_name") {
             lora_set.insert(item);
         }
-        for item in extract_input_choices(obj, "LoraLoaderModelOnly", "lora_name") {
+        for item in extract_comfy_input_choices(&obj, "LoraLoaderModelOnly", "lora_name") {
             lora_set.insert(item);
         }
 
@@ -288,20 +343,59 @@ impl ComfyUiClient {
             url: self.base_url.clone(),
             system,
             node_count: node_names.len(),
-            checkpoints: extract_input_choices(obj, "CheckpointLoaderSimple", "ckpt_name"),
-            unets: extract_input_choices(obj, "UNETLoader", "unet_name"),
-            text_encoders: extract_input_choices(obj, "CLIPLoader", "clip_name"),
+            checkpoints: extract_comfy_input_choices(&obj, "CheckpointLoaderSimple", "ckpt_name"),
+            unets: extract_comfy_input_choices(&obj, "UNETLoader", "unet_name"),
+            text_encoders: extract_comfy_input_choices(&obj, "CLIPLoader", "clip_name"),
             loras: lora_set.into_iter().collect(),
-            vaes: extract_input_choices(obj, "VAELoader", "vae_name"),
-            upscale_models: extract_input_choices(obj, "UpscaleModelLoader", "model_name"),
-            samplers: extract_input_choices(obj, "KSampler", "sampler_name"),
-            schedulers: extract_input_choices(obj, "KSampler", "scheduler"),
+            vaes: extract_comfy_input_choices(&obj, "VAELoader", "vae_name"),
+            upscale_models: extract_comfy_input_choices(&obj, "UpscaleModelLoader", "model_name"),
+            samplers: extract_comfy_input_choices(&obj, "KSampler", "sampler_name"),
+            schedulers: extract_comfy_input_choices(&obj, "KSampler", "scheduler"),
             sample_nodes: node_names.into_iter().take(60).collect(),
             node_schemas,
         })
     }
 
+    pub fn connect_ws(&self, client_id: &str) -> Option<ComfyWsStream> {
+        let ws_base = if let Some(rest) = self.base_url.strip_prefix("https://") {
+            format!("wss://{rest}")
+        } else {
+            let rest = self.base_url.strip_prefix("http://")?;
+            format!("ws://{rest}")
+        };
+        let ws_url = format!("{ws_base}/ws?clientId={}", percent_encode_segment(client_id));
+        let mut req = ws_url.into_client_request().ok()?;
+        if let Some(ref auth) = self.auth_header {
+            if let Ok(val) = HeaderValue::from_str(auth) {
+                req.headers_mut()
+                    .insert(tungstenite::http::header::AUTHORIZATION, val);
+            }
+        }
+        let (socket, _) = tungstenite::connect(req).ok()?;
+        match socket.get_ref() {
+            MaybeTlsStream::Plain(tcp) => {
+                let _ = tcp.set_read_timeout(Some(Duration::from_millis(250)));
+            }
+            MaybeTlsStream::NativeTls(tls) => {
+                let _ = tls
+                    .get_ref()
+                    .set_read_timeout(Some(Duration::from_millis(250)));
+            }
+            _ => {}
+        }
+        Some(ComfyWsStream { socket })
+    }
+
     pub fn upload_image_cached(&self, workspace_dir: &Path, local_path: &Path) -> Result<String> {
+        let store = AtelierStore::open(workspace_dir)?;
+        self.upload_image_cached_with_store(&store, local_path)
+    }
+
+    pub fn upload_image_cached_with_store(
+        &self,
+        store: &AtelierStore,
+        local_path: &Path,
+    ) -> Result<String> {
         let bytes = fs::read(local_path).map_err(|err| {
             UibeniError::Binding(format!(
                 "failed to read local image '{}': {err}",
@@ -311,14 +405,24 @@ impl ComfyUiClient {
         let hash = sha256_hex(&bytes);
         let cache_key = format!("{}::{}", self.base_url, hash);
 
-        let cache_path = runtime_dir(workspace_dir).join(UPLOAD_CACHE_FILENAME);
-        let mut cache: BTreeMap<String, UploadCacheEntry> = fs::read_to_string(&cache_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
+        if let Some(hit) = store.get_upload_cache(&cache_key)? {
+            let entry = UploadCacheEntry {
+                name: hit.name,
+                subfolder: hit.subfolder,
+            };
+            return Ok(entry.remote_ref());
+        }
 
-        if let Some(hit) = cache.get(&cache_key) {
-            return Ok(hit.remote_ref());
+        let legacy_path = runtime_dir(store.workspace_dir()).join(UPLOAD_CACHE_FILENAME);
+        if legacy_path.is_file() {
+            if let Ok(raw) = fs::read_to_string(&legacy_path) {
+                if let Ok(legacy_map) = serde_json::from_str::<BTreeMap<String, UploadCacheEntry>>(&raw) {
+                    if let Some(hit) = legacy_map.get(&cache_key) {
+                        let _ = store.put_upload_cache(&cache_key, &hit.name, &hit.subfolder);
+                        return Ok(hit.remote_ref());
+                    }
+                }
+            }
         }
 
         let ext = detect_image_ext(&bytes)
@@ -399,26 +503,34 @@ impl ComfyUiClient {
             .unwrap_or("")
             .to_string();
 
-        let entry = UploadCacheEntry { name, subfolder };
+        let entry = UploadCacheEntry {
+            name: name.clone(),
+            subfolder: subfolder.clone(),
+        };
         let remote_ref = entry.remote_ref();
-        cache.insert(cache_key, entry);
-        let serialized = serde_json::to_vec_pretty(&cache)?;
-        write_atomic(&cache_path, &serialized)?;
+        store.put_upload_cache(&cache_key, &name, &subfolder)?;
         Ok(remote_ref)
     }
 
     pub fn invalidate_upload_cache(&self, workspace_dir: &Path) -> Result<()> {
-        let cache_path = runtime_dir(workspace_dir).join(UPLOAD_CACHE_FILENAME);
-        if !cache_path.is_file() {
-            return Ok(());
+        if let Some(store) = AtelierStore::open_if_exists(workspace_dir)? {
+            self.invalidate_upload_cache_with_store(&store)?;
         }
-        let mut cache: BTreeMap<String, UploadCacheEntry> = fs::read_to_string(&cache_path)
-            .ok()
-            .and_then(|raw| serde_json::from_str(&raw).ok())
-            .unwrap_or_default();
+        let legacy_path = runtime_dir(workspace_dir).join(UPLOAD_CACHE_FILENAME);
+        if legacy_path.is_file() {
+            let _ = fs::remove_file(&legacy_path);
+        }
+        Ok(())
+    }
+
+    pub fn invalidate_upload_cache_with_store(&self, store: &AtelierStore) -> Result<()> {
         let prefix = format!("{}::", self.base_url);
-        cache.retain(|k, _| !k.starts_with(&prefix));
-        write_atomic(&cache_path, &serde_json::to_vec_pretty(&cache)?)
+        let _ = store.delete_upload_cache_by_prefix(&prefix)?;
+        let legacy_path = runtime_dir(store.workspace_dir()).join(UPLOAD_CACHE_FILENAME);
+        if legacy_path.is_file() {
+            let _ = fs::remove_file(&legacy_path);
+        }
+        Ok(())
     }
 
     pub fn submit_prompt<F>(
@@ -430,6 +542,18 @@ impl ComfyUiClient {
         F: FnOnce() -> Result<()>,
     {
         let client_id = uuid::Uuid::new_v4().to_string();
+        self.submit_prompt_with_client_id(workflow, &client_id, before_send)
+    }
+
+    pub fn submit_prompt_with_client_id<F>(
+        &self,
+        workflow: &BTreeMap<String, Value>,
+        client_id: &str,
+        before_send: F,
+    ) -> Result<String>
+    where
+        F: FnOnce() -> Result<()>,
+    {
         let payload = serde_json::to_vec(&json!({
             "prompt": workflow,
             "client_id": client_id,
@@ -511,6 +635,15 @@ impl ComfyUiClient {
         prompt_id: &str,
         output_node: Option<&str>,
     ) -> Result<ComfyHistoryPoll> {
+        self.fetch_history_once_with_limit(prompt_id, output_node, 16)
+    }
+
+    pub fn fetch_history_once_with_limit(
+        &self,
+        prompt_id: &str,
+        output_node: Option<&str>,
+        max_images: usize,
+    ) -> Result<ComfyHistoryPoll> {
         let encoded_id = percent_encode_segment(prompt_id);
         let (status, body) = self.get_bytes(&format!("history/{encoded_id}"), MAX_JSON_BYTES)?;
         if !(200..300).contains(&status) {
@@ -579,8 +712,9 @@ impl ComfyUiClient {
             });
         }
 
+        let limit = max_images.clamp(1, 16);
         let mut images = Vec::new();
-        for (filename, subfolder, img_type) in selected.into_iter().take(4) {
+        for (filename, subfolder, img_type) in selected.into_iter().take(limit) {
             let query = format!(
                 "view?filename={}&subfolder={}&type={}",
                 percent_encode_segment(&filename),
@@ -649,14 +783,63 @@ impl ComfyUiClient {
         output_node: Option<&str>,
         poll_interval_ms: u64,
         timeout_ms: u64,
-        mut should_abort: F,
+        should_abort: F,
     ) -> Result<Vec<ComfyImageOutput>>
     where
         F: FnMut() -> bool,
     {
+        let mut no_ws = None;
+        self.wait_for_prompt_done(
+            &mut no_ws,
+            prompt_id,
+            output_node,
+            16,
+            poll_interval_ms,
+            timeout_ms,
+            should_abort,
+            |_| {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn wait_for_prompt_done<F, P>(
+        &self,
+        ws: &mut Option<ComfyWsStream>,
+        prompt_id: &str,
+        output_node: Option<&str>,
+        max_images: usize,
+        poll_interval_ms: u64,
+        timeout_ms: u64,
+        mut should_abort: F,
+        mut on_progress: P,
+    ) -> Result<Vec<ComfyImageOutput>>
+    where
+        F: FnMut() -> bool,
+        P: FnMut(ComfyProgressEvent),
+    {
         let start = Instant::now();
         let deadline = Duration::from_millis(timeout_ms.max(1_000));
         let interval = Duration::from_millis(poll_interval_ms.clamp(50, 10_000));
+        let mut last_http_check = Instant::now();
+
+        if ws.is_some() {
+            match self.fetch_history_once_with_limit(prompt_id, output_node, max_images)? {
+                ComfyHistoryPoll::Completed(images) => return Ok(images),
+                ComfyHistoryPoll::Error(messages) => {
+                    return Err(UibeniError::Backend {
+                        backend: "comfyui",
+                        code: "COMFYUI_EXECUTION_FAILED".to_string(),
+                        message: if messages.is_empty() {
+                            "ComfyUI execution failed".to_string()
+                        } else {
+                            messages.join("; ")
+                        },
+                        uncertain: false,
+                    });
+                }
+                ComfyHistoryPoll::Pending => {}
+            }
+        }
 
         loop {
             if should_abort() {
@@ -668,7 +851,114 @@ impl ComfyUiClient {
                     uncertain: false,
                 });
             }
-            match self.fetch_history_once(prompt_id, output_node)? {
+            if start.elapsed() >= deadline {
+                return Err(UibeniError::Backend {
+                    backend: "comfyui",
+                    code: "COMFYUI_TIMEOUT".to_string(),
+                    message: format!("ComfyUI job '{prompt_id}' timed out after {timeout_ms}ms"),
+                    uncertain: true,
+                });
+            }
+
+            if let Some(stream) = ws.as_mut() {
+                let mut check_history_now = false;
+                match stream.read_json() {
+                    WsReadOutcome::Json(msg) => {
+                        let msg_type = msg.get("type").and_then(Value::as_str).unwrap_or("");
+                        let data = msg.get("data").and_then(Value::as_object);
+                        let msg_pid = data
+                            .and_then(|d| d.get("prompt_id"))
+                            .and_then(Value::as_str);
+                        let matches_prompt = msg_pid.is_none() || msg_pid == Some(prompt_id);
+
+                        if matches_prompt {
+                            match msg_type {
+                                "progress" => {
+                                    if let Some(d) = data {
+                                        let value =
+                                            d.get("value").and_then(Value::as_u64).unwrap_or(0)
+                                                as u32;
+                                        let max =
+                                            d.get("max").and_then(Value::as_u64).unwrap_or(0)
+                                                as u32;
+                                        let node = d
+                                            .get("node")
+                                            .and_then(Value::as_str)
+                                            .map(String::from);
+                                        on_progress(ComfyProgressEvent {
+                                            prompt_id: prompt_id.to_string(),
+                                            node,
+                                            value,
+                                            max,
+                                        });
+                                    }
+                                }
+                                "executing" => {
+                                    let node_is_null = data
+                                        .and_then(|d| d.get("node"))
+                                        .map(Value::is_null)
+                                        .unwrap_or(false);
+                                    if msg_pid == Some(prompt_id) && node_is_null {
+                                        check_history_now = true;
+                                    }
+                                }
+                                "executed" => {
+                                    if msg_pid == Some(prompt_id) {
+                                        check_history_now = true;
+                                    }
+                                }
+                                "execution_error" if msg_pid == Some(prompt_id) => {
+                                    let detail = data
+                                        .and_then(|d| {
+                                            d.get("exception_message").and_then(Value::as_str)
+                                        })
+                                        .unwrap_or("ComfyUI execution failed")
+                                        .to_string();
+                                    return Err(UibeniError::Backend {
+                                        backend: "comfyui",
+                                        code: "COMFYUI_EXECUTION_FAILED".to_string(),
+                                        message: detail,
+                                        uncertain: false,
+                                    });
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    WsReadOutcome::Timeout => {
+                        if last_http_check.elapsed() >= Duration::from_secs(3) {
+                            check_history_now = true;
+                        }
+                    }
+                    WsReadOutcome::Closed => {
+                        *ws = None;
+                        check_history_now = true;
+                    }
+                }
+
+                if check_history_now {
+                    last_http_check = Instant::now();
+                    match self.fetch_history_once_with_limit(prompt_id, output_node, max_images)? {
+                        ComfyHistoryPoll::Completed(images) => return Ok(images),
+                        ComfyHistoryPoll::Error(messages) => {
+                            return Err(UibeniError::Backend {
+                                backend: "comfyui",
+                                code: "COMFYUI_EXECUTION_FAILED".to_string(),
+                                message: if messages.is_empty() {
+                                    "ComfyUI execution failed".to_string()
+                                } else {
+                                    messages.join("; ")
+                                },
+                                uncertain: false,
+                            });
+                        }
+                        ComfyHistoryPoll::Pending => {}
+                    }
+                }
+                continue;
+            }
+
+            match self.fetch_history_once_with_limit(prompt_id, output_node, max_images)? {
                 ComfyHistoryPoll::Completed(images) => return Ok(images),
                 ComfyHistoryPoll::Error(messages) => {
                     return Err(UibeniError::Backend {
@@ -811,7 +1101,7 @@ fn build_multipart_image(boundary: &str, filename: &str, mime: &str, bytes: &[u8
 }
 
 // ComfyUI V1 schema returns `[["opt1", ...], {...}]`; V3 schema (v0.46+) returns `["COMBO", {"options": ["opt1", ...]}]`.
-fn extract_input_choices(
+pub fn extract_comfy_input_choices(
     object_info: &serde_json::Map<String, Value>,
     node_class: &str,
     field: &str,

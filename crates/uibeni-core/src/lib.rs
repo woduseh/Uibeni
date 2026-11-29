@@ -3,6 +3,7 @@ pub mod config;
 pub mod danbooru;
 pub mod error;
 pub mod export;
+pub mod imgops;
 pub mod ingest;
 pub mod manifest;
 pub mod novelai;

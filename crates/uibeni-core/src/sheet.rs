@@ -1,15 +1,27 @@
 use crate::{
     comfyui::sha256_hex,
     error::{Result, UibeniError},
+    imgops::{
+        compute_dhash64_rgb, compute_sharpness_rgb, dhash_distance, ensure_thumbnail_from_file,
+        resize_dynamic_to_rgb_fit, resize_rgb_fast, ResizeQuality, THUMB_MAX_SIDE,
+    },
     manifest::{load_manifest, SelectionState, StudioManifest},
     planner::{resolve_slot_plan, ResolvedSlot},
-    profile::{first_profile_static_ref_image, load_profile, resolve_slot_profile_path},
-    store::AtelierStore,
+    profile::{
+        first_profile_static_ref_image, load_profile, resolve_slot_profile_path, RenderProfile,
+    },
+    store::{AtelierStore, CandidateRecord, CropRect, SelectionRecord},
     write_atomic,
 };
-use image::{imageops::FilterType, GenericImageView, Rgb, RgbImage};
+use image::{imageops::crop_imm, GenericImageView, Rgb, RgbImage};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
-use std::{fs, path::Path};
+use std::{
+    collections::{BTreeMap, HashMap},
+    fs,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 const TILE_MAX_SIDE: u32 = 512;
 const MEGA_TILE_MAX_SIDE: u32 = 360;
@@ -20,18 +32,26 @@ const MEGA_ROW_GAP: u32 = 16;
 const MEGA_MAX_COLS: u32 = 5;
 const BORDER_PX: u32 = 4;
 
-const BG_COLOR: Rgb<u8> = Rgb([20, 23, 31]);
-const ROW_HEADER_BG: Rgb<u8> = Rgb([30, 41, 59]);
-const BORDER_REF: Rgb<u8> = Rgb([245, 158, 11]);
-const BORDER_SELECTED: Rgb<u8> = Rgb([34, 197, 94]);
+const BG_COLOR: Rgb<u8> = Rgb([16, 17, 20]);
+const ROW_HEADER_BG: Rgb<u8> = Rgb([26, 29, 36]);
+const BORDER_REF: Rgb<u8> = Rgb([229, 169, 59]);
+const BORDER_SELECTED: Rgb<u8> = Rgb([46, 182, 125]);
 const BORDER_INGEST: Rgb<u8> = Rgb([56, 189, 248]);
-const BORDER_NORMAL: Rgb<u8> = Rgb([51, 65, 85]);
-const PILL_BG: Rgb<u8> = Rgb([15, 23, 42]);
-const PILL_REF_BG: Rgb<u8> = Rgb([180, 83, 9]);
-const PILL_SEL_BG: Rgb<u8> = Rgb([21, 128, 61]);
+const BORDER_NORMAL: Rgb<u8> = Rgb([52, 57, 68]);
+const BORDER_LOUPE: Rgb<u8> = Rgb([224, 67, 91]);
+const PILL_BG: Rgb<u8> = Rgb([15, 18, 24]);
+const PILL_REF_BG: Rgb<u8> = Rgb([168, 92, 16]);
+const PILL_SEL_BG: Rgb<u8> = Rgb([22, 128, 84]);
 const PILL_INGEST_BG: Rgb<u8> = Rgb([12, 74, 110]);
-const TEXT_WHITE: Rgb<u8> = Rgb([248, 250, 252]);
-const TEXT_MUTED: Rgb<u8> = Rgb([148, 163, 184]);
+const PILL_WARN_BG: Rgb<u8> = Rgb([154, 52, 18]);
+const TEXT_WHITE: Rgb<u8> = Rgb([244, 246, 248]);
+const TEXT_MUTED: Rgb<u8> = Rgb([155, 161, 174]);
+
+#[derive(Debug, Clone, Default)]
+pub struct ContactSheetOptions {
+    pub include_rejected: bool,
+    pub inspect_roi: Option<CropRect>,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ContactSheetCandidateEntry {
@@ -42,6 +62,8 @@ pub struct ContactSheetCandidateEntry {
     pub height: u32,
     pub selected_state: String,
     pub rejected: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quality_hints: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -85,9 +107,10 @@ pub struct MegaContactSheetReport {
 
 struct SheetTile {
     label: String,
+    hint_label: Option<String>,
     border: Rgb<u8>,
     pill_bg: Rgb<u8>,
-    image: RgbImage,
+    image: Arc<RgbImage>,
 }
 
 struct PreparedSlotRow {
@@ -99,135 +122,252 @@ struct PreparedSlotRow {
     entries: Vec<ContactSheetCandidateEntry>,
 }
 
-fn prepare_slot_row(
+struct SlotRowPlan {
+    slot_id: String,
+    is_anchor: bool,
+    selection: SelectionRecord,
+    ref_source: Option<String>,
+    ref_path: Option<PathBuf>,
+    candidates: Vec<CandidateRecord>,
+}
+
+fn plan_slot_row(
     workspace_dir: &Path,
+    runtime_dir: &Path,
     manifest: &StudioManifest,
-    store: &AtelierStore,
     slot: &ResolvedSlot,
-    include_rejected: bool,
-    max_side: u32,
-) -> Result<Option<PreparedSlotRow>> {
-    let candidates = store.list_candidates(&slot.id, include_rejected)?;
+    selections: &BTreeMap<String, SelectionRecord>,
+    all_candidates: &BTreeMap<String, Vec<CandidateRecord>>,
+    profile_cache: &mut HashMap<String, Option<RenderProfile>>,
+) -> Option<SlotRowPlan> {
+    let candidates = all_candidates.get(&slot.id)?.clone();
     if candidates.is_empty() {
-        return Ok(None);
+        return None;
     }
 
-    let selection = store.get_selection(&slot.id)?;
-    let selection_state = match &selection.state {
-        SelectionState::Empty => "empty",
-        SelectionState::Staged { .. } => "staged",
-        SelectionState::Locked { .. } => "locked",
-    }
-    .to_string();
+    let selection = selections
+        .get(&slot.id)
+        .cloned()
+        .unwrap_or(SelectionRecord {
+            slot_id: slot.id.clone(),
+            state: SelectionState::Empty,
+            crop: None,
+            updated_by: "system".to_string(),
+            updated_at: 0,
+        });
 
-    let mut tiles = Vec::with_capacity(candidates.len() + 1);
     let mut ref_source: Option<String> = None;
+    let mut ref_path: Option<PathBuf> = None;
 
     for dep in &slot.depends_on {
-        if let Some((winner_cand, winner_path)) = store.resolve_winner_file(dep)? {
-            let img = load_resized_rgb(&winner_path, max_side)?;
-            ref_source = Some(format!("{dep} ({})", winner_cand.id));
-            tiles.push(SheetTile {
-                label: "REF".to_string(),
-                border: BORDER_REF,
-                pill_bg: PILL_REF_BG,
-                image: img,
-            });
-            break;
-        }
-    }
-
-    if ref_source.is_none() {
-        if let Ok(profile_path) = resolve_slot_profile_path(manifest, slot, None) {
-            if let Ok(profile) = load_profile(workspace_dir, &profile_path) {
-                if let Some(static_ref) =
-                    first_profile_static_ref_image(workspace_dir, &profile, slot)
+        if let Some(dep_sel) = selections.get(dep) {
+            if let Some(cid) = dep_sel.state.candidate_id() {
+                if let Some(winner_cand) = all_candidates
+                    .get(dep)
+                    .and_then(|list| list.iter().find(|c| c.id == cid))
                 {
-                    if let Ok(img) = load_resized_rgb(&static_ref, max_side) {
-                        ref_source = Some(
-                            static_ref
-                                .file_name()
-                                .and_then(|n| n.to_str())
-                                .unwrap_or("ref")
-                                .to_string(),
-                        );
-                        tiles.push(SheetTile {
-                            label: "REF".to_string(),
-                            border: BORDER_REF,
-                            pill_bg: PILL_REF_BG,
-                            image: img,
-                        });
+                    let p = runtime_dir.join(&winner_cand.file_rel_path);
+                    if p.is_file() {
+                        ref_source = Some(format!("{dep} ({})", winner_cand.id));
+                        ref_path = Some(p);
+                        break;
                     }
                 }
             }
         }
     }
 
-    let has_ref = ref_source.is_some();
-    let mut entries = Vec::with_capacity(candidates.len());
-
-    for (idx, cand) in candidates.iter().enumerate() {
-        let badge = format!("#{}", idx + 1);
-        let full_path = store.runtime_dir().join(&cand.file_rel_path);
-        let img = load_resized_rgb(&full_path, max_side)?;
-        let is_ingested = cand.backend.eq_ignore_ascii_case("nanobanana")
-            || cand
-                .meta
-                .get("source_kind")
-                .and_then(|v| v.as_str())
-                == Some("ingest");
-        let base_label = if is_ingested {
-            format!("{badge} NB")
-        } else {
-            badge.clone()
-        };
-        let (selected_state, border, pill_bg, label) = match &selection.state {
-            SelectionState::Locked { candidate_id } if candidate_id == &cand.id => (
-                "locked".to_string(),
-                BORDER_SELECTED,
-                PILL_SEL_BG,
-                format!("{base_label} LOCKED"),
-            ),
-            SelectionState::Staged { candidate_id } if candidate_id == &cand.id => (
-                "staged".to_string(),
-                BORDER_SELECTED,
-                PILL_SEL_BG,
-                format!("{base_label} STAGED"),
-            ),
-            _ if is_ingested => (
-                "none".to_string(),
-                BORDER_INGEST,
-                PILL_INGEST_BG,
-                base_label,
-            ),
-            _ => ("none".to_string(), BORDER_NORMAL, PILL_BG, base_label),
-        };
-
-        tiles.push(SheetTile {
-            label,
-            border,
-            pill_bg,
-            image: img,
-        });
-        entries.push(ContactSheetCandidateEntry {
-            badge,
-            candidate_id: cand.id.clone(),
-            seed: cand.seed,
-            width: cand.width,
-            height: cand.height,
-            selected_state,
-            rejected: cand.rejected,
-        });
+    if ref_path.is_none() {
+        if let Ok(profile_path) = resolve_slot_profile_path(manifest, slot, None) {
+            if !profile_cache.contains_key(&profile_path) {
+                let loaded = load_profile(workspace_dir, &profile_path).ok();
+                profile_cache.insert(profile_path.clone(), loaded);
+            }
+            if let Some(Some(profile)) = profile_cache.get(&profile_path) {
+                if let Some(static_ref) =
+                    first_profile_static_ref_image(workspace_dir, profile, slot)
+                {
+                    ref_source = Some(
+                        static_ref
+                            .file_name()
+                            .and_then(|n| n.to_str())
+                            .unwrap_or("ref")
+                            .to_string(),
+                    );
+                    ref_path = Some(static_ref);
+                }
+            }
+        }
     }
 
-    Ok(Some(PreparedSlotRow {
+    Some(SlotRowPlan {
         slot_id: slot.id.clone(),
-        selection_state,
-        has_ref,
+        is_anchor: slot.is_anchor,
+        selection,
         ref_source,
-        tiles,
-        entries,
-    }))
+        ref_path,
+        candidates,
+    })
+}
+
+fn materialize_slot_rows_parallel(
+    runtime_dir: &Path,
+    row_plans: Vec<SlotRowPlan>,
+    max_side: u32,
+    inspect_roi: Option<&CropRect>,
+) -> Result<Vec<PreparedSlotRow>> {
+    let mut unique_refs: Vec<PathBuf> = Vec::new();
+    for rp in &row_plans {
+        if let Some(ref p) = rp.ref_path {
+            if !unique_refs.iter().any(|u| u == p) {
+                unique_refs.push(p.clone());
+            }
+        }
+    }
+
+    let decoded_refs: HashMap<PathBuf, (Arc<RgbImage>, u64)> = unique_refs
+        .into_par_iter()
+        .map(|path| -> Result<(PathBuf, (Arc<RgbImage>, u64))> {
+            let img = load_tile_rgb(&path, None, runtime_dir, max_side, inspect_roi)?;
+            let dhash = compute_dhash64_rgb(&img);
+            Ok((path, (Arc::new(img), dhash)))
+        })
+        .collect::<Result<HashMap<_, _>>>()?;
+
+    row_plans
+        .into_par_iter()
+        .map(|rp| -> Result<PreparedSlotRow> {
+            let selection_state = match &rp.selection.state {
+                SelectionState::Empty => "empty",
+                SelectionState::Staged { .. } => "staged",
+                SelectionState::Locked { .. } => "locked",
+            }
+            .to_string();
+
+            let mut tiles = Vec::with_capacity(rp.candidates.len() + 1);
+            let mut ref_dhash: Option<u64> = None;
+
+            if let Some(ref p) = rp.ref_path {
+                if let Some((ref_img, dh)) = decoded_refs.get(p) {
+                    ref_dhash = Some(*dh);
+                    tiles.push(SheetTile {
+                        label: "REF".to_string(),
+                        hint_label: None,
+                        border: BORDER_REF,
+                        pill_bg: PILL_REF_BG,
+                        image: Arc::clone(ref_img),
+                    });
+                }
+            }
+
+            let cand_results: Vec<Result<(SheetTile, ContactSheetCandidateEntry)>> = rp
+                .candidates
+                .par_iter()
+                .enumerate()
+                .map(|(idx, cand)| {
+                    let badge = format!("#{}", idx + 1);
+                    let full_path = runtime_dir.join(&cand.file_rel_path);
+                    let img = load_tile_rgb(
+                        &full_path,
+                        Some(cand.sha256.as_str()),
+                        runtime_dir,
+                        max_side,
+                        inspect_roi,
+                    )?;
+
+                    let mut quality_hints = Vec::new();
+                    if !rp.is_anchor {
+                        if let Some(rdh) = ref_dhash {
+                            let cdh = compute_dhash64_rgb(&img);
+                            if dhash_distance(rdh, cdh) <= 2 {
+                                quality_hints.push("SAME?".to_string());
+                            }
+                        }
+                    }
+                    if cand.width >= 128 && cand.height >= 128 {
+                        let sharp = compute_sharpness_rgb(&img);
+                        if sharp < 8.0 {
+                            quality_hints.push("BLUR?".to_string());
+                        }
+                    }
+
+                    let is_ingested = cand.backend.eq_ignore_ascii_case("nanobanana")
+                        || cand
+                            .meta
+                            .get("source_kind")
+                            .and_then(|v| v.as_str())
+                            == Some("ingest");
+                    let base_label = if is_ingested {
+                        format!("{badge} NB")
+                    } else {
+                        badge.clone()
+                    };
+                    let (selected_state, border, pill_bg, label) = match &rp.selection.state {
+                        SelectionState::Locked { candidate_id } if candidate_id == &cand.id => (
+                            "locked".to_string(),
+                            BORDER_SELECTED,
+                            PILL_SEL_BG,
+                            format!("{base_label} LOCKED"),
+                        ),
+                        SelectionState::Staged { candidate_id } if candidate_id == &cand.id => (
+                            "staged".to_string(),
+                            BORDER_SELECTED,
+                            PILL_SEL_BG,
+                            format!("{base_label} STAGED"),
+                        ),
+                        _ if is_ingested => (
+                            "none".to_string(),
+                            BORDER_INGEST,
+                            PILL_INGEST_BG,
+                            base_label,
+                        ),
+                        _ => ("none".to_string(), BORDER_NORMAL, PILL_BG, base_label),
+                    };
+
+                    let hint_label = if quality_hints.is_empty() {
+                        None
+                    } else {
+                        Some(quality_hints.join(" "))
+                    };
+
+                    let tile = SheetTile {
+                        label,
+                        hint_label,
+                        border,
+                        pill_bg,
+                        image: Arc::new(img),
+                    };
+                    let entry = ContactSheetCandidateEntry {
+                        badge,
+                        candidate_id: cand.id.clone(),
+                        seed: cand.seed,
+                        width: cand.width,
+                        height: cand.height,
+                        selected_state,
+                        rejected: cand.rejected,
+                        quality_hints,
+                    };
+                    Ok((tile, entry))
+                })
+                .collect();
+
+            let mut entries = Vec::with_capacity(rp.candidates.len());
+            for item in cand_results {
+                let (tile, entry) = item?;
+                tiles.push(tile);
+                entries.push(entry);
+            }
+
+            Ok(PreparedSlotRow {
+                slot_id: rp.slot_id,
+                selection_state,
+                has_ref: rp.ref_source.is_some(),
+                ref_source: rp.ref_source,
+                tiles,
+                entries,
+            })
+        })
+        .collect()
 }
 
 fn draw_tile(
@@ -272,6 +412,20 @@ fn draw_tile(
         pill_scale,
         TEXT_WHITE,
     );
+
+    if let Some(ref hint) = tile.hint_label {
+        let hs = pill_scale.saturating_sub(1).max(1);
+        let hw = (hint.len() as u32) * (6 * hs);
+        let hh = 8 * hs;
+        let hpx = (hs * 3).max(5);
+        let hpy = (hs * 2).max(3);
+        let box_w = (hw + hpx * 2).min(tile_w.saturating_sub(12));
+        let box_h = hh + hpy * 2;
+        let hx = cell_x + BORDER_PX + 6;
+        let hy = cell_y + BORDER_PX + tile_h.saturating_sub(box_h + 6);
+        fill_rect(canvas, hx, hy, box_w, box_h, PILL_WARN_BG);
+        draw_text(canvas, hx + hpx, hy + hpy, hint, hs, TEXT_WHITE);
+    }
 }
 
 pub fn build_contact_sheet(
@@ -279,6 +433,24 @@ pub fn build_contact_sheet(
     slot_id: &str,
     include_rejected: bool,
 ) -> Result<ContactSheetReport> {
+    build_contact_sheet_with_options(
+        workspace_dir,
+        slot_id,
+        &ContactSheetOptions {
+            include_rejected,
+            inspect_roi: None,
+        },
+    )
+}
+
+pub fn build_contact_sheet_with_options(
+    workspace_dir: &Path,
+    slot_id: &str,
+    options: &ContactSheetOptions,
+) -> Result<ContactSheetReport> {
+    if let Some(ref roi) = options.inspect_roi {
+        roi.validate()?;
+    }
     let manifest = load_manifest(workspace_dir)?;
     let plan = resolve_slot_plan(&manifest)?;
     let slot = plan
@@ -288,19 +460,32 @@ pub fn build_contact_sheet(
         .ok_or_else(|| UibeniError::NotFound(format!("slot '{slot_id}' not found in manifest")))?;
 
     let store = AtelierStore::open(workspace_dir)?;
-    let Some(prepared) = prepare_slot_row(
+    let selections = store.list_selections()?;
+    let all_candidates = store.list_all_candidates(options.include_rejected)?;
+    let mut profile_cache = HashMap::new();
+    let rt_dir = store.runtime_dir();
+
+    let Some(row_plan) = plan_slot_row(
         workspace_dir,
+        &rt_dir,
         &manifest,
-        &store,
         slot,
-        include_rejected,
-        TILE_MAX_SIDE,
-    )?
-    else {
+        &selections,
+        &all_candidates,
+        &mut profile_cache,
+    ) else {
         return Err(UibeniError::NotFound(format!(
             "slot '{slot_id}' has no candidates to render in contact sheet"
         )));
     };
+
+    let mut rows = materialize_slot_rows_parallel(
+        &rt_dir,
+        vec![row_plan],
+        TILE_MAX_SIDE,
+        options.inspect_roi.as_ref(),
+    )?;
+    let prepared = rows.remove(0);
 
     let tile_w = prepared
         .tiles
@@ -322,10 +507,10 @@ pub fn build_contact_sheet(
     } else {
         4u32
     };
-    let rows = (prepared.tiles.len() as u32).div_ceil(cols);
+    let row_count = (prepared.tiles.len() as u32).div_ceil(cols);
 
     let canvas_w = TILE_GUTTER + cols * (cell_w + TILE_GUTTER);
-    let canvas_h = HEADER_HEIGHT + TILE_GUTTER + rows * (cell_h + TILE_GUTTER);
+    let canvas_h = HEADER_HEIGHT + TILE_GUTTER + row_count * (cell_h + TILE_GUTTER);
     let mut canvas = RgbImage::from_pixel(canvas_w, canvas_h, BG_COLOR);
 
     let header_text = format!("SLOT: {}", slot_id.to_ascii_uppercase());
@@ -344,10 +529,7 @@ pub fn build_contact_sheet(
         .encode_simple(false, 82.0)
         .map_err(|err| UibeniError::Codec(format!("contact sheet WebP encode failed: {err:?}")))?;
 
-    let sheet_path = store
-        .runtime_dir()
-        .join("sheets")
-        .join(format!("{slot_id}.webp"));
+    let sheet_path = rt_dir.join("sheets").join(format!("{slot_id}.webp"));
     write_atomic(&sheet_path, &encoded)?;
 
     Ok(ContactSheetReport {
@@ -367,37 +549,70 @@ pub fn build_mega_contact_sheets(
     include_rejected: bool,
     max_slots_per_sheet: usize,
 ) -> Result<MegaContactSheetReport> {
+    build_mega_contact_sheets_with_options(
+        workspace_dir,
+        slot_ids,
+        max_slots_per_sheet,
+        &ContactSheetOptions {
+            include_rejected,
+            inspect_roi: None,
+        },
+    )
+}
+
+pub fn build_mega_contact_sheets_with_options(
+    workspace_dir: &Path,
+    slot_ids: &[String],
+    max_slots_per_sheet: usize,
+    options: &ContactSheetOptions,
+) -> Result<MegaContactSheetReport> {
+    if let Some(ref roi) = options.inspect_roi {
+        roi.validate()?;
+    }
     let manifest = load_manifest(workspace_dir)?;
     let plan = resolve_slot_plan(&manifest)?;
     let store = AtelierStore::open(workspace_dir)?;
+    let selections = store.list_selections()?;
+    let all_candidates = store.list_all_candidates(options.include_rejected)?;
+    let rt_dir = store.runtime_dir();
 
-    let mut prepared_rows = Vec::new();
+    let mut profile_cache = HashMap::new();
+    let mut row_plans = Vec::new();
     let mut skipped_empty_slots = Vec::new();
+
     for id in slot_ids {
         let slot = plan
             .slots
             .iter()
             .find(|s| &s.id == id)
             .ok_or_else(|| UibeniError::NotFound(format!("slot '{id}' not found in manifest")))?;
-        match prepare_slot_row(
+        match plan_slot_row(
             workspace_dir,
+            &rt_dir,
             &manifest,
-            &store,
             slot,
-            include_rejected,
-            MEGA_TILE_MAX_SIDE,
-        )? {
-            Some(row) => prepared_rows.push(row),
+            &selections,
+            &all_candidates,
+            &mut profile_cache,
+        ) {
+            Some(rp) => row_plans.push(rp),
             None => skipped_empty_slots.push(id.clone()),
         }
     }
 
-    if prepared_rows.is_empty() {
+    if row_plans.is_empty() {
         return Err(UibeniError::NotFound(
             "none of the requested slots have candidates to render in mega contact sheet"
                 .to_string(),
         ));
     }
+
+    let prepared_rows = materialize_slot_rows_parallel(
+        &rt_dir,
+        row_plans,
+        MEGA_TILE_MAX_SIDE,
+        options.inspect_roi.as_ref(),
+    )?;
 
     let per_sheet = max_slots_per_sheet.clamp(1, 16);
     let total_slots = prepared_rows.len();
@@ -407,135 +622,140 @@ pub fn build_mega_contact_sheets(
         .map(|r| r.slot_id.as_str())
         .collect::<Vec<_>>()
         .join(",");
-    let short_hash = &sha256_hex(key_concat.as_bytes())[..8];
+    let short_hash = sha256_hex(key_concat.as_bytes())[..8].to_string();
 
-    let mut sheets = Vec::with_capacity(total_pages);
-    let mut global_row_idx = 0usize;
+    let chunks: Vec<(usize, &[PreparedSlotRow])> = prepared_rows
+        .chunks(per_sheet)
+        .enumerate()
+        .collect();
 
-    for (page_idx, chunk) in prepared_rows.chunks(per_sheet).enumerate() {
-        let tile_w = chunk
-            .iter()
-            .flat_map(|r| r.tiles.iter())
-            .map(|t| t.image.width())
-            .max()
-            .unwrap_or(200);
-        let tile_h = chunk
-            .iter()
-            .flat_map(|r| r.tiles.iter())
-            .map(|t| t.image.height())
-            .max()
-            .unwrap_or(200);
-        let cell_w = tile_w + BORDER_PX * 2;
-        let cell_h = tile_h + BORDER_PX * 2;
+    let sheets: Vec<MegaSheetPage> = chunks
+        .into_par_iter()
+        .map(|(page_idx, chunk)| -> Result<MegaSheetPage> {
+            let tile_w = chunk
+                .iter()
+                .flat_map(|r| r.tiles.iter())
+                .map(|t| t.image.width())
+                .max()
+                .unwrap_or(200);
+            let tile_h = chunk
+                .iter()
+                .flat_map(|r| r.tiles.iter())
+                .map(|t| t.image.height())
+                .max()
+                .unwrap_or(200);
+            let cell_w = tile_w + BORDER_PX * 2;
+            let cell_h = tile_h + BORDER_PX * 2;
 
-        let max_cols = chunk
-            .iter()
-            .map(|r| (r.tiles.len() as u32).clamp(1, MEGA_MAX_COLS))
-            .max()
-            .unwrap_or(1);
-        let canvas_w = (TILE_GUTTER + max_cols * (cell_w + TILE_GUTTER)).max(720);
+            let max_cols = chunk
+                .iter()
+                .map(|r| (r.tiles.len() as u32).clamp(1, MEGA_MAX_COLS))
+                .max()
+                .unwrap_or(1);
+            let canvas_w = (TILE_GUTTER + max_cols * (cell_w + TILE_GUTTER)).max(720);
 
-        let mut canvas_h = HEADER_HEIGHT + TILE_GUTTER;
-        for row in chunk {
-            let sub_rows = (row.tiles.len() as u32).div_ceil(MEGA_MAX_COLS);
-            canvas_h += MEGA_ROW_HEADER_HEIGHT
-                + TILE_GUTTER
-                + sub_rows * (cell_h + TILE_GUTTER)
-                + MEGA_ROW_GAP;
-        }
+            let mut canvas_h = HEADER_HEIGHT + TILE_GUTTER;
+            for row in chunk {
+                let sub_rows = (row.tiles.len() as u32).div_ceil(MEGA_MAX_COLS);
+                canvas_h += MEGA_ROW_HEADER_HEIGHT
+                    + TILE_GUTTER
+                    + sub_rows * (cell_h + TILE_GUTTER)
+                    + MEGA_ROW_GAP;
+            }
 
-        let mut canvas = RgbImage::from_pixel(canvas_w, canvas_h, BG_COLOR);
-        let top_title = format!(
-            "MEGA SHEET P{}/{} ({} SLOTS)",
-            page_idx + 1,
-            total_pages,
-            chunk.len()
-        );
-        draw_text(&mut canvas, TILE_GUTTER, 10, &top_title, 2, TEXT_WHITE);
-
-        let mut cursor_y = HEADER_HEIGHT + TILE_GUTTER;
-        let mut row_summaries = Vec::with_capacity(chunk.len());
-
-        for row in chunk {
-            global_row_idx += 1;
-            fill_rect(
-                &mut canvas,
-                TILE_GUTTER,
-                cursor_y,
-                canvas_w.saturating_sub(TILE_GUTTER * 2),
-                MEGA_ROW_HEADER_HEIGHT,
-                ROW_HEADER_BG,
+            let mut canvas = RgbImage::from_pixel(canvas_w, canvas_h, BG_COLOR);
+            let top_title = format!(
+                "MEGA SHEET P{}/{} ({} SLOTS)",
+                page_idx + 1,
+                total_pages,
+                chunk.len()
             );
-            let row_title = format!(
-                "[{}] {}  ({})",
-                global_row_idx,
-                row.slot_id.to_ascii_uppercase(),
-                row.selection_state.to_ascii_uppercase()
-            );
-            draw_text(
-                &mut canvas,
-                TILE_GUTTER + 10,
-                cursor_y + 9,
-                &row_title,
-                2,
-                TEXT_WHITE,
-            );
-            if let Some(ref rs) = row.ref_source {
-                let ref_hint = format!("REF: {}", rs.to_ascii_uppercase());
-                let hint_w = (ref_hint.len() as u32) * 12;
-                let title_end = TILE_GUTTER + 10 + (row_title.len() as u32) * 12 + 24;
-                if canvas_w > TILE_GUTTER + 10 + hint_w && title_end + hint_w < canvas_w {
-                    draw_text(
-                        &mut canvas,
-                        canvas_w - TILE_GUTTER - 10 - hint_w,
-                        cursor_y + 9,
-                        &ref_hint,
-                        2,
-                        TEXT_MUTED,
-                    );
+            draw_text(&mut canvas, TILE_GUTTER, 10, &top_title, 2, TEXT_WHITE);
+
+            let mut cursor_y = HEADER_HEIGHT + TILE_GUTTER;
+            let mut row_summaries = Vec::with_capacity(chunk.len());
+            let base_row_idx = page_idx * per_sheet;
+
+            for (offset, row) in chunk.iter().enumerate() {
+                let global_row_idx = base_row_idx + offset + 1;
+                fill_rect(
+                    &mut canvas,
+                    TILE_GUTTER,
+                    cursor_y,
+                    canvas_w.saturating_sub(TILE_GUTTER * 2),
+                    MEGA_ROW_HEADER_HEIGHT,
+                    ROW_HEADER_BG,
+                );
+                let row_title = format!(
+                    "[{}] {}  ({})",
+                    global_row_idx,
+                    row.slot_id.to_ascii_uppercase(),
+                    row.selection_state.to_ascii_uppercase()
+                );
+                draw_text(
+                    &mut canvas,
+                    TILE_GUTTER + 10,
+                    cursor_y + 9,
+                    &row_title,
+                    2,
+                    TEXT_WHITE,
+                );
+                if let Some(ref rs) = row.ref_source {
+                    let ref_hint = format!("REF: {}", rs.to_ascii_uppercase());
+                    let hint_w = (ref_hint.len() as u32) * 12;
+                    let title_end = TILE_GUTTER + 10 + (row_title.len() as u32) * 12 + 24;
+                    if canvas_w > TILE_GUTTER + 10 + hint_w && title_end + hint_w < canvas_w {
+                        draw_text(
+                            &mut canvas,
+                            canvas_w - TILE_GUTTER - 10 - hint_w,
+                            cursor_y + 9,
+                            &ref_hint,
+                            2,
+                            TEXT_MUTED,
+                        );
+                    }
                 }
+
+                cursor_y += MEGA_ROW_HEADER_HEIGHT + TILE_GUTTER;
+                let sub_rows = (row.tiles.len() as u32).div_ceil(MEGA_MAX_COLS);
+                for (idx, tile) in row.tiles.iter().enumerate() {
+                    let col = (idx as u32) % MEGA_MAX_COLS;
+                    let sub_r = (idx as u32) / MEGA_MAX_COLS;
+                    let cell_x = TILE_GUTTER + col * (cell_w + TILE_GUTTER);
+                    let cell_y = cursor_y + sub_r * (cell_h + TILE_GUTTER);
+                    draw_tile(&mut canvas, tile, cell_x, cell_y, tile_w, tile_h, 2);
+                }
+
+                cursor_y += sub_rows * (cell_h + TILE_GUTTER) + MEGA_ROW_GAP;
+                row_summaries.push(MegaSheetRowSummary {
+                    row_index: global_row_idx,
+                    slot_id: row.slot_id.clone(),
+                    selection_state: row.selection_state.clone(),
+                    has_ref: row.has_ref,
+                    ref_source: row.ref_source.clone(),
+                    candidates: row.entries.clone(),
+                });
             }
 
-            cursor_y += MEGA_ROW_HEADER_HEIGHT + TILE_GUTTER;
-            let sub_rows = (row.tiles.len() as u32).div_ceil(MEGA_MAX_COLS);
-            for (idx, tile) in row.tiles.iter().enumerate() {
-                let col = (idx as u32) % MEGA_MAX_COLS;
-                let sub_r = (idx as u32) / MEGA_MAX_COLS;
-                let cell_x = TILE_GUTTER + col * (cell_w + TILE_GUTTER);
-                let cell_y = cursor_y + sub_r * (cell_h + TILE_GUTTER);
-                draw_tile(&mut canvas, tile, cell_x, cell_y, tile_w, tile_h, 2);
-            }
+            let encoder = webp::Encoder::from_rgb(canvas.as_raw(), canvas_w, canvas_h);
+            let encoded = encoder.encode_simple(false, 82.0).map_err(|err| {
+                UibeniError::Codec(format!("mega contact sheet WebP encode failed: {err:?}"))
+            })?;
+            let sheet_path = rt_dir
+                .join("sheets")
+                .join(format!("mega_{short_hash}_p{}.webp", page_idx + 1));
+            write_atomic(&sheet_path, &encoded)?;
 
-            cursor_y += sub_rows * (cell_h + TILE_GUTTER) + MEGA_ROW_GAP;
-            row_summaries.push(MegaSheetRowSummary {
-                row_index: global_row_idx,
-                slot_id: row.slot_id.clone(),
-                selection_state: row.selection_state.clone(),
-                has_ref: row.has_ref,
-                ref_source: row.ref_source.clone(),
-                candidates: row.entries.clone(),
-            });
-        }
-
-        let encoder = webp::Encoder::from_rgb(canvas.as_raw(), canvas_w, canvas_h);
-        let encoded = encoder.encode_simple(false, 82.0).map_err(|err| {
-            UibeniError::Codec(format!("mega contact sheet WebP encode failed: {err:?}"))
-        })?;
-        let sheet_path = store
-            .runtime_dir()
-            .join("sheets")
-            .join(format!("mega_{short_hash}_p{}.webp", page_idx + 1));
-        write_atomic(&sheet_path, &encoded)?;
-
-        sheets.push(MegaSheetPage {
-            page: page_idx + 1,
-            total_pages,
-            sheet_path: sheet_path.to_string_lossy().to_string(),
-            width: canvas_w,
-            height: canvas_h,
-            rows: row_summaries,
-        });
-    }
+            Ok(MegaSheetPage {
+                page: page_idx + 1,
+                total_pages,
+                sheet_path: sheet_path.to_string_lossy().to_string(),
+                width: canvas_w,
+                height: canvas_h,
+                rows: row_summaries,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
 
     Ok(MegaContactSheetReport {
         total_slots,
@@ -545,48 +765,104 @@ pub fn build_mega_contact_sheets(
     })
 }
 
-fn load_resized_rgb(path: &Path, max_side: u32) -> Result<RgbImage> {
-    let bytes = fs::read(path).map_err(|err| {
-        UibeniError::Codec(format!("failed to read '{}': {err}", path.display()))
-    })?;
-    let img = image::load_from_memory(&bytes)
-        .map_err(|err| UibeniError::Codec(format!("failed to decode '{}': {err}", path.display())))?;
-    let (w, h) = img.dimensions();
-    let resized = if w > max_side || h > max_side {
-        img.resize(max_side, max_side, FilterType::Triangle)
-    } else {
-        img
-    };
-    let rgba = resized.to_rgba8();
-    let mut rgb = RgbImage::new(rgba.width(), rgba.height());
-    for (x, y, px) in rgba.enumerate_pixels() {
-        let a = u16::from(px.0[3]);
-        let inv = 255 - a;
-        let r = ((u16::from(px.0[0]) * a + u16::from(BG_COLOR.0[0]) * inv) / 255) as u8;
-        let g = ((u16::from(px.0[1]) * a + u16::from(BG_COLOR.0[1]) * inv) / 255) as u8;
-        let b = ((u16::from(px.0[2]) * a + u16::from(BG_COLOR.0[2]) * inv) / 255) as u8;
-        rgb.put_pixel(x, y, Rgb([r, g, b]));
+fn load_tile_rgb(
+    src_path: &Path,
+    sha256_opt: Option<&str>,
+    runtime_dir: &Path,
+    max_side: u32,
+    inspect_roi: Option<&CropRect>,
+) -> Result<RgbImage> {
+    if inspect_roi.is_none() && max_side <= THUMB_MAX_SIDE {
+        if let Some(sha) = sha256_opt {
+            if let Ok(thumb_path) = ensure_thumbnail_from_file(runtime_dir, sha, src_path) {
+                if let Ok(bytes) = fs::read(&thumb_path) {
+                    if let Ok(img) = image::load_from_memory(&bytes) {
+                        return resize_dynamic_to_rgb_fit(
+                            &img,
+                            max_side,
+                            BG_COLOR,
+                            ResizeQuality::Fast,
+                        );
+                    }
+                }
+            }
+        }
     }
-    Ok(rgb)
+
+    let bytes = fs::read(src_path).map_err(|err| {
+        UibeniError::Codec(format!("failed to read '{}': {err}", src_path.display()))
+    })?;
+    let img = image::load_from_memory(&bytes).map_err(|err| {
+        UibeniError::Codec(format!("failed to decode '{}': {err}", src_path.display()))
+    })?;
+    let mut tile = resize_dynamic_to_rgb_fit(&img, max_side, BG_COLOR, ResizeQuality::Fast)?;
+
+    if let Some(roi) = inspect_roi {
+        let (src_w, src_h) = img.dimensions();
+        let rx = ((roi.x * f64::from(src_w)).floor() as u32).min(src_w.saturating_sub(1));
+        let ry = ((roi.y * f64::from(src_h)).floor() as u32).min(src_h.saturating_sub(1));
+        let rw = ((roi.w * f64::from(src_w)).round() as u32).clamp(1, src_w.saturating_sub(rx));
+        let rh = ((roi.h * f64::from(src_h)).round() as u32).clamp(1, src_h.saturating_sub(ry));
+        let cropped_rgb = crop_imm(&img, rx, ry, rw, rh).to_image();
+        let cropped_dyn = image::DynamicImage::ImageRgba8(cropped_rgb);
+        let inset_max = ((tile.width().min(tile.height())) * 42 / 100).max(48);
+        let inset = resize_dynamic_to_rgb_fit(&cropped_dyn, inset_max, BG_COLOR, ResizeQuality::High)
+            .or_else(|_| resize_rgb_fast(&tile, inset_max, inset_max, ResizeQuality::Fast))?;
+        let bw = 2u32;
+        let box_w = inset.width() + bw * 2;
+        let box_h = inset.height() + bw * 2;
+        if tile.width() > box_w + 8 && tile.height() > box_h + 8 {
+            let ix = tile.width() - box_w - 6;
+            let iy = tile.height() - box_h - 6;
+            fill_rect(&mut tile, ix, iy, box_w, box_h, BORDER_LOUPE);
+            blit_rgb(&mut tile, &inset, ix + bw, iy + bw);
+        }
+    }
+
+    Ok(tile)
 }
 
 fn fill_rect(canvas: &mut RgbImage, x0: u32, y0: u32, w: u32, h: u32, color: Rgb<u8>) {
-    let max_x = (x0 + w).min(canvas.width());
-    let max_y = (y0 + h).min(canvas.height());
+    let cw = canvas.width();
+    let ch = canvas.height();
+    if x0 >= cw || y0 >= ch || w == 0 || h == 0 {
+        return;
+    }
+    let max_x = (x0 + w).min(cw);
+    let max_y = (y0 + h).min(ch);
+    let span_px = (max_x - x0) as usize;
+    let mut row_pattern = Vec::with_capacity(span_px * 3);
+    for _ in 0..span_px {
+        row_pattern.extend_from_slice(&color.0);
+    }
+    let stride = (cw as usize) * 3;
+    let raw = canvas.as_mut();
     for y in y0..max_y {
-        for x in x0..max_x {
-            canvas.put_pixel(x, y, color);
-        }
+        let start = (y as usize) * stride + (x0 as usize) * 3;
+        raw[start..start + row_pattern.len()].copy_from_slice(&row_pattern);
     }
 }
 
 fn blit_rgb(canvas: &mut RgbImage, src: &RgbImage, x0: u32, y0: u32) {
-    let max_x = (x0 + src.width()).min(canvas.width());
-    let max_y = (y0 + src.height()).min(canvas.height());
-    for y in y0..max_y {
-        for x in x0..max_x {
-            canvas.put_pixel(x, y, *src.get_pixel(x - x0, y - y0));
-        }
+    let cw = canvas.width();
+    let ch = canvas.height();
+    let sw = src.width();
+    let sh = src.height();
+    if x0 >= cw || y0 >= ch || sw == 0 || sh == 0 {
+        return;
+    }
+    let copy_w = sw.min(cw - x0) as usize;
+    let copy_h = sh.min(ch - y0) as usize;
+    let dst_stride = (cw as usize) * 3;
+    let src_stride = (sw as usize) * 3;
+    let row_bytes = copy_w * 3;
+    let dst_raw = canvas.as_mut();
+    let src_raw = src.as_raw();
+    for y in 0..copy_h {
+        let d_start = ((y0 as usize) + y) * dst_stride + (x0 as usize) * 3;
+        let s_start = y * src_stride;
+        dst_raw[d_start..d_start + row_bytes]
+            .copy_from_slice(&src_raw[s_start..s_start + row_bytes]);
     }
 }
 
@@ -656,6 +932,7 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         ':' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000],
         '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00100, 0b00100],
         '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
+        '?' => [0b01110, 0b10001, 0b00001, 0b00110, 0b00100, 0b00000, 0b00100],
         '[' => [0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110],
         ']' => [0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110],
         '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
