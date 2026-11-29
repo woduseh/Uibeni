@@ -24,10 +24,12 @@ const BG_COLOR: Rgb<u8> = Rgb([20, 23, 31]);
 const ROW_HEADER_BG: Rgb<u8> = Rgb([30, 41, 59]);
 const BORDER_REF: Rgb<u8> = Rgb([245, 158, 11]);
 const BORDER_SELECTED: Rgb<u8> = Rgb([34, 197, 94]);
+const BORDER_INGEST: Rgb<u8> = Rgb([56, 189, 248]);
 const BORDER_NORMAL: Rgb<u8> = Rgb([51, 65, 85]);
 const PILL_BG: Rgb<u8> = Rgb([15, 23, 42]);
 const PILL_REF_BG: Rgb<u8> = Rgb([180, 83, 9]);
 const PILL_SEL_BG: Rgb<u8> = Rgb([21, 128, 61]);
+const PILL_INGEST_BG: Rgb<u8> = Rgb([12, 74, 110]);
 const TEXT_WHITE: Rgb<u8> = Rgb([248, 250, 252]);
 const TEXT_MUTED: Rgb<u8> = Rgb([148, 163, 184]);
 
@@ -168,20 +170,37 @@ fn prepare_slot_row(
         let badge = format!("#{}", idx + 1);
         let full_path = store.runtime_dir().join(&cand.file_rel_path);
         let img = load_resized_rgb(&full_path, max_side)?;
+        let is_ingested = cand.backend.eq_ignore_ascii_case("nanobanana")
+            || cand
+                .meta
+                .get("source_kind")
+                .and_then(|v| v.as_str())
+                == Some("ingest");
+        let base_label = if is_ingested {
+            format!("{badge} NB")
+        } else {
+            badge.clone()
+        };
         let (selected_state, border, pill_bg, label) = match &selection.state {
             SelectionState::Locked { candidate_id } if candidate_id == &cand.id => (
                 "locked".to_string(),
                 BORDER_SELECTED,
                 PILL_SEL_BG,
-                format!("{badge} LOCKED"),
+                format!("{base_label} LOCKED"),
             ),
             SelectionState::Staged { candidate_id } if candidate_id == &cand.id => (
                 "staged".to_string(),
                 BORDER_SELECTED,
                 PILL_SEL_BG,
-                format!("{badge} STAGED"),
+                format!("{base_label} STAGED"),
             ),
-            _ => ("none".to_string(), BORDER_NORMAL, PILL_BG, badge.clone()),
+            _ if is_ingested => (
+                "none".to_string(),
+                BORDER_INGEST,
+                PILL_INGEST_BG,
+                base_label,
+            ),
+            _ => ("none".to_string(), BORDER_NORMAL, PILL_BG, base_label),
         };
 
         tiles.push(SheetTile {

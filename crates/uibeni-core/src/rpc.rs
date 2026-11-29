@@ -29,7 +29,7 @@ pub enum RpcRequest {
     },
     Env(EnvRequest),
     Batch(BatchRequest),
-    Review(ReviewRequest),
+    Review(Box<ReviewRequest>),
     Export(ExportRequest),
     Danbooru(DanbooruRequest),
     StagePick {

@@ -4,6 +4,7 @@ use crate::{
     danbooru::{search_tags, validate_tags},
     error::{Result, UibeniError},
     export::{export_workspace, ExportOptions, ExportReport},
+    ingest::{ingest_candidates, prepare_edit, IngestItem, PrepareEditRequest},
     manifest::{load_manifest, SelectionState, SlotRole},
     novelai::NovelAiClient,
     planner::{resolve_slot_plan, SlotPlanSummary},
@@ -113,6 +114,30 @@ pub struct ReviewRequest {
     pub rejects: Option<BTreeMap<String, Vec<String>>>,
     #[serde(default)]
     pub reroll_slots: Option<Vec<String>>,
+    #[serde(default)]
+    pub stage_dir: Option<String>,
+    #[serde(default)]
+    pub image_path: Option<String>,
+    #[serde(default)]
+    pub parent_candidate_id: Option<String>,
+    #[serde(default)]
+    pub ref_slot_id: Option<String>,
+    #[serde(default)]
+    pub instruction: Option<String>,
+    #[serde(default)]
+    pub backend: Option<String>,
+    #[serde(default)]
+    pub match_anchor_canvas: Option<bool>,
+    #[serde(default)]
+    pub feather_region: Option<CropRect>,
+    #[serde(default)]
+    pub feather_ratio: Option<f32>,
+    #[serde(default)]
+    pub auto_stage: Option<bool>,
+    #[serde(default)]
+    pub allow_multi_hop: Option<bool>,
+    #[serde(default)]
+    pub ingests: Option<Vec<IngestItem>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -766,6 +791,51 @@ pub fn handle_review(
             Ok(serde_json::to_value(report)?)
         }
         "decide" => handle_review_decide(ws, req, runtime, launcher),
+        "prepare_edit" => {
+            let prep = prepare_edit(
+                ws,
+                &PrepareEditRequest {
+                    slot_id: req.slot_id.clone(),
+                    slot_ids: req.slot_ids.clone(),
+                    candidate_id: req.candidate_id.clone(),
+                    stage_dir: req.stage_dir.clone(),
+                },
+            )?;
+            Ok(serde_json::to_value(prep)?)
+        }
+        "ingest" => {
+            let items = if let Some(ref list) = req.ingests {
+                list.clone()
+            } else {
+                let slot_id = req.slot_id.clone().ok_or_else(|| {
+                    UibeniError::Manifest(
+                        "ingest requires 'ingests' array or single 'slot_id' + 'image_path'"
+                            .to_string(),
+                    )
+                })?;
+                let image_path = req.image_path.clone().ok_or_else(|| {
+                    UibeniError::Manifest("ingest requires 'image_path'".to_string())
+                })?;
+                vec![IngestItem {
+                    slot_id,
+                    image_path,
+                    parent_candidate_id: req.parent_candidate_id.clone(),
+                    ref_slot_id: req.ref_slot_id.clone(),
+                    instruction: req.instruction.clone(),
+                    backend: req.backend.clone(),
+                    match_anchor_canvas: req.match_anchor_canvas,
+                    feather_region: req.feather_region.clone(),
+                    feather_ratio: req.feather_ratio,
+                    auto_stage: req.auto_stage,
+                    allow_multi_hop: req.allow_multi_hop,
+                }]
+            };
+            let (mut report, should_start) = ingest_candidates(ws, &items)?;
+            if should_start {
+                report.worker_started = launch_worker(ws, runtime, launcher)?;
+            }
+            Ok(serde_json::to_value(report)?)
+        }
         "stage_pick" => {
             let slot_id = req.slot_id.as_deref().ok_or_else(|| {
                 UibeniError::Manifest("stage_pick requires 'slot_id'".to_string())
@@ -840,7 +910,7 @@ pub fn handle_review(
             batch_enqueue(ws, &batch_req, runtime, launcher)
         }
         other => Err(UibeniError::Manifest(format!(
-            "unsupported uibeni_review action '{other}' (expected summary|contact_sheet|stage_pick|reject|reroll|decide)"
+            "unsupported uibeni_review action '{other}' (expected summary|contact_sheet|stage_pick|reject|reroll|decide|prepare_edit|ingest)"
         ))),
     }
 }

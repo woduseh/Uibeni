@@ -9,6 +9,7 @@ use std::{
 };
 use uibeni_core::{
     config::{clear_novelai_token, resolve_novelai_token, set_novelai_token, RuntimeConfig},
+    ingest::{ingest_candidates, IngestItem},
     init_workspace_with_options,
     service::{handle_plan, resolve_candidate_id_or_badge, PlanRequest, WorkerLauncher},
     store::{AtelierStore, CropRect},
@@ -71,6 +72,29 @@ enum Command {
     Unlock {
         dir: PathBuf,
         slot_id: String,
+    },
+    Ingest {
+        dir: PathBuf,
+        slot_id: String,
+        image_path: PathBuf,
+        #[arg(long)]
+        parent: Option<String>,
+        #[arg(long)]
+        ref_slot: Option<String>,
+        #[arg(long)]
+        instruction: Option<String>,
+        #[arg(long, default_value = "nanobanana")]
+        backend: String,
+        #[arg(long)]
+        no_match_canvas: bool,
+        #[arg(long)]
+        feather: Option<String>,
+        #[arg(long)]
+        feather_ratio: Option<f32>,
+        #[arg(long)]
+        stage: bool,
+        #[arg(long)]
+        allow_multi_hop: bool,
     },
 }
 
@@ -300,6 +324,45 @@ fn run(cli: Cli) -> Result<(), String> {
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({ "selection": selection }))
                     .unwrap_or_default()
+            );
+            Ok(())
+        }
+        Command::Ingest {
+            dir,
+            slot_id,
+            image_path,
+            parent,
+            ref_slot,
+            instruction,
+            backend,
+            no_match_canvas,
+            feather,
+            feather_ratio,
+            stage,
+            allow_multi_hop,
+        } => {
+            let feather_region = feather.as_deref().map(parse_crop_arg).transpose()?;
+            let item = IngestItem {
+                slot_id,
+                image_path: image_path.to_string_lossy().to_string(),
+                parent_candidate_id: parent,
+                ref_slot_id: ref_slot,
+                instruction,
+                backend: Some(backend),
+                match_anchor_canvas: Some(!no_match_canvas),
+                feather_region,
+                feather_ratio,
+                auto_stage: Some(stage),
+                allow_multi_hop: Some(allow_multi_hop),
+            };
+            let (mut report, should_start) =
+                ingest_candidates(&dir, &[item]).map_err(|e| e.to_string())?;
+            if should_start {
+                report.worker_started = ensure_worker_spawned(&dir).map_err(|e| e.to_string())?;
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).unwrap_or_default()
             );
             Ok(())
         }

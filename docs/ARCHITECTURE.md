@@ -221,7 +221,7 @@ submitting ──▶ running (ComfyUI prompt_id 수신 / NAI 응답 대기)
 | `uibeni_env` | 백엔드 상태·계정·설치 모델 점검 | `action`: `status` \| `inspect_comfyui`, `node_classes?` → NAI 등급·잔여 Anlas·V5 게이지, ComfyUI VRAM·체크포인트·UNet·텍스트 인코더·LoRA·업스케일러(V1/V3 스키마)·요청 노드 스키마 |
 | `uibeni_plan` | 매니페스트 검증·슬롯 전개·비용 추정 | `workspace_dir`, `profile?`, `slot_filter?` → 슬롯 목록, 앵커 DAG 차수, 미완성 슬롯 수, 예상 유료 Anlas |
 | `uibeni_batch` | 배치 큐 실행·제어·불확실 복구 | `workspace_dir`, `action`: `enqueue` \| `status` \| `pause` \| `resume` \| `cancel` \| `recover`, `profile?`, `slot_ids?`, `samples_per_slot?`, `max_anlas?`(기본 `0`), `max_images?`, `wait_ms?`(소량 샘플 즉시 대기) |
-| `uibeni_review` | 후보 조회·메가 시트 합성·일괄 판정(`decide`) | `workspace_dir`, `action`: `summary` \| `contact_sheet`(단건/다중 메가 시트) \| `decide`(`picks`·`crops`·`rejects`·`reroll_slots` 일괄 처리) \| `stage_pick` \| `reject` \| `reroll` (`locked` 슬롯 보호) |
+| `uibeni_review` | 후보 조회·메가 시트 합성·일괄 판정(`decide`)·외부 보정 편입(`ingest`) | `workspace_dir`, `action`: `summary` \| `contact_sheet`(단건/다중 메가 시트) \| `decide`(`picks`·`crops`·`rejects`·`reroll_slots` 일괄 처리) \| `prepare_edit`(앵커/대상 스테이징) \| `ingest`(외부·나노바나나 보정본 편입·1-hop 계보 가드·`Region Feather Lock` 영역 페더링 합성) \| `stage_pick` \| `reject` \| `reroll` (`locked` 슬롯 보호) |
 | `uibeni_export` | 후처리 WebP 배포 + 봇 카탈로그 반환 | `workspace_dir`, `include_staged?`, `dry_run?` → 크롭·리사이즈·메타 제거·WebP 배포 결과 + `axes_summary`·`uifumi_lorebook_block` 포함 슬롯 카탈로그 |
 | `danbooru_tag` | 오프라인 Danbooru 태그 검색·검증 | `action`: `search` \| `validate`, `query?`, `tags?`, `category?`, `limit?` |
 

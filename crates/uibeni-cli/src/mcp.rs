@@ -162,8 +162,8 @@ pub fn dispatch_tool(
 }
 
 pub fn tool_definitions() -> Value {
-    json!([
-        {
+    Value::Array(vec![
+        json!({
             "name": "uibeni_env",
             "description": "NovelAI 구독 등급·잔여 Anlas·V5 게이지와 ComfyUI 연결 상태·설치 모델·LoRA·노드 스키마를 점검합니다.",
             "inputSchema": {
@@ -179,8 +179,8 @@ pub fn tool_definitions() -> Value {
                 },
                 "required": ["action"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "uibeni_plan",
             "description": "uibeni.yaml 매니페스트 정적 검증, 다중 규칙 슬롯 전개, @winner 앵커 DAG 차수, 선별 현황 및 예상 유료 Anlas를 계산합니다.",
             "inputSchema": {
@@ -192,8 +192,8 @@ pub fn tool_definitions() -> Value {
                 },
                 "required": ["workspace_dir"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "uibeni_batch",
             "description": "슬롯 배치 생성을 큐에 등록·제어·복구합니다. max_anlas 기본값은 0, samples_per_slot 기본값은 1, max_images 기본값은 64이며 wait_ms로 소량 샘플을 즉시 대기할 수 있습니다.",
             "inputSchema": {
@@ -212,15 +212,15 @@ pub fn tool_definitions() -> Value {
                 },
                 "required": ["workspace_dir", "action"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "uibeni_review",
-            "description": "슬롯별 후보 현황 조회, 단건/다중 슬롯 메가 컨택트 시트 WebP 합성, 일괄 판정(decide: 가승인·크롭·폐기·리롤 1회 호출 처리)을 수행합니다(locked 슬롯 보호).",
+            "description": "슬롯별 후보 현황 조회, 단건/다중 슬롯 메가 컨택트 시트 WebP 합성, 일괄 판정(decide), 외부/나노바나나 편집 준비(prepare_edit) 및 후보 편입(ingest·Region Feather Lock 포함)을 수행합니다(locked 슬롯 보호).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "workspace_dir": { "type": "string" },
-                    "action": { "type": "string", "enum": ["summary", "contact_sheet", "stage_pick", "reject", "reroll", "decide"] },
+                    "action": { "type": "string", "enum": ["summary", "contact_sheet", "stage_pick", "reject", "reroll", "decide", "prepare_edit", "ingest"] },
                     "slot_id": { "type": "string", "description": "단일 슬롯 ID (contact_sheet에서 생략 시 메가 시트 모드)" },
                     "slot_ids": { "type": "array", "items": { "type": "string" }, "description": "메가 컨택트 시트 대상 슬롯 목록" },
                     "slot_filter": { "type": "string", "description": "메가 컨택트 시트 대상 슬롯 부분 문자열 필터" },
@@ -260,12 +260,68 @@ pub fn tool_definitions() -> Value {
                         "type": "array",
                         "items": { "type": "string" },
                         "description": "decide 전용: 일괄 리롤할 슬롯 ID 목록"
+                    },
+                    "stage_dir": {
+                        "type": "string",
+                        "description": "prepare_edit 전용: 기준 앵커/대상 후보 PNG를 복사 스테이징할 디렉터리 경로"
+                    },
+                    "image_path": {
+                        "type": "string",
+                        "description": "ingest 단건 전용: 편입할 외부/나노바나나 편집 이미지 절대 경로"
+                    },
+                    "parent_candidate_id": {
+                        "type": "string",
+                        "description": "ingest 전용: 원본 부모 후보 ID 또는 #배지(1-hop 계보 검사)"
+                    },
+                    "ref_slot_id": {
+                        "type": "string",
+                        "description": "ingest 전용: 캔버스 정렬/페더링 기준 앵커 슬롯 ID 오버라이드"
+                    },
+                    "instruction": {
+                        "type": "string",
+                        "description": "ingest 전용: 편집 지시문 메타데이터"
+                    },
+                    "backend": {
+                        "type": "string",
+                        "description": "ingest 전용: 후보 출처 라벨(기본 nanobanana)"
+                    },
+                    "match_anchor_canvas": {
+                        "type": "boolean",
+                        "description": "ingest 전용: 기준 앵커/부모 해상도에 비율 보존 커버 리사이즈(기본 true)"
+                    },
+                    "feather_region": {
+                        "type": "object",
+                        "properties": {
+                            "x": { "type": "number" },
+                            "y": { "type": "number" },
+                            "w": { "type": "number" },
+                            "h": { "type": "number" }
+                        },
+                        "required": ["x", "y", "w", "h"],
+                        "description": "ingest 전용: Region Feather Lock 정규화 영역(0..1). 지정 시 외부 픽셀을 원본 100%로 잠그고 내부만 미세 정렬+코사인 페더링 합성"
+                    },
+                    "feather_ratio": {
+                        "type": "number",
+                        "description": "ingest 전용: 페더링 경계 비율(기본 0.12, 0.02..0.45)"
+                    },
+                    "auto_stage": {
+                        "type": "boolean",
+                        "description": "ingest 전용: 편입 직후 가승인 여부(기본 false, locked 슬롯은 차단)"
+                    },
+                    "allow_multi_hop": {
+                        "type": "boolean",
+                        "description": "ingest 전용: 이미 편집된 후보(hop>=1)의 재편입 허용 여부(기본 false)"
+                    },
+                    "ingests": {
+                        "type": "array",
+                        "items": { "type": "object" },
+                        "description": "ingest 일괄 전용: {slot_id, image_path, parent_candidate_id?, instruction?, feather_region?, auto_stage?, ...} 배열"
                     }
                 },
                 "required": ["workspace_dir", "action"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "uibeni_export",
             "description": "확정 슬롯을 크롭·리사이즈·메타데이터 제거·손실/무손실 WebP(또는 PNG)로 인코딩해 연결된 uifumi 봇 assets/로 배포하고 슬롯 카탈로그를 반환합니다.",
             "inputSchema": {
@@ -278,8 +334,8 @@ pub fn tool_definitions() -> Value {
                 },
                 "required": ["workspace_dir"]
             }
-        },
-        {
+        }),
+        json!({
             "name": "danbooru_tag",
             "description": "내장 Danbooru 태그 사전으로 태그를 검색하거나 일괄 유효성을 검증합니다.",
             "inputSchema": {
@@ -293,7 +349,7 @@ pub fn tool_definitions() -> Value {
                 },
                 "required": ["action"]
             }
-        }
+        }),
     ])
 }
 
