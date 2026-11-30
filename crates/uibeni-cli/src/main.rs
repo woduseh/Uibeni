@@ -11,6 +11,7 @@ use std::{
 };
 use uibeni_core::{
     config::{clear_novelai_token, resolve_novelai_token, set_novelai_token, RuntimeConfig},
+    export::{export_workspace, ExportOptions},
     ingest::{ingest_candidates, IngestItem},
     init_workspace_with_options,
     service::{
@@ -68,11 +69,31 @@ enum Command {
         /// 호출할 도구 이름 (uibeni_env | uibeni_plan | uibeni_batch | uibeni_review | uibeni_export | danbooru_tag)
         tool: String,
         /// JSON 인자 문자열 ('-' 지정 시 stdin에서 읽기)
-        #[arg(long)]
+        #[arg(long, visible_alias = "json")]
         args: Option<String>,
         /// JSON 인자 파일 경로
         #[arg(long)]
         args_file: Option<PathBuf>,
+    },
+    /// 잠긴(locked) 에셋과 우이모리 외형 프로필(illustration-profiles.json)을 대상 봇 폴더로 배포합니다.
+    Export {
+        /// 에셋 공방 폴더 경로
+        dir: PathBuf,
+        /// 가승인(staged) 슬롯도 함께 배포
+        #[arg(long)]
+        include_staged: bool,
+        /// 파일 쓰기 없이 배포 리포트만 확인
+        #[arg(long)]
+        dry_run: bool,
+        /// 변경 감지를 무시하고 전체 재인코딩
+        #[arg(long)]
+        force: bool,
+        /// 매니페스트에서 제거된 과거 배포 에셋 정리
+        #[arg(long)]
+        prune_orphans: bool,
+        /// 특정 슬롯 ID만 선택 배포 (반복 지정 가능)
+        #[arg(long = "slot")]
+        slot_ids: Vec<String>,
     },
     /// 단일 Lease 워커로 대기 중인 배치 큐를 끝까지 처리한 뒤 종료합니다.
     Worker {
@@ -282,6 +303,31 @@ fn run(cli: Cli) -> Result<(), String> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Command::Export {
+            dir,
+            include_staged,
+            dry_run,
+            force,
+            prune_orphans,
+            slot_ids,
+        } => {
+            let report = export_workspace(
+                &dir,
+                &ExportOptions {
+                    include_staged,
+                    dry_run,
+                    slot_ids: (!slot_ids.is_empty()).then_some(slot_ids),
+                    force,
+                    prune_orphans,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
             );
             Ok(())
         }

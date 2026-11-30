@@ -323,6 +323,19 @@ pub fn handle_plan_with_runtime(
         None => BTreeMap::new(),
     };
 
+    let all_planned_stems: BTreeSet<String> = plan
+        .slots
+        .iter()
+        .filter(|s| s.role != SlotRole::Reference)
+        .filter_map(|s| {
+            Path::new(&s.output_rel_path)
+                .file_stem()
+                .and_then(|stem| stem.to_str())
+                .map(ToString::to_string)
+                .or_else(|| Some(s.id.clone()))
+        })
+        .collect();
+
     if let Some(ref filter) = req.slot_filter {
         let needle = filter.trim().to_ascii_lowercase();
         if !needle.is_empty() {
@@ -339,6 +352,28 @@ pub fn handle_plan_with_runtime(
     let mut preflight_issues: Vec<PreflightIssue> = Vec::new();
     let mut checked_static_refs: BTreeSet<String> = BTreeSet::new();
     let mut comfy_workflows_to_check: BTreeSet<String> = BTreeSet::new();
+
+    if req.preflight {
+        for ch in &manifest.characters {
+            if let Some(ref raw_ref) = ch.reference_image_id {
+                let ref_id = raw_ref.trim();
+                if !ref_id.is_empty()
+                    && !ref_id.starts_with("image-")
+                    && !all_planned_stems.contains(ref_id)
+                {
+                    preflight_issues.push(PreflightIssue {
+                        severity: "warning".to_string(),
+                        code: "CHARACTER_REF_IMAGE_UNMATCHED".to_string(),
+                        target: format!("characters.{}.reference_image_id", ch.id),
+                        message: format!(
+                            "character '{}' reference_image_id '{}' does not match any planned export asset stem",
+                            ch.id, ref_id
+                        ),
+                    });
+                }
+            }
+        }
+    }
 
     for slot in &mut plan.slots {
         if let Some(sel) = selections.get(&slot.id) {

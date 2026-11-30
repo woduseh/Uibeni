@@ -425,6 +425,15 @@ fn validate_characters(manifest: &StudioManifest) -> Result<()> {
                 outfit_ids.len()
             )));
         }
+        if let Some(ref active) = ch.active_outfit {
+            let trimmed = active.trim();
+            if !trimmed.is_empty() && !outfit_ids.is_empty() && !outfit_ids.contains(trimmed) {
+                return Err(UibeniError::Manifest(format!(
+                    "character '{}' active_outfit '{}' does not match any declared outfit",
+                    ch.id, trimmed
+                )));
+            }
+        }
     }
     Ok(())
 }
@@ -532,5 +541,24 @@ characters:
         let pos = nai.characters[0].position.as_ref().unwrap();
         assert_eq!(pos.x, 0.5);
         assert_eq!(pos.y, 0.5);
+    }
+
+    #[test]
+    fn rejects_unknown_active_outfit_on_character() {
+        let bad_yaml = r#"
+version: 1
+name: bad-active-outfit
+characters:
+  - id: temaia
+    name: "테마이아"
+    gender: girl
+    appearance: "platinum-blonde hair, amber eyes"
+    active_outfit: TypoOutfit
+    outfits:
+      - id: SaintessGown
+        top: "ivory halter gown"
+"#;
+        let err = parse_manifest(bad_yaml).unwrap_err().to_string();
+        assert!(err.contains("active_outfit 'TypoOutfit'"), "err={err}");
     }
 }
