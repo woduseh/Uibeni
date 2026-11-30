@@ -4469,7 +4469,7 @@ checksum = "b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20"
 
 [[package]]
 name = "uibeni-app"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "notify",
  "rfd",
@@ -4482,7 +4482,7 @@ dependencies = [
 
 [[package]]
 name = "uibeni-cli"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "clap",
@@ -4494,7 +4494,7 @@ dependencies = [
 
 [[package]]
 name = "uibeni-core"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "base64 0.23.1",
  "fast_image_resize",
