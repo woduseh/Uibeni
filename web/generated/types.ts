@@ -1,0 +1,42 @@
+// Auto-generated from uibeni-core via ts-rs. Run `UIBENI_UPDATE_TS=1 cargo test -p uibeni-core ts_bindings` to regenerate.
+
+export type SlotRole = "inline" | "icon" | "reference";
+
+export type SelectionState = { "state": "empty" } | { "state": "staged", candidate_id: string, } | { "state": "locked", candidate_id: string, };
+
+export type JobStatus = "queued" | "waiting_anchor" | "submitting" | "running" | "completed" | "failed" | "cancelled" | "uncertain";
+
+export type CropRect = { x: number, y: number, w: number, h: number, };
+
+export type JobParamsOverride = { scale?: number | null, cfg?: number | null, denoise?: number | null, strength?: number | null, };
+
+export type QueueCounts = { queued: number, waiting_anchor: number, submitting: number, running: number, completed: number, failed: number, cancelled: number, uncertain: number, };
+
+export type WorkerLeaseInfo = { worker_id: string, pid: number, started_at: number, heartbeat_at: number, expires_at: number, active: boolean, event_port?: number | null, };
+
+export type LiveProgressInfo = { job_id: string, slot_id: string, backend: string, node: string | null, step: number, max_steps: number, updated_at: number, };
+
+export type LivePreviewEvent = { job_id: string, slot_id: string, backend: string, step: number, max_steps: number, mime: string, data_b64: string, updated_at: number, };
+
+export type JobRecord = { id: string, batch_id: string, slot_id: string, profile_path: string, backend: string, sample_index: number, seed: number, status: JobStatus, depends_on: Array<string>, estimated_anlas: number, batch_size: number, stage: string, parent_candidate_id?: string | null, params_override?: JobParamsOverride | null, remote_job_id: string | null, candidate_id: string | null, error_code: string | null, error_message: string | null, diagnostic: unknown | null, created_at: number, updated_at: number, };
+
+export type StudioCandidateView = { id: string, badge: string, sha256: string, abs_path: string, thumb_path?: string | null, width: number, height: number, seed: number, backend: string, rejected: boolean, stage: string, generation_hop: number, parent_candidate_id?: string | null, quality_hints?: Array<string>, recipe?: Record<string, unknown> | null, created_at: number, };
+
+export type StudioSlotView = { id: string, role: SlotRole, profile: string | null, output_rel_path: string, axis_values?: { [key in string]: string }, depends_on: Array<string>, depth: number, is_anchor: boolean, estimated_anlas: number, selection: SelectionState, crop: CropRect | null, has_uncertain_job: boolean, active_job_status: JobStatus | null, ref_image_path: string | null, ref_label: string | null, rejected_count: number, candidates: Array<StudioCandidateView>, };
+
+export type StudioQueueSummary = { paused: boolean, lease: WorkerLeaseInfo | null, live_progress?: LiveProgressInfo | null, counts: QueueCounts, recent_jobs: Array<JobRecord>, };
+
+export type StudioSnapshot = { workspace_dir: string, workspace_name: string, default_profile: string | null, target_bot_dir: string | null, studio_rev: number, axes?: { [key in string]: Array<string> }, total_slots: number, anchor_slots: number, empty_slots: number, staged_slots: number, locked_slots: number, uncertain_slots: number, estimated_anlas_total: number, queue: StudioQueueSummary, slots: Array<StudioSlotView>, };
+
+export type ExportedAssetItem = { slot_id: string, role: SlotRole, selection_state: string, candidate_id: string, output_rel_path: string, asset_stem: string, format: string, width: number, height: number, bytes: number, status: string, };
+
+export type CatalogInlineAsset = { slot_id: string, asset_stem: string, output_rel_path: string, img_tag: string, axis_values?: { [key in string]: string }, vars: { [key in string]: string }, };
+
+export type SlotCatalog = { workspace_name: string, inline_assets: Array<CatalogInlineAsset>, icon_asset: string | null, missing_slots: Array<string>, axes_summary: { [key in string]: Array<string> }, uifumi_lorebook_block: string, };
+
+export type ExportReport = { dry_run: boolean, include_staged: boolean, target_bot_dir: string, exported_count: number, unchanged_count: number, skipped_empty_count: number, skipped_staged_count: number, orphaned_outputs?: Array<string>, pruned_orphans?: Array<string>, items: Array<ExportedAssetItem>, catalog: SlotCatalog, };
+
+export type GcReport = { dry_run: boolean, removed_rejected_files: number, removed_orphan_thumbs: number, removed_temp_sheets: number, freed_bytes: number, };
+
+export type PreflightIssue = { severity: string, code: string, target: string, message: string, };
+

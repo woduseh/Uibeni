@@ -1,4 +1,9 @@
-import type { StudioSnapshot } from './types';
+import type {
+  LivePreviewEvent,
+  PreflightIssue,
+  StudioCandidateView,
+  StudioSnapshot,
+} from './types';
 
 interface PortraitSpec {
   bgTop: string;
@@ -12,7 +17,7 @@ interface PortraitSpec {
   tilt: number;
 }
 
-function portraitDataUrl(spec: PortraitSpec): string {
+export function portraitDataUrl(spec: PortraitSpec): string {
   const browLeft =
     spec.brows === 'angry'
       ? 'M126 174 L162 186'
@@ -99,6 +104,81 @@ const SCHOOL_REF = portraitDataUrl({
   tilt: -1,
 });
 
+const SCHOOL_ANGRY_PREVIEW_SVG = `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 450" width="360" height="450">
+  <rect width="360" height="450" fill="#181c26"/>
+  <ellipse cx="180" cy="210" rx="74" ry="86" fill="#46384d" opacity="0.7"/>
+  <ellipse cx="180" cy="208" rx="58" ry="68" fill="#d9c0bc" opacity="0.82"/>
+  <path d="M90 340 C110 306 142 296 180 296 C218 296 250 306 270 340 L290 450 L70 450 Z" fill="#2f3d59" opacity="0.85"/>
+  <path d="M128 176 L162 188" stroke="#362833" stroke-width="4" stroke-linecap="round"/>
+  <path d="M198 188 L232 176" stroke="#362833" stroke-width="4" stroke-linecap="round"/>
+  <path d="M164 256 Q180 245 196 256" stroke="#7d4350" stroke-width="3.6" fill="none"/>
+</svg>`;
+
+export function createDemoLivePreview(): LivePreviewEvent {
+  return {
+    job_id: 'job_demo_running_1',
+    slot_id: 'Hinano_School_angry',
+    backend: 'comfyui',
+    step: 14,
+    max_steps: 28,
+    mime: 'image/svg+xml',
+    data_b64: btoa(SCHOOL_ANGRY_PREVIEW_SVG),
+    updated_at: Date.now(),
+  };
+}
+
+export function createDemoRejectedMap(): Record<string, StudioCandidateView[]> {
+  const now = Date.now();
+  return {
+    Hinano_Home_smile: [
+      {
+        id: 'cand_home_smile_old',
+        badge: 'X1',
+        sha256: 'demo_sha_home_smile_old',
+        abs_path: portraitDataUrl({
+          bgTop: '#261e22',
+          bgBottom: '#141114',
+          outfit: '#cfc2b6',
+          accent: '#e0435b',
+          hair: '#3a2d3d',
+          blush: 0.14,
+          mouth: 'neutral',
+          brows: 'neutral',
+          tilt: 1,
+        }),
+        width: 832,
+        height: 1216,
+        seed: 551099,
+        backend: 'novelai',
+        rejected: true,
+        stage: 'draft',
+        generation_hop: 0,
+        parent_candidate_id: null,
+        quality_hints: ['SAME?'],
+        recipe: {
+          model: 'nai-diffusion-4-5-full',
+          prompt: '1girl, solo, hinano, loungewear, gentle smile',
+          steps: 28,
+          scale: 5.0,
+          seed: 551099,
+        },
+        created_at: now - 450_000,
+      },
+    ],
+  };
+}
+
+export function createDemoPreflightIssues(): PreflightIssue[] {
+  return [
+    {
+      severity: 'warning',
+      code: 'COMFYUI_ASSET_MISSING',
+      target: 'workflows/emotion.json#120.inputs.lora_name',
+      message: "LoraLoaderModelOnly.lora_name = 'hinano_v2.safetensors' 미설치 (데모 예시)",
+    },
+  ];
+}
+
 export function createDemoSnapshot(): StudioSnapshot {
   const now = Date.now();
   return {
@@ -106,6 +186,7 @@ export function createDemoSnapshot(): StudioSnapshot {
     workspace_name: 'fujimiya-hinano',
     default_profile: 'profiles/nai-v45-ref.yaml',
     target_bot_dir: '../works/bots/fujimiya-hinano',
+    studio_rev: 12,
     axes: {
       outfit: ['Home', 'School'],
       emotion: ['default', 'smile', 'angry', 'embarrassed'],
@@ -119,18 +200,58 @@ export function createDemoSnapshot(): StudioSnapshot {
     estimated_anlas_total: 15,
     queue: {
       paused: false,
-      lease: null,
+      lease: {
+        worker_id: 'demo-worker-1',
+        pid: 14208,
+        started_at: now - 90_000,
+        heartbeat_at: now - 1_200,
+        expires_at: now + 13_800,
+        active: true,
+        event_port: 51822,
+      },
+      live_progress: {
+        job_id: 'job_demo_running_1',
+        slot_id: 'Hinano_School_angry',
+        backend: 'comfyui',
+        node: 'KSampler',
+        step: 14,
+        max_steps: 28,
+        updated_at: now - 800,
+      },
       counts: {
         queued: 0,
         waiting_anchor: 1,
         submitting: 0,
-        running: 0,
+        running: 1,
         completed: 16,
         failed: 1,
         cancelled: 0,
         uncertain: 1,
       },
       recent_jobs: [
+        {
+          id: 'job_demo_running_1',
+          batch_id: 'batch_demo_2',
+          slot_id: 'Hinano_School_angry',
+          profile_path: 'profiles/comfy-emotion.yaml',
+          backend: 'comfyui',
+          sample_index: 1,
+          seed: 912345,
+          status: 'running',
+          depends_on: ['Hinano_School_default'],
+          estimated_anlas: 0,
+          batch_size: 1,
+          stage: 'final',
+          parent_candidate_id: null,
+          params_override: null,
+          remote_job_id: 'pid-209',
+          candidate_id: null,
+          error_code: null,
+          error_message: null,
+          diagnostic: null,
+          created_at: now - 25_000,
+          updated_at: now - 800,
+        },
         {
           id: 'job_demo_uncertain',
           batch_id: 'batch_demo_1',
@@ -142,10 +263,15 @@ export function createDemoSnapshot(): StudioSnapshot {
           status: 'uncertain',
           depends_on: ['Hinano_Home_default'],
           estimated_anlas: 5,
+          batch_size: 1,
+          stage: 'final',
+          parent_candidate_id: null,
+          params_override: null,
           remote_job_id: null,
           candidate_id: null,
           error_code: 'NOVELAI_RESULT_UNCERTAIN',
           error_message: 'HTTP 502 응답 유실로 자동 재제출을 차단했습니다.',
+          diagnostic: null,
           created_at: now - 120_000,
           updated_at: now - 90_000,
         },
@@ -160,10 +286,15 @@ export function createDemoSnapshot(): StudioSnapshot {
           status: 'completed',
           depends_on: ['Hinano_School_default'],
           estimated_anlas: 0,
+          batch_size: 2,
+          stage: 'refine',
+          parent_candidate_id: 'cand_school_smile_1',
+          params_override: { cfg: 5.5, denoise: 0.45 },
           remote_job_id: 'pid-104',
-          candidate_id: 'cand_school_smile_1',
+          candidate_id: 'cand_school_smile_2',
           error_code: null,
           error_message: null,
+          diagnostic: null,
           created_at: now - 210_000,
           updated_at: now - 190_000,
         },
@@ -178,10 +309,15 @@ export function createDemoSnapshot(): StudioSnapshot {
           status: 'failed',
           depends_on: ['Hinano_School_default'],
           estimated_anlas: 0,
+          batch_size: 1,
+          stage: 'final',
+          parent_candidate_id: null,
+          params_override: null,
           remote_job_id: null,
           candidate_id: null,
           error_code: 'COMFYUI_PROMPT_REJECTED',
           error_message: 'node 120 (LoraLoaderModelOnly): lora file not found',
+          diagnostic: null,
           created_at: now - 420_000,
           updated_at: now - 415_000,
         },
@@ -204,20 +340,37 @@ export function createDemoSnapshot(): StudioSnapshot {
         active_job_status: null,
         ref_image_path: null,
         ref_label: null,
+        rejected_count: 0,
         candidates: [
           {
             id: 'cand_home_def_1',
             badge: '#1',
+            sha256: 'demo_sha_home_def_1',
             abs_path: HOME_REF,
             width: 832,
             height: 1216,
             seed: 441021,
             backend: 'novelai',
+            rejected: false,
+            stage: 'final',
+            generation_hop: 0,
+            parent_candidate_id: null,
+            quality_hints: [],
+            recipe: {
+              model: 'nai-diffusion-4-5-full',
+              prompt:
+                '1girl, solo, hinano, cream cardigan, calm neutral expression, indoor warm light',
+              negative: 'lowres, bad anatomy, text',
+              steps: 28,
+              scale: 5.2,
+              seed: 441021,
+            },
             created_at: now - 600_000,
           },
           {
             id: 'cand_home_def_2',
             badge: '#2',
+            sha256: 'demo_sha_home_def_2',
             abs_path: portraitDataUrl({
               bgTop: '#32262b',
               bgBottom: '#191417',
@@ -233,11 +386,26 @@ export function createDemoSnapshot(): StudioSnapshot {
             height: 1216,
             seed: 441022,
             backend: 'novelai',
+            rejected: false,
+            stage: 'final',
+            generation_hop: 0,
+            parent_candidate_id: null,
+            quality_hints: [],
+            recipe: {
+              model: 'nai-diffusion-4-5-full',
+              prompt:
+                '1girl, solo, hinano, cream cardigan, calm neutral expression, indoor warm light',
+              negative: 'lowres, bad anatomy, text',
+              steps: 28,
+              scale: 5.8,
+              seed: 441022,
+            },
             created_at: now - 590_000,
           },
           {
             id: 'cand_home_def_3',
             badge: '#3',
+            sha256: 'demo_sha_home_def_3',
             abs_path: portraitDataUrl({
               bgTop: '#272024',
               bgBottom: '#151215',
@@ -253,6 +421,19 @@ export function createDemoSnapshot(): StudioSnapshot {
             height: 1216,
             seed: 441023,
             backend: 'novelai',
+            rejected: false,
+            stage: 'final',
+            generation_hop: 0,
+            parent_candidate_id: null,
+            quality_hints: ['BLUR?'],
+            recipe: {
+              model: 'nai-diffusion-4-5-full',
+              prompt: '1girl, solo, hinano, cream cardigan, soft focus, neutral',
+              negative: 'lowres, bad anatomy, text',
+              steps: 24,
+              scale: 4.5,
+              seed: 441023,
+            },
             created_at: now - 580_000,
           },
         ],
@@ -273,10 +454,12 @@ export function createDemoSnapshot(): StudioSnapshot {
         active_job_status: null,
         ref_image_path: HOME_REF,
         ref_label: 'Hinano_Home_default',
+        rejected_count: 1,
         candidates: [
           {
             id: 'cand_home_smile_1',
             badge: '#1',
+            sha256: 'demo_sha_home_smile_1',
             abs_path: portraitDataUrl({
               bgTop: '#31242b',
               bgBottom: '#191418',
@@ -292,11 +475,25 @@ export function createDemoSnapshot(): StudioSnapshot {
             height: 1216,
             seed: 551101,
             backend: 'novelai',
+            rejected: false,
+            stage: 'final',
+            generation_hop: 0,
+            parent_candidate_id: null,
+            quality_hints: [],
+            recipe: {
+              model: 'nai-diffusion-4-5-full',
+              prompt: '1girl, solo, hinano, cream cardigan, bright warm smile, looking at viewer',
+              steps: 28,
+              scale: 5.2,
+              strength: 0.65,
+              seed: 551101,
+            },
             created_at: now - 400_000,
           },
           {
             id: 'cand_home_smile_2',
             badge: '#2',
+            sha256: 'demo_sha_home_smile_2',
             abs_path: portraitDataUrl({
               bgTop: '#34272e',
               bgBottom: '#1b161a',
@@ -312,11 +509,25 @@ export function createDemoSnapshot(): StudioSnapshot {
             height: 1216,
             seed: 551102,
             backend: 'novelai',
+            rejected: false,
+            stage: 'final',
+            generation_hop: 0,
+            parent_candidate_id: null,
+            quality_hints: [],
+            recipe: {
+              model: 'nai-diffusion-4-5-full',
+              prompt: '1girl, solo, hinano, cream cardigan, radiant smile, cheerful eyes',
+              steps: 28,
+              scale: 5.6,
+              strength: 0.6,
+              seed: 551102,
+            },
             created_at: now - 395_000,
           },
           {
             id: 'cand_home_smile_3',
             badge: '#3',
+            sha256: 'demo_sha_home_smile_3',
             abs_path: portraitDataUrl({
               bgTop: '#2c2227',
               bgBottom: '#171316',
@@ -332,11 +543,22 @@ export function createDemoSnapshot(): StudioSnapshot {
             height: 1216,
             seed: 551103,
             backend: 'nanobanana',
+            rejected: false,
+            stage: 'ingest',
+            generation_hop: 1,
+            parent_candidate_id: 'cand_home_smile_2',
+            quality_hints: ['SAME?'],
+            recipe: {
+              instruction: '입꼬리를 살짝 올리고 눈동자 하이라이트 정리',
+              feather_region: { x: 0.25, y: 0.16, w: 0.5, h: 0.34 },
+              seed: 551103,
+            },
             created_at: now - 390_000,
           },
           {
             id: 'cand_home_smile_4',
             badge: '#4',
+            sha256: 'demo_sha_home_smile_4',
             abs_path: portraitDataUrl({
               bgTop: '#372930',
               bgBottom: '#1c171b',
@@ -352,6 +574,19 @@ export function createDemoSnapshot(): StudioSnapshot {
             height: 1216,
             seed: 551104,
             backend: 'novelai',
+            rejected: false,
+            stage: 'refine',
+            generation_hop: 0,
+            parent_candidate_id: 'cand_home_smile_2',
+            quality_hints: [],
+            recipe: {
+              model: 'nai-diffusion-4-5-full',
+              prompt: '1girl, solo, hinano, cream cardigan, refined smile, crisp lineart',
+              steps: 28,
+              scale: 5.5,
+              strength: 0.42,
+              seed: 551104,
+            },
             created_at: now - 385_000,
           },
         ],
@@ -372,10 +607,12 @@ export function createDemoSnapshot(): StudioSnapshot {
         active_job_status: null,
         ref_image_path: HOME_REF,
         ref_label: 'Hinano_Home_default',
+        rejected_count: 0,
         candidates: [
           {
             id: 'cand_home_angry_1',
             badge: '#1',
+            sha256: 'demo_sha_home_angry_1',
             abs_path: portraitDataUrl({
               bgTop: '#362126',
               bgBottom: '#181215',
@@ -391,11 +628,24 @@ export function createDemoSnapshot(): StudioSnapshot {
             height: 1216,
             seed: 662001,
             backend: 'novelai',
+            rejected: false,
+            stage: 'final',
+            generation_hop: 0,
+            parent_candidate_id: null,
+            quality_hints: [],
+            recipe: {
+              model: 'nai-diffusion-4-5-full',
+              prompt: '1girl, solo, hinano, cream cardigan, annoyed frown, furrowed brows',
+              steps: 28,
+              scale: 5.4,
+              seed: 662001,
+            },
             created_at: now - 200_000,
           },
           {
             id: 'cand_home_angry_2',
             badge: '#2',
+            sha256: 'demo_sha_home_angry_2',
             abs_path: portraitDataUrl({
               bgTop: '#3b2429',
               bgBottom: '#1b1417',
@@ -411,6 +661,18 @@ export function createDemoSnapshot(): StudioSnapshot {
             height: 1216,
             seed: 662002,
             backend: 'novelai',
+            rejected: false,
+            stage: 'final',
+            generation_hop: 0,
+            parent_candidate_id: null,
+            quality_hints: [],
+            recipe: {
+              model: 'nai-diffusion-4-5-full',
+              prompt: '1girl, solo, hinano, cream cardigan, sharp glare, pouty angry',
+              steps: 28,
+              scale: 6.0,
+              seed: 662002,
+            },
             created_at: now - 190_000,
           },
         ],
@@ -431,10 +693,12 @@ export function createDemoSnapshot(): StudioSnapshot {
         active_job_status: null,
         ref_image_path: HOME_REF,
         ref_label: 'Hinano_Home_default',
+        rejected_count: 0,
         candidates: [
           {
             id: 'cand_home_emb_1',
             badge: '#1',
+            sha256: 'demo_sha_home_emb_1',
             abs_path: portraitDataUrl({
               bgTop: '#36252f',
               bgBottom: '#1b1419',
@@ -450,11 +714,24 @@ export function createDemoSnapshot(): StudioSnapshot {
             height: 1216,
             seed: 772101,
             backend: 'novelai',
+            rejected: false,
+            stage: 'final',
+            generation_hop: 0,
+            parent_candidate_id: null,
+            quality_hints: [],
+            recipe: {
+              model: 'nai-diffusion-4-5-full',
+              prompt: '1girl, solo, hinano, heavy blush, flustered expression',
+              steps: 28,
+              scale: 5.2,
+              seed: 772101,
+            },
             created_at: now - 180_000,
           },
           {
             id: 'cand_home_emb_2',
             badge: '#2',
+            sha256: 'demo_sha_home_emb_2',
             abs_path: portraitDataUrl({
               bgTop: '#30222a',
               bgBottom: '#171216',
@@ -470,6 +747,18 @@ export function createDemoSnapshot(): StudioSnapshot {
             height: 1216,
             seed: 772102,
             backend: 'novelai',
+            rejected: false,
+            stage: 'final',
+            generation_hop: 0,
+            parent_candidate_id: null,
+            quality_hints: [],
+            recipe: {
+              model: 'nai-diffusion-4-5-full',
+              prompt: '1girl, solo, hinano, shy blush, averting gaze',
+              steps: 28,
+              scale: 5.0,
+              seed: 772102,
+            },
             created_at: now - 175_000,
           },
         ],
@@ -490,20 +779,34 @@ export function createDemoSnapshot(): StudioSnapshot {
         active_job_status: null,
         ref_image_path: null,
         ref_label: null,
+        rejected_count: 0,
         candidates: [
           {
             id: 'cand_school_def_1',
             badge: '#1',
+            sha256: 'demo_sha_school_def_1',
             abs_path: SCHOOL_REF,
             width: 832,
             height: 1216,
             seed: 881001,
             backend: 'comfyui',
+            rejected: false,
+            stage: 'final',
+            generation_hop: 0,
+            parent_candidate_id: null,
+            quality_hints: [],
+            recipe: {
+              workflow: 'workflows/anima-anchor.json',
+              cfg: 5.0,
+              denoise: 1.0,
+              seed: 881001,
+            },
             created_at: now - 140_000,
           },
           {
             id: 'cand_school_def_2',
             badge: '#2',
+            sha256: 'demo_sha_school_def_2',
             abs_path: portraitDataUrl({
               bgTop: '#252f42',
               bgBottom: '#151923',
@@ -519,6 +822,17 @@ export function createDemoSnapshot(): StudioSnapshot {
             height: 1216,
             seed: 881002,
             backend: 'comfyui',
+            rejected: false,
+            stage: 'final',
+            generation_hop: 0,
+            parent_candidate_id: null,
+            quality_hints: [],
+            recipe: {
+              workflow: 'workflows/anima-anchor.json',
+              cfg: 5.5,
+              denoise: 1.0,
+              seed: 881002,
+            },
             created_at: now - 135_000,
           },
         ],
@@ -533,16 +847,18 @@ export function createDemoSnapshot(): StudioSnapshot {
         depth: 1,
         is_anchor: false,
         estimated_anlas: 0,
-        selection: { state: 'staged', candidate_id: 'cand_school_smile_1' },
+        selection: { state: 'staged', candidate_id: 'cand_school_smile_2' },
         crop: null,
         has_uncertain_job: false,
         active_job_status: null,
         ref_image_path: SCHOOL_REF,
         ref_label: 'Hinano_School_default',
+        rejected_count: 0,
         candidates: [
           {
             id: 'cand_school_smile_1',
             badge: '#1',
+            sha256: 'demo_sha_school_smile_1',
             abs_path: portraitDataUrl({
               bgTop: '#242e40',
               bgBottom: '#141922',
@@ -558,11 +874,23 @@ export function createDemoSnapshot(): StudioSnapshot {
             height: 1216,
             seed: 710294,
             backend: 'comfyui',
+            rejected: false,
+            stage: 'draft',
+            generation_hop: 0,
+            parent_candidate_id: null,
+            quality_hints: [],
+            recipe: {
+              workflow: 'workflows/emotion.json',
+              cfg: 5.0,
+              denoise: 0.65,
+              seed: 710294,
+            },
             created_at: now - 190_000,
           },
           {
             id: 'cand_school_smile_2',
             badge: '#2',
+            sha256: 'demo_sha_school_smile_2',
             abs_path: portraitDataUrl({
               bgTop: '#283347',
               bgBottom: '#171c26',
@@ -578,6 +906,17 @@ export function createDemoSnapshot(): StudioSnapshot {
             height: 1216,
             seed: 710295,
             backend: 'comfyui',
+            rejected: false,
+            stage: 'refine',
+            generation_hop: 0,
+            parent_candidate_id: 'cand_school_smile_1',
+            quality_hints: [],
+            recipe: {
+              workflow: 'workflows/ilxl-refine.json',
+              cfg: 5.5,
+              denoise: 0.45,
+              seed: 710295,
+            },
             created_at: now - 185_000,
           },
         ],
@@ -595,9 +934,10 @@ export function createDemoSnapshot(): StudioSnapshot {
         selection: { state: 'empty' },
         crop: null,
         has_uncertain_job: false,
-        active_job_status: 'queued',
+        active_job_status: 'running',
         ref_image_path: SCHOOL_REF,
         ref_label: 'Hinano_School_default',
+        rejected_count: 0,
         candidates: [],
       },
       {
@@ -616,6 +956,7 @@ export function createDemoSnapshot(): StudioSnapshot {
         active_job_status: null,
         ref_image_path: SCHOOL_REF,
         ref_label: 'Hinano_School_default',
+        rejected_count: 0,
         candidates: [],
       },
       {
@@ -633,10 +974,12 @@ export function createDemoSnapshot(): StudioSnapshot {
         active_job_status: null,
         ref_image_path: HOME_REF,
         ref_label: 'refs/master.png',
+        rejected_count: 0,
         candidates: [
           {
             id: 'cand_icon_1',
             badge: '#1',
+            sha256: 'demo_sha_icon_1',
             abs_path: portraitDataUrl({
               bgTop: '#2e262c',
               bgBottom: '#181418',
@@ -652,6 +995,18 @@ export function createDemoSnapshot(): StudioSnapshot {
             height: 1024,
             seed: 991001,
             backend: 'novelai',
+            rejected: false,
+            stage: 'final',
+            generation_hop: 0,
+            parent_candidate_id: null,
+            quality_hints: [],
+            recipe: {
+              model: 'nai-diffusion-5-full',
+              prompt: '1girl, hinano, close-up portrait icon',
+              steps: 24,
+              scale: 5.0,
+              seed: 991001,
+            },
             created_at: now - 120_000,
           },
         ],

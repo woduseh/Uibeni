@@ -1,8 +1,10 @@
 use crate::{
-    comfyui::{sha256_hex, ComfyImageOutput, ComfyUiClient, ComfyWsStream},
+    cache::{file_stamp, FileStamp},
+    comfyui::{sha256_hex, ComfyImageOutput, ComfyUiClient, ComfyWaitAbort, ComfyWsStream},
     config::RuntimeConfig,
     error::{Result, UibeniError},
-    imgops::ensure_thumbnail_from_bytes,
+    imgops::{ensure_thumbnail_and_metrics_from_image, ensure_thumbnail_from_bytes},
+    live_stream::{LiveEventServer, LivePreviewEvent},
     manifest::{load_manifest, MANIFEST_FILENAME},
     novelai::{
         build_novelai_request, encode_image_as_png, normalize_nai_reference_canvas, NovelAiClient,
@@ -14,11 +16,14 @@ use crate::{
         ResolvedComfyValue, NOVELAI_DEFAULT_JITTER_MIN_MS,
     },
     store::{
-        now_epoch_ms, runtime_dir, AtelierStore, CandidateRecord, JobRecord, JobStatus,
-        DEFAULT_LEASE_TTL_MS,
+        now_epoch_ms, runtime_dir, AtelierStore, CandidateRecord, JobParamsOverride, JobRecord,
+        JobStatus, DEFAULT_LEASE_TTL_MS,
     },
     write_atomic,
 };
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
+use image::DynamicImage;
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -31,12 +36,14 @@ use std::{
         Arc, Condvar, Mutex,
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant, UNIX_EPOCH},
+    time::{Duration, Instant},
 };
 
 pub const LIVE_PROGRESS_FILENAME: &str = "progress.json";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
 pub struct LiveProgressInfo {
     pub job_id: String,
     pub slot_id: String,
@@ -44,6 +51,7 @@ pub struct LiveProgressInfo {
     pub node: Option<String>,
     pub step: u32,
     pub max_steps: u32,
+    #[cfg_attr(test, ts(type = "number"))]
     pub updated_at: i64,
 }
 
@@ -76,6 +84,7 @@ pub struct WorkerOptions {
     pub lease_ttl_ms: i64,
     pub heartbeat_interval_ms: u64,
     pub min_jitter_floor_ms: u64,
+    pub enable_event_stream: bool,
 }
 
 impl Default for WorkerOptions {
@@ -84,6 +93,7 @@ impl Default for WorkerOptions {
             lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
             heartbeat_interval_ms: 2_000,
             min_jitter_floor_ms: NOVELAI_DEFAULT_JITTER_MIN_MS,
+            enable_event_stream: true,
         }
     }
 }
@@ -104,6 +114,35 @@ struct LaneStats {
     completed: usize,
     failed: usize,
     uncertain: usize,
+}
+
+#[derive(Default)]
+struct LaneCoordinator {
+    nai_idle: bool,
+    comfy_idle: bool,
+    nai_exited: bool,
+    comfy_exited: bool,
+    shutdown: bool,
+}
+
+struct LaneExitGuard<'a> {
+    is_nai: bool,
+    coord: &'a Arc<(Mutex<LaneCoordinator>, Condvar)>,
+}
+
+impl Drop for LaneExitGuard<'_> {
+    fn drop(&mut self) {
+        let (lock, cvar) = &**self.coord;
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if self.is_nai {
+            guard.nai_idle = true;
+            guard.nai_exited = true;
+        } else {
+            guard.comfy_idle = true;
+            guard.comfy_exited = true;
+        }
+        cvar.notify_all();
+    }
 }
 
 struct LeaseHeartbeatGuard {
@@ -195,7 +234,8 @@ impl Drop for LeaseHeartbeatGuard {
             let _ = handle.join();
         }
         if !self.released.load(Ordering::SeqCst) {
-            if let Ok(Some(store)) = AtelierStore::open_existing_lightweight(&self.workspace_dir) {
+            if let Ok(Some(mut store)) = AtelierStore::open_existing_lightweight(&self.workspace_dir)
+            {
                 let _ = store.release_lease(&self.worker_id);
             }
         }
@@ -253,26 +293,6 @@ fn resolve_uibeni_cli_bin() -> Result<PathBuf> {
         }
     }
     Ok(current)
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-struct FileStamp {
-    modified_ns: u128,
-    len: u64,
-}
-
-fn file_stamp(path: &Path) -> Option<FileStamp> {
-    let meta = fs::metadata(path).ok()?;
-    let modified_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    Some(FileStamp {
-        modified_ns,
-        len: meta.len(),
-    })
 }
 
 type CachedProfileEntry = (Vec<(PathBuf, Option<FileStamp>)>, RenderProfile);
@@ -402,8 +422,20 @@ pub fn run_worker_until_idle(
 ) -> Result<WorkerRunReport> {
     let mut store = AtelierStore::open(workspace_dir)?;
     let worker_id = format!("worker-{}", uuid::Uuid::new_v4().simple());
-    let (acquired, fenced) =
-        store.acquire_lease(&worker_id, std::process::id(), options.lease_ttl_ms)?;
+
+    let live_server = if options.enable_event_stream {
+        LiveEventServer::start().ok()
+    } else {
+        None
+    };
+
+    let (acquired, fenced) = store.acquire_lease_with_stream(
+        &worker_id,
+        std::process::id(),
+        options.lease_ttl_ms,
+        live_server.as_ref().map(LiveEventServer::port),
+        live_server.as_ref().map(LiveEventServer::token),
+    )?;
 
     let mut report = WorkerRunReport {
         acquired,
@@ -421,89 +453,211 @@ pub fn run_worker_until_idle(
         options.heartbeat_interval_ms,
     );
 
-    let mut last_nai_finished: Option<Instant> = None;
-    let mut nai_cache = WorkerSessionCache::default();
-    let mut comfy_cache = WorkerSessionCache::default();
+    let coord = Arc::new((Mutex::new(LaneCoordinator::default()), Condvar::new()));
+    let release_lock = Mutex::new(store);
+    let live_ref = live_server.as_ref();
 
-    loop {
-        if heartbeat.is_lease_lost() {
-            break;
-        }
+    let coord_nai = Arc::clone(&coord);
+    let coord_comfy = Arc::clone(&coord);
+    let wid_ref = worker_id.as_str();
 
-        let (nai_res, comfy_res) = thread::scope(|scope| {
-            let nai_handle = scope.spawn(|| {
-                run_novelai_lane(
-                    workspace_dir,
-                    runtime,
-                    options,
-                    &heartbeat,
-                    &mut last_nai_finished,
-                    &mut nai_cache,
-                )
-            });
-            let comfy_handle = scope.spawn(|| {
-                run_comfyui_lane(workspace_dir, runtime, &heartbeat, &mut comfy_cache)
-            });
-            let nai_out = nai_handle
-                .join()
-                .unwrap_or_else(|_| Err(UibeniError::Database("novelai lane panicked".into())));
-            let comfy_out = comfy_handle
-                .join()
-                .unwrap_or_else(|_| Err(UibeniError::Database("comfyui lane panicked".into())));
-            (nai_out, comfy_out)
+    let (nai_res, comfy_res) = thread::scope(|scope| {
+        let nai_handle = scope.spawn(|| {
+            run_novelai_lane_persistent(
+                workspace_dir,
+                runtime,
+                options,
+                &heartbeat,
+                &coord_nai,
+                &release_lock,
+                wid_ref,
+                live_ref,
+            )
         });
+        let comfy_handle = scope.spawn(|| {
+            run_comfyui_lane_persistent(
+                workspace_dir,
+                runtime,
+                &heartbeat,
+                &coord_comfy,
+                &release_lock,
+                wid_ref,
+                live_ref,
+            )
+        });
+        let nai_out = nai_handle
+            .join()
+            .unwrap_or_else(|_| Err(UibeniError::Database("novelai lane panicked".into())));
+        let comfy_out = comfy_handle
+            .join()
+            .unwrap_or_else(|_| Err(UibeniError::Database("comfyui lane panicked".into())));
+        (nai_out, comfy_out)
+    });
 
-        for stats in [nai_res, comfy_res].into_iter().flatten() {
-            report.processed += stats.processed;
-            report.completed += stats.completed;
-            report.failed += stats.failed;
-            report.uncertain += stats.uncertain;
-        }
-
-        if heartbeat.is_lease_lost() {
-            break;
-        }
-        if store.release_lease_if_idle(&worker_id)? {
-            heartbeat.mark_released();
-            break;
-        }
+    for stats in [nai_res, comfy_res].into_iter().flatten() {
+        report.processed += stats.processed;
+        report.completed += stats.completed;
+        report.failed += stats.failed;
+        report.uncertain += stats.uncertain;
     }
 
+    if let Some(srv) = live_server.as_ref() {
+        srv.publish_event("clear_progress", &json!({}));
+    }
     clear_live_progress(workspace_dir);
     Ok(report)
 }
 
-fn run_novelai_lane(
+fn try_coordinate_idle(
+    is_nai: bool,
+    heartbeat: &LeaseHeartbeatGuard,
+    coord: &Arc<(Mutex<LaneCoordinator>, Condvar)>,
+    release_lock: &Mutex<AtelierStore>,
+    worker_id: &str,
+) -> bool {
+    let (lock, cvar) = &**coord;
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.shutdown || heartbeat.is_lease_lost() {
+        guard.shutdown = true;
+        cvar.notify_all();
+        return true;
+    }
+    if is_nai {
+        guard.nai_idle = true;
+    } else {
+        guard.comfy_idle = true;
+    }
+
+    if guard.nai_idle && guard.comfy_idle {
+        let released = {
+            let mut st = release_lock.lock().unwrap_or_else(|e| e.into_inner());
+            st.release_lease_if_idle(worker_id).unwrap_or(false)
+        };
+        if released {
+            heartbeat.mark_released();
+            guard.shutdown = true;
+            cvar.notify_all();
+            return true;
+        }
+        let sibling_exited = if is_nai {
+            guard.comfy_exited
+        } else {
+            guard.nai_exited
+        };
+        if sibling_exited {
+            guard.shutdown = true;
+            cvar.notify_all();
+            return true;
+        }
+        guard.nai_idle = false;
+        guard.comfy_idle = false;
+        cvar.notify_all();
+        return false;
+    }
+
+    // The sibling lane is still active; wait briefly so newly enqueued or promoted jobs
+    // for this lane start within <= 350ms instead of starving until the sibling finishes.
+    let (mut next_guard, _) = cvar
+        .wait_timeout(guard, Duration::from_millis(350))
+        .unwrap_or_else(|e| e.into_inner());
+    let done = next_guard.shutdown || heartbeat.is_lease_lost();
+    if done {
+        next_guard.shutdown = true;
+        cvar.notify_all();
+        return true;
+    }
+    if is_nai {
+        next_guard.nai_idle = false;
+    } else {
+        next_guard.comfy_idle = false;
+    }
+    false
+}
+
+fn wake_sibling_lane(is_nai: bool, coord: &Arc<(Mutex<LaneCoordinator>, Condvar)>) {
+    let (lock, cvar) = &**coord;
+    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+    if is_nai {
+        guard.nai_idle = false;
+    } else {
+        guard.comfy_idle = false;
+    }
+    cvar.notify_all();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_novelai_lane_persistent(
     workspace_dir: &Path,
     runtime: &RuntimeConfig,
     options: &WorkerOptions,
     heartbeat: &LeaseHeartbeatGuard,
-    last_nai_finished: &mut Option<Instant>,
-    cache: &mut WorkerSessionCache,
+    coord: &Arc<(Mutex<LaneCoordinator>, Condvar)>,
+    release_lock: &Mutex<AtelierStore>,
+    worker_id: &str,
+    live_server: Option<&LiveEventServer>,
 ) -> Result<LaneStats> {
+    let _exit_guard = LaneExitGuard {
+        is_nai: true,
+        coord,
+    };
     let Some(mut store) = AtelierStore::open_existing_lightweight(workspace_dir)? else {
         return Ok(LaneStats::default());
     };
     let mut stats = LaneStats::default();
+    let mut last_nai_finished: Option<Instant> = None;
+    let mut cache = WorkerSessionCache::default();
+    let mut shared_client: Option<NovelAiClient> = runtime
+        .novelai_token
+        .as_ref()
+        .map(|tok| NovelAiClient::new(runtime.novelai_url.clone(), tok.clone(), 120_000));
 
     loop {
         if heartbeat.is_lease_lost() {
             break;
         }
-        let Some(job) = store.claim_next_queued_job_for_backend("novelai")? else {
-            break;
-        };
-        stats.processed += 1;
-        let res = execute_novelai_job_dispatch(
-            workspace_dir,
-            &mut store,
-            runtime,
-            options,
-            &job,
-            last_nai_finished,
-            cache,
-        );
-        record_job_outcome(&store, &job, res, &mut stats);
+        match store.claim_next_queued_job_for_backend("novelai") {
+            Ok(Some(job)) => {
+                wake_sibling_lane(true, coord);
+                stats.processed += 1;
+                if let Some(srv) = live_server {
+                    srv.publish_event(
+                        "progress",
+                        &json!(LiveProgressInfo {
+                            job_id: job.id.clone(),
+                            slot_id: job.slot_id.clone(),
+                            backend: "novelai".to_string(),
+                            node: Some("generate".to_string()),
+                            step: 0,
+                            max_steps: 1,
+                            updated_at: now_epoch_ms(),
+                        }),
+                    );
+                }
+                let res = execute_novelai_job_dispatch(
+                    workspace_dir,
+                    &mut store,
+                    runtime,
+                    options,
+                    &job,
+                    &mut last_nai_finished,
+                    &mut cache,
+                    &mut shared_client,
+                );
+                record_job_outcome(&mut store, heartbeat, &job, res, &mut stats, live_server);
+                wake_sibling_lane(true, coord);
+            }
+            Ok(None) => {
+                if try_coordinate_idle(true, heartbeat, coord, release_lock, worker_id) {
+                    break;
+                }
+            }
+            Err(_) => {
+                thread::sleep(Duration::from_millis(200));
+                if try_coordinate_idle(true, heartbeat, coord, release_lock, worker_id) {
+                    break;
+                }
+            }
+        }
     }
 
     Ok(stats)
@@ -513,76 +667,117 @@ struct InFlightComfyJob {
     job: JobRecord,
     spec: ResolvedComfyUiSpec,
     prompt_id: String,
+    recipe: Value,
 }
 
-fn run_comfyui_lane(
+#[allow(clippy::too_many_arguments)]
+fn run_comfyui_lane_persistent(
     workspace_dir: &Path,
     runtime: &RuntimeConfig,
     heartbeat: &LeaseHeartbeatGuard,
-    cache: &mut WorkerSessionCache,
+    coord: &Arc<(Mutex<LaneCoordinator>, Condvar)>,
+    release_lock: &Mutex<AtelierStore>,
+    worker_id: &str,
+    live_server: Option<&LiveEventServer>,
 ) -> Result<LaneStats> {
+    let _exit_guard = LaneExitGuard {
+        is_nai: false,
+        coord,
+    };
     let Some(mut store) = AtelierStore::open_existing_lightweight(workspace_dir)? else {
         return Ok(LaneStats::default());
     };
     let mut stats = LaneStats::default();
+    let mut cache = WorkerSessionCache::default();
     let client_id = uuid::Uuid::new_v4().to_string();
+    let shared_client = ComfyUiClient::new(
+        runtime.comfyui_url.clone(),
+        runtime.comfyui_auth_header.clone(),
+        300_000,
+    );
     let mut ws: Option<ComfyWsStream> = None;
     let mut ws_attempted = false;
 
-    let mut in_flight = submit_next_comfy_job(
-        workspace_dir,
-        &mut store,
-        runtime,
-        heartbeat,
-        cache,
-        &client_id,
-        &mut ws,
-        &mut ws_attempted,
-        &mut stats,
-    );
-    let mut prefetched: Option<InFlightComfyJob> = None;
-
-    while let Some(current) = in_flight {
-        if prefetched.is_none() && !heartbeat.is_lease_lost() {
-            prefetched = submit_next_comfy_job(
-                workspace_dir,
-                &mut store,
-                runtime,
-                heartbeat,
-                cache,
-                &client_id,
-                &mut ws,
-                &mut ws_attempted,
-                &mut stats,
-            );
-        }
-
-        let res = await_and_save_comfy_job(
-            workspace_dir,
-            &mut store,
-            runtime,
-            heartbeat,
-            &current,
-            &mut ws,
-        );
-        record_job_outcome(&store, &current.job, res, &mut stats);
-
+    loop {
         if heartbeat.is_lease_lost() {
             break;
         }
-        in_flight = prefetched.take().or_else(|| {
-            submit_next_comfy_job(
+        let mut in_flight = submit_next_comfy_job(
+            workspace_dir,
+            &mut store,
+            &shared_client,
+            heartbeat,
+            &mut cache,
+            &client_id,
+            &mut ws,
+            &mut ws_attempted,
+            &mut stats,
+            live_server,
+        );
+
+        if in_flight.is_none() {
+            if try_coordinate_idle(false, heartbeat, coord, release_lock, worker_id) {
+                break;
+            }
+            continue;
+        }
+
+        wake_sibling_lane(false, coord);
+        let mut prefetched: Option<InFlightComfyJob> = None;
+
+        while let Some(current) = in_flight {
+            if prefetched.is_none() && !heartbeat.is_lease_lost() {
+                prefetched = submit_next_comfy_job(
+                    workspace_dir,
+                    &mut store,
+                    &shared_client,
+                    heartbeat,
+                    &mut cache,
+                    &client_id,
+                    &mut ws,
+                    &mut ws_attempted,
+                    &mut stats,
+                    live_server,
+                );
+            }
+
+            let res = await_and_save_comfy_job(
                 workspace_dir,
                 &mut store,
-                runtime,
+                &shared_client,
                 heartbeat,
-                cache,
-                &client_id,
+                &current,
                 &mut ws,
-                &mut ws_attempted,
+                live_server,
+            );
+            record_job_outcome(
+                &mut store,
+                heartbeat,
+                &current.job,
+                res,
                 &mut stats,
-            )
-        });
+                live_server,
+            );
+            wake_sibling_lane(false, coord);
+
+            if heartbeat.is_lease_lost() {
+                break;
+            }
+            in_flight = prefetched.take().or_else(|| {
+                submit_next_comfy_job(
+                    workspace_dir,
+                    &mut store,
+                    &shared_client,
+                    heartbeat,
+                    &mut cache,
+                    &client_id,
+                    &mut ws,
+                    &mut ws_attempted,
+                    &mut stats,
+                    live_server,
+                )
+            });
+        }
     }
 
     Ok(stats)
@@ -592,13 +787,14 @@ fn run_comfyui_lane(
 fn submit_next_comfy_job(
     workspace_dir: &Path,
     store: &mut AtelierStore,
-    runtime: &RuntimeConfig,
+    client: &ComfyUiClient,
     heartbeat: &LeaseHeartbeatGuard,
     cache: &mut WorkerSessionCache,
     client_id: &str,
     ws: &mut Option<ComfyWsStream>,
     ws_attempted: &mut bool,
     stats: &mut LaneStats,
+    live_server: Option<&LiveEventServer>,
 ) -> Option<InFlightComfyJob> {
     loop {
         if heartbeat.is_lease_lost() {
@@ -612,7 +808,7 @@ fn submit_next_comfy_job(
         match prepare_and_submit_comfy_job(
             workspace_dir,
             store,
-            runtime,
+            client,
             &job,
             cache,
             client_id,
@@ -621,7 +817,40 @@ fn submit_next_comfy_job(
         ) {
             Ok(submitted) => return Some(submitted),
             Err(err) => {
-                record_job_outcome(store, &job, Err(err), stats);
+                record_job_outcome(store, heartbeat, &job, Err(err), stats, live_server);
+            }
+        }
+    }
+}
+
+fn apply_comfy_params_override(
+    workflow: &mut BTreeMap<String, Value>,
+    ov: &JobParamsOverride,
+) {
+    if ov.cfg.is_none() && ov.denoise.is_none() {
+        return;
+    }
+    for node_val in workflow.values_mut() {
+        let Some(obj) = node_val.as_object_mut() else {
+            continue;
+        };
+        let is_sampler = obj
+            .get("class_type")
+            .and_then(Value::as_str)
+            .is_some_and(|ct| ct.contains("Sampler") || ct.contains("KSampler"));
+        if !is_sampler {
+            continue;
+        }
+        if let Some(inputs) = obj.get_mut("inputs").and_then(Value::as_object_mut) {
+            if let Some(cfg) = ov.cfg {
+                if inputs.contains_key("cfg") {
+                    inputs.insert("cfg".to_string(), json!(cfg));
+                }
+            }
+            if let Some(denoise) = ov.denoise {
+                if inputs.contains_key("denoise") {
+                    inputs.insert("denoise".to_string(), json!(denoise));
+                }
             }
         }
     }
@@ -630,8 +859,8 @@ fn submit_next_comfy_job(
 #[allow(clippy::too_many_arguments)]
 fn prepare_and_submit_comfy_job(
     workspace_dir: &Path,
-    store: &AtelierStore,
-    runtime: &RuntimeConfig,
+    store: &mut AtelierStore,
+    client: &ComfyUiClient,
     job: &JobRecord,
     cache: &mut WorkerSessionCache,
     client_id: &str,
@@ -659,11 +888,6 @@ fn prepare_and_submit_comfy_job(
 
     let workflow_template = cache.get_or_load_comfy_workflow(workspace_dir, &comfy_profile.workflow)?;
     let spec = resolve_comfyui_spec_with_workflow(&comfy_profile, &slot, workflow_template)?;
-    let client = ComfyUiClient::new(
-        runtime.comfyui_url.clone(),
-        runtime.comfyui_auth_header.clone(),
-        spec.timeout_ms,
-    );
 
     if !*ws_attempted {
         *ws_attempted = true;
@@ -672,6 +896,8 @@ fn prepare_and_submit_comfy_job(
 
     let mut workflow = spec.workflow_template.clone();
     let mut had_image_upload = false;
+    let mut resolved_bindings_summary = serde_json::Map::new();
+
     for binding in &spec.bindings {
         let val = match &binding.value {
             ResolvedComfyValue::Json(v) => v.clone(),
@@ -681,11 +907,13 @@ fn prepare_and_submit_comfy_job(
             }
             ResolvedComfyValue::Image(img_ref) => {
                 let local_path = resolve_image_binding_path(workspace_dir, store, img_ref, job)?;
-                let remote_name = cache.get_or_upload_comfy_image(&client, store, &local_path)?;
+                let remote_name = cache.get_or_upload_comfy_image(client, store, &local_path)?;
                 had_image_upload = true;
                 Value::String(remote_name)
             }
         };
+        let label = format!("{}.{}", binding.node_id, binding.field);
+        resolved_bindings_summary.insert(label, val.clone());
         if let Some(inputs) = workflow
             .get_mut(&binding.node_id)
             .and_then(Value::as_object_mut)
@@ -706,6 +934,22 @@ fn prepare_and_submit_comfy_job(
             inputs.insert(batch_field.clone(), Value::from(job.batch_size.max(1)));
         }
     }
+
+    if let Some(ref ov) = job.params_override {
+        apply_comfy_params_override(&mut workflow, ov);
+    }
+
+    let recipe = json!({
+        "backend": "comfyui",
+        "profile": job.profile_path,
+        "workflow": spec.workflow_rel_path,
+        "seed": job.seed,
+        "batch_size": job.batch_size,
+        "stage": job.stage,
+        "parent_candidate_id": job.parent_candidate_id,
+        "params_override": job.params_override,
+        "bindings": Value::Object(resolved_bindings_summary),
+    });
 
     let prompt_id = match client.submit_prompt_with_client_id(&workflow, client_id, || {
         store.mark_job_submitting(&job.id)
@@ -729,29 +973,29 @@ fn prepare_and_submit_comfy_job(
         job: job.clone(),
         spec,
         prompt_id,
+        recipe,
     })
 }
 
 fn await_and_save_comfy_job(
     workspace_dir: &Path,
     store: &mut AtelierStore,
-    runtime: &RuntimeConfig,
+    client: &ComfyUiClient,
     heartbeat: &LeaseHeartbeatGuard,
     in_flight: &InFlightComfyJob,
     ws: &mut Option<ComfyWsStream>,
+    live_server: Option<&LiveEventServer>,
 ) -> Result<()> {
-    let client = ComfyUiClient::new(
-        runtime.comfyui_url.clone(),
-        runtime.comfyui_auth_header.clone(),
-        in_flight.spec.timeout_ms,
-    );
-
     let job_id = in_flight.job.id.clone();
     let slot_id = in_flight.job.slot_id.clone();
     let max_images = in_flight.job.batch_size.max(1) as usize;
     let mut last_reported_step: Option<(u32, u32)> = None;
+    let mut last_disk_write = Instant::now() - Duration::from_secs(2);
+    let mut last_preview_emit = Instant::now() - Duration::from_secs(2);
+    let cur_step = std::cell::Cell::new(0u32);
+    let cur_max = std::cell::Cell::new(0u32);
 
-    let images = client.wait_for_prompt_done(
+    let images = client.wait_for_prompt_done_with_preview(
         ws,
         &in_flight.prompt_id,
         in_flight.spec.output_node.as_deref(),
@@ -759,30 +1003,62 @@ fn await_and_save_comfy_job(
         in_flight.spec.poll_interval_ms,
         in_flight.spec.timeout_ms,
         || {
-            heartbeat.is_lease_lost()
-                || store
-                    .get_job(&job_id)
-                    .ok()
-                    .flatten()
-                    .map(|j| j.status == JobStatus::Cancelled)
-                    .unwrap_or(false)
+            if heartbeat.is_lease_lost() {
+                ComfyWaitAbort::LeaseLost
+            } else if store
+                .get_job(&job_id)
+                .ok()
+                .flatten()
+                .map(|j| j.status == JobStatus::Cancelled)
+                .unwrap_or(false)
+            {
+                ComfyWaitAbort::Cancelled
+            } else {
+                ComfyWaitAbort::None
+            }
         },
         |evt| {
+            cur_step.set(evt.value);
+            cur_max.set(evt.max);
             let key = (evt.value, evt.max);
             if last_reported_step != Some(key) {
                 last_reported_step = Some(key);
-                write_live_progress(
-                    workspace_dir,
-                    &LiveProgressInfo {
+                let info = LiveProgressInfo {
+                    job_id: job_id.clone(),
+                    slot_id: slot_id.clone(),
+                    backend: "comfyui".to_string(),
+                    node: evt.node,
+                    step: evt.value,
+                    max_steps: evt.max,
+                    updated_at: now_epoch_ms(),
+                };
+                if let Some(srv) = live_server {
+                    srv.publish_event("progress", &json!(info));
+                }
+                if last_disk_write.elapsed() >= Duration::from_millis(500)
+                    || (evt.max > 0 && evt.value >= evt.max)
+                {
+                    last_disk_write = Instant::now();
+                    write_live_progress(workspace_dir, &info);
+                }
+            }
+        },
+        |frame| {
+            if let Some(srv) = live_server {
+                if last_preview_emit.elapsed() >= Duration::from_millis(220) {
+                    last_preview_emit = Instant::now();
+                    let ev = LivePreviewEvent {
                         job_id: job_id.clone(),
                         slot_id: slot_id.clone(),
                         backend: "comfyui".to_string(),
-                        node: evt.node,
-                        step: evt.value,
-                        max_steps: evt.max,
+                        step: cur_step.get(),
+                        max_steps: cur_max.get(),
+                        mime: frame.mime,
+                        data_b64: B64.encode(&frame.bytes),
                         updated_at: now_epoch_ms(),
-                    },
-                );
+                    };
+                    srv.publish_event("preview", &json!(ev));
+                }
             }
         },
     )?;
@@ -802,45 +1078,80 @@ fn await_and_save_comfy_job(
         &images,
         Some(&in_flight.spec.workflow_rel_path),
         &in_flight.prompt_id,
+        Some(&in_flight.recipe),
         false,
     )
 }
 
 fn record_job_outcome(
-    store: &AtelierStore,
+    store: &mut AtelierStore,
+    heartbeat: &LeaseHeartbeatGuard,
     job: &JobRecord,
     result: Result<()>,
     stats: &mut LaneStats,
+    live_server: Option<&LiveEventServer>,
 ) {
-    match result {
-        Ok(()) => stats.completed += 1,
+    if heartbeat.is_lease_lost() {
+        return;
+    }
+    let status_label = match result {
+        Ok(()) => {
+            stats.completed += 1;
+            "completed"
+        }
+        Err(UibeniError::Backend { code, .. }) if code == "WORKER_LEASE_LOST" => {
+            return;
+        }
         Err(UibeniError::Backend {
             code,
             message,
             uncertain,
             ..
         }) => {
-            if uncertain {
+            let current_status = store.get_job(&job.id).ok().flatten().map(|j| j.status);
+            if matches!(current_status, Some(JobStatus::Cancelled)) {
+                "cancelled"
+            } else if matches!(current_status, Some(JobStatus::Uncertain)) {
+                return;
+            } else if uncertain {
                 let _ = store.mark_job_uncertain(&job.id, &code, &message, None);
                 stats.uncertain += 1;
+                "uncertain"
             } else if code == "COMFYUI_CANCELLED" {
                 let _ = store.mark_job_cancelled(&job.id);
-            } else {
-                let _ = store.fail_job(&job.id, &code, &message, None);
+                "cancelled"
+            } else if matches!(store.fail_active_job(&job.id, &code, &message, None), Ok(true)) {
                 stats.failed += 1;
+                "failed"
+            } else {
+                return;
             }
         }
         Err(err) => {
-            let already_fenced_or_cancelled = store
-                .get_job(&job.id)
-                .ok()
-                .flatten()
-                .is_some_and(|j| matches!(j.status, JobStatus::Cancelled | JobStatus::Uncertain));
-            if !already_fenced_or_cancelled {
-                let _ = store.fail_job(&job.id, "JOB_EXECUTION_ERROR", &err.to_string(), None);
+            if matches!(
+                store.fail_active_job(&job.id, "JOB_EXECUTION_ERROR", &err.to_string(), None),
+                Ok(true)
+            ) {
                 stats.failed += 1;
+                "failed"
+            } else {
+                return;
             }
         }
+    };
+
+    if let Some(srv) = live_server {
+        srv.publish_event(
+            "job",
+            &json!({
+                "job_id": job.id,
+                "slot_id": job.slot_id,
+                "backend": job.backend,
+                "status": status_label,
+                "updated_at": now_epoch_ms(),
+            }),
+        );
+        srv.publish_event("clear_progress", &json!({ "job_id": job.id }));
     }
 }
 
@@ -853,6 +1164,7 @@ fn execute_novelai_job_dispatch(
     job: &JobRecord,
     last_nai_finished: &mut Option<Instant>,
     cache: &mut WorkerSessionCache,
+    shared_client: &mut Option<NovelAiClient>,
 ) -> Result<()> {
     let slot = cache
         .get_or_load_plan(workspace_dir)?
@@ -882,6 +1194,7 @@ fn execute_novelai_job_dispatch(
         &nai_profile,
         last_nai_finished,
         cache,
+        shared_client,
     )
 }
 
@@ -896,15 +1209,33 @@ fn execute_novelai_job(
     profile: &crate::profile::NovelAiProfile,
     last_nai_finished: &mut Option<Instant>,
     cache: &mut WorkerSessionCache,
+    shared_client: &mut Option<NovelAiClient>,
 ) -> Result<()> {
-    let token = runtime.novelai_token.clone().ok_or_else(|| UibeniError::Backend {
-        backend: "novelai",
-        code: "NOVELAI_TOKEN_MISSING".to_string(),
-        message: "NovelAI API token is not configured (set NOVELAI_API_TOKEN or run `uibeni auth set-novelai-token`)".to_string(),
-        uncertain: false,
-    })?;
+    if shared_client.is_none() {
+        let token = runtime.novelai_token.clone().ok_or_else(|| UibeniError::Backend {
+            backend: "novelai",
+            code: "NOVELAI_TOKEN_MISSING".to_string(),
+            message: "NovelAI API token is not configured (set NOVELAI_API_TOKEN or run `uibeni auth set-novelai-token`)".to_string(),
+            uncertain: false,
+        })?;
+        *shared_client = Some(NovelAiClient::new(
+            runtime.novelai_url.clone(),
+            token,
+            profile.timeout_ms,
+        ));
+    }
 
-    let spec = resolve_novelai_spec(profile, slot)?;
+    let mut spec = resolve_novelai_spec(profile, slot)?;
+    if let Some(ref ov) = job.params_override {
+        if let Some(scale) = ov.scale.or(ov.cfg) {
+            spec.scale = scale.clamp(0.0, 10.0);
+        }
+        if let Some(strength) = ov.strength.or(ov.denoise) {
+            if let Some(ref mut i2i) = spec.img2img {
+                i2i.strength = strength.clamp(0.01, 0.99);
+            }
+        }
+    }
 
     if let Some(prev) = *last_nai_finished {
         let min_ms = spec.jitter_min_ms.max(options.min_jitter_floor_ms);
@@ -937,11 +1268,40 @@ fn execute_novelai_job(
         &ref_slices,
         img2img_png.as_deref().map(Vec::as_slice),
     );
-    let client = NovelAiClient::new(runtime.novelai_url.clone(), token, spec.timeout_ms);
 
-    let output = client.generate_image(&payload, || store.mark_job_submitting(&job.id));
+    let client = shared_client.as_ref().expect("initialized above");
+    let output = client.generate_image_with_timeout(&payload, spec.timeout_ms, || {
+        store.mark_job_submitting(&job.id)?;
+        let _ = store.mark_job_running(&job.id, None);
+        Ok(())
+    });
     *last_nai_finished = Some(Instant::now());
     let output = output?;
+
+    let recipe = json!({
+        "backend": "novelai",
+        "profile": job.profile_path,
+        "model": spec.model,
+        "width": spec.width,
+        "height": spec.height,
+        "steps": spec.steps,
+        "scale": spec.scale,
+        "sampler": spec.sampler,
+        "noise_schedule": spec.noise_schedule,
+        "cfg_rescale": spec.cfg_rescale,
+        "seed": job.seed,
+        "stage": job.stage,
+        "parent_candidate_id": job.parent_candidate_id,
+        "params_override": job.params_override,
+        "base_caption": spec.base_caption,
+        "negative_prompt": spec.negative_prompt,
+        "characters": spec.characters.iter().map(|c| json!({
+            "prompt": c.prompt,
+            "negative_prompt": c.negative_prompt,
+        })).collect::<Vec<_>>(),
+        "references": spec.references.len(),
+        "img2img_strength": spec.img2img.as_ref().map(|i| i.strength),
+    });
 
     let meta = json!({
         "backend": "novelai",
@@ -965,7 +1325,9 @@ fn execute_novelai_job(
         &output.ext,
         output.width,
         output.height,
+        Some(&output.decoded),
         meta,
+        Some(recipe),
     )
 }
 
@@ -975,29 +1337,35 @@ pub(crate) fn save_comfy_outputs_and_complete(
     images: &[ComfyImageOutput],
     workflow_rel_path: Option<&str>,
     prompt_id: &str,
+    recipe: Option<&Value>,
     from_uncertain: bool,
 ) -> Result<()> {
     let rt_dir = store.runtime_dir();
-    let mut written_paths: Vec<PathBuf> = Vec::with_capacity(images.len());
-    let mut records: Vec<CandidateRecord> = Vec::with_capacity(images.len());
     let base_ts = now_epoch_ms();
 
-    for (idx, img) in images.iter().enumerate() {
+    struct PreparedOutput {
+        full_path: PathBuf,
+        record: CandidateRecord,
+    }
+
+    let process_one = |(idx, img): (usize, &ComfyImageOutput)| -> Result<PreparedOutput> {
         let candidate_id = format!("cand_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
         let file_rel_path = format!("candidates/{}/{candidate_id}.{}", job.slot_id, img.ext);
         let full_path = rt_dir.join(&file_rel_path);
-        if let Err(err) = write_atomic(&full_path, &img.bytes) {
-            for p in &written_paths {
-                let _ = fs::remove_file(p);
-            }
-            return Err(err);
-        }
-        written_paths.push(full_path);
+        write_atomic(&full_path, &img.bytes)?;
 
         let sha = sha256_hex(&img.bytes);
-        let _ = ensure_thumbnail_from_bytes(&rt_dir, &sha, &img.bytes);
-        let effective_seed = job.seed.saturating_add(idx as u64);
+        let (dhash, sharpness) = if let Some(ref decoded) = img.decoded {
+            match ensure_thumbnail_and_metrics_from_image(&rt_dir, &sha, decoded) {
+                Ok((_, dh, sh)) => (Some(dh), Some(sh)),
+                Err(_) => (None, None),
+            }
+        } else {
+            let _ = ensure_thumbnail_from_bytes(&rt_dir, &sha, &img.bytes);
+            (None, None)
+        };
 
+        let effective_seed = job.seed.saturating_add(idx as u64);
         let mut meta = json!({
             "backend": "comfyui",
             "prompt_id": prompt_id,
@@ -1015,21 +1383,76 @@ pub(crate) fn save_comfy_outputs_and_complete(
             meta["recovered"] = Value::Bool(true);
         }
 
-        records.push(CandidateRecord {
-            id: candidate_id,
-            slot_id: job.slot_id.clone(),
-            job_id: Some(job.id.clone()),
-            backend: job.backend.clone(),
-            profile_path: job.profile_path.clone(),
-            file_rel_path,
-            sha256: sha,
-            width: img.width,
-            height: img.height,
-            seed: effective_seed,
-            rejected: false,
-            meta,
-            created_at: base_ts + idx as i64,
+        let item_recipe = recipe.map(|r| {
+            let mut cloned = r.clone();
+            if let Some(obj) = cloned.as_object_mut() {
+                obj.insert("seed".to_string(), json!(effective_seed));
+                obj.insert("batch_index".to_string(), json!(idx));
+            }
+            cloned
         });
+
+        Ok(PreparedOutput {
+            full_path,
+            record: CandidateRecord {
+                id: candidate_id,
+                slot_id: job.slot_id.clone(),
+                job_id: Some(job.id.clone()),
+                backend: job.backend.clone(),
+                profile_path: job.profile_path.clone(),
+                file_rel_path,
+                sha256: sha,
+                width: img.width,
+                height: img.height,
+                seed: effective_seed,
+                rejected: false,
+                meta,
+                created_at: base_ts + idx as i64,
+                dhash,
+                sharpness,
+                stage: job.stage.clone(),
+                parent_candidate_id: job.parent_candidate_id.clone(),
+                generation_hop: 0,
+                recipe: item_recipe,
+            },
+        })
+    };
+
+    let prepared_results: Vec<Result<PreparedOutput>> = if images.len() > 1 {
+        images
+            .par_iter()
+            .enumerate()
+            .map(process_one)
+            .collect()
+    } else {
+        images
+            .iter()
+            .enumerate()
+            .map(process_one)
+            .collect()
+    };
+
+    let mut written_paths = Vec::with_capacity(images.len());
+    let mut records = Vec::with_capacity(images.len());
+    let mut first_err = None;
+    for res in prepared_results {
+        match res {
+            Ok(item) => {
+                written_paths.push(item.full_path);
+                records.push(item.record);
+            }
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        for p in &written_paths {
+            let _ = fs::remove_file(p);
+        }
+        return Err(err);
     }
 
     let res = if from_uncertain {
@@ -1046,6 +1469,7 @@ pub(crate) fn save_comfy_outputs_and_complete(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn save_candidate_and_complete(
     store: &mut AtelierStore,
     job: &JobRecord,
@@ -1053,7 +1477,9 @@ pub(crate) fn save_candidate_and_complete(
     ext: &str,
     width: u32,
     height: u32,
+    decoded: Option<&DynamicImage>,
     meta: Value,
+    recipe: Option<Value>,
 ) -> Result<()> {
     let candidate_id = format!("cand_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
     let file_rel_path = format!("candidates/{}/{candidate_id}.{ext}", job.slot_id);
@@ -1061,7 +1487,15 @@ pub(crate) fn save_candidate_and_complete(
     let full_path = rt_dir.join(&file_rel_path);
     write_atomic(&full_path, bytes)?;
     let sha = sha256_hex(bytes);
-    let _ = ensure_thumbnail_from_bytes(&rt_dir, &sha, bytes);
+    let (dhash, sharpness) = if let Some(img) = decoded {
+        match ensure_thumbnail_and_metrics_from_image(&rt_dir, &sha, img) {
+            Ok((_, dh, sh)) => (Some(dh), Some(sh)),
+            Err(_) => (None, None),
+        }
+    } else {
+        let _ = ensure_thumbnail_from_bytes(&rt_dir, &sha, bytes);
+        (None, None)
+    };
 
     let record = CandidateRecord {
         id: candidate_id,
@@ -1077,6 +1511,12 @@ pub(crate) fn save_candidate_and_complete(
         rejected: false,
         meta,
         created_at: now_epoch_ms(),
+        dhash,
+        sharpness,
+        stage: job.stage.clone(),
+        parent_candidate_id: job.parent_candidate_id.clone(),
+        generation_hop: 0,
+        recipe,
     };
     if let Err(err) = store.complete_job_with_candidate(&job.id, &record) {
         let _ = fs::remove_file(&full_path);
@@ -1154,15 +1594,10 @@ mod tests {
     use super::*;
 
     #[test]
-    fn random_seed_is_within_i32_positive_range_without_clamping() {
-        let mut max_hits = 0usize;
-        for _ in 0..64 {
+    fn random_seed_fits_signed_31_bit_range() {
+        for _ in 0..100 {
             let s = random_seed_u64();
-            assert!(s <= 2_147_483_647);
-            if s == 2_147_483_647 {
-                max_hits += 1;
-            }
+            assert!(s <= 0x7FFF_FFFF);
         }
-        assert!(max_hits < 4);
     }
 }

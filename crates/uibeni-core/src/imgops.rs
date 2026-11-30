@@ -8,12 +8,17 @@ use fast_image_resize::{
 };
 use image::{DynamicImage, GenericImageView, Rgb, RgbImage, RgbaImage};
 use std::{
+    cell::RefCell,
     fs,
     path::{Path, PathBuf},
 };
 
 pub const THUMB_MAX_SIDE: u32 = 360;
 pub const THUMB_DIR_NAME: &str = "thumbs";
+
+thread_local! {
+    static THREAD_RESIZER: RefCell<Resizer> = RefCell::new(Resizer::new());
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResizeQuality {
@@ -44,10 +49,12 @@ pub fn resize_rgb_fast(
     let src_ref = ImageRef::new(src_w, src_h, src.as_raw(), PixelType::U8x3)
         .map_err(|err| UibeniError::Codec(format!("SIMD resize src error: {err}")))?;
     let mut dst = Image::new(dst_w, dst_h, PixelType::U8x3);
-    let mut resizer = Resizer::new();
-    resizer
-        .resize(&src_ref, &mut dst, Some(&resize_options(quality)))
-        .map_err(|err| UibeniError::Codec(format!("SIMD RGB resize failed: {err}")))?;
+    let opts = resize_options(quality);
+    THREAD_RESIZER.with(|cell| {
+        cell.borrow_mut()
+            .resize(&src_ref, &mut dst, Some(&opts))
+            .map_err(|err| UibeniError::Codec(format!("SIMD RGB resize failed: {err}")))
+    })?;
     RgbImage::from_raw(dst_w, dst_h, dst.into_vec())
         .ok_or_else(|| UibeniError::Codec("failed to assemble resized RGB buffer".to_string()))
 }
@@ -67,10 +74,12 @@ pub fn resize_rgba_fast(
     let src_ref = ImageRef::new(src_w, src_h, src.as_raw(), PixelType::U8x4)
         .map_err(|err| UibeniError::Codec(format!("SIMD resize src error: {err}")))?;
     let mut dst = Image::new(dst_w, dst_h, PixelType::U8x4);
-    let mut resizer = Resizer::new();
-    resizer
-        .resize(&src_ref, &mut dst, Some(&resize_options(quality)))
-        .map_err(|err| UibeniError::Codec(format!("SIMD RGBA resize failed: {err}")))?;
+    let opts = resize_options(quality);
+    THREAD_RESIZER.with(|cell| {
+        cell.borrow_mut()
+            .resize(&src_ref, &mut dst, Some(&opts))
+            .map_err(|err| UibeniError::Codec(format!("SIMD RGBA resize failed: {err}")))
+    })?;
     RgbaImage::from_raw(dst_w, dst_h, dst.into_vec())
         .ok_or_else(|| UibeniError::Codec("failed to assemble resized RGBA buffer".to_string()))
 }
@@ -85,6 +94,31 @@ pub fn fit_dimensions(src_w: u32, src_h: u32, max_side: u32) -> (u32, u32) {
     (w, h)
 }
 
+fn flatten_rgba_to_rgb(resized: &RgbaImage, bg: Rgb<u8>) -> Result<RgbImage> {
+    let (dst_w, dst_h) = resized.dimensions();
+    let chunks = resized.as_raw().as_chunks::<4>().0;
+    let has_alpha = chunks.iter().any(|px| px[3] < 255);
+    let mut out = Vec::with_capacity((dst_w as usize) * (dst_h as usize) * 3);
+    if !has_alpha {
+        for chunk in chunks {
+            out.extend_from_slice(&chunk[0..3]);
+        }
+    } else {
+        let bg0 = u16::from(bg.0[0]);
+        let bg1 = u16::from(bg.0[1]);
+        let bg2 = u16::from(bg.0[2]);
+        for chunk in chunks {
+            let a = u16::from(chunk[3]);
+            let inv = 255 - a;
+            out.push(((u16::from(chunk[0]) * a + bg0 * inv) / 255) as u8);
+            out.push(((u16::from(chunk[1]) * a + bg1 * inv) / 255) as u8);
+            out.push(((u16::from(chunk[2]) * a + bg2 * inv) / 255) as u8);
+        }
+    }
+    RgbImage::from_raw(dst_w, dst_h, out)
+        .ok_or_else(|| UibeniError::Codec("failed to pack RGB image".to_string()))
+}
+
 pub fn resize_dynamic_to_rgb_fit(
     img: &DynamicImage,
     max_side: u32,
@@ -96,32 +130,18 @@ pub fn resize_dynamic_to_rgb_fit(
 
     match img {
         DynamicImage::ImageRgb8(rgb) => resize_rgb_fast(rgb, dst_w, dst_h, quality),
+        DynamicImage::ImageRgba8(rgba) => {
+            if w == dst_w && h == dst_h {
+                flatten_rgba_to_rgb(rgba, bg)
+            } else {
+                let resized = resize_rgba_fast(rgba, dst_w, dst_h, quality)?;
+                flatten_rgba_to_rgb(&resized, bg)
+            }
+        }
         _ => {
             let rgba = img.to_rgba8();
             let resized = resize_rgba_fast(&rgba, dst_w, dst_h, quality)?;
-            let has_alpha = resized.pixels().any(|p| p.0[3] < 255);
-            if !has_alpha {
-                let mut out = Vec::with_capacity((dst_w * dst_h * 3) as usize);
-                for chunk in resized.as_raw().as_chunks::<4>().0 {
-                    out.extend_from_slice(&chunk[0..3]);
-                }
-                return RgbImage::from_raw(dst_w, dst_h, out).ok_or_else(|| {
-                    UibeniError::Codec("failed to pack opaque RGB image".to_string())
-                });
-            }
-            let mut out = Vec::with_capacity((dst_w * dst_h * 3) as usize);
-            let bg0 = u16::from(bg.0[0]);
-            let bg1 = u16::from(bg.0[1]);
-            let bg2 = u16::from(bg.0[2]);
-            for chunk in resized.as_raw().as_chunks::<4>().0 {
-                let a = u16::from(chunk[3]);
-                let inv = 255 - a;
-                out.push(((u16::from(chunk[0]) * a + bg0 * inv) / 255) as u8);
-                out.push(((u16::from(chunk[1]) * a + bg1 * inv) / 255) as u8);
-                out.push(((u16::from(chunk[2]) * a + bg2 * inv) / 255) as u8);
-            }
-            RgbImage::from_raw(dst_w, dst_h, out)
-                .ok_or_else(|| UibeniError::Codec("failed to pack blended RGB image".to_string()))
+            flatten_rgba_to_rgb(&resized, bg)
         }
     }
 }
@@ -140,6 +160,41 @@ pub fn thumb_abs_path(runtime_dir: &Path, sha256: &str) -> PathBuf {
     runtime_dir.join(thumb_rel_path(sha256))
 }
 
+pub fn ensure_thumbnail_and_metrics_from_image(
+    runtime_dir: &Path,
+    sha256: &str,
+    img: &DynamicImage,
+) -> Result<(PathBuf, u64, f32)> {
+    let target = thumb_abs_path(runtime_dir, sha256);
+    let rgb = resize_dynamic_to_rgb_fit(img, THUMB_MAX_SIDE, Rgb([20, 23, 31]), ResizeQuality::Fast)?;
+    let dhash = compute_dhash64_rgb(&rgb);
+    let sharpness = compute_sharpness_rgb(&rgb);
+    if !target.is_file() {
+        let encoded = webp::Encoder::from_rgb(rgb.as_raw(), rgb.width(), rgb.height())
+            .encode_simple(false, 80.0)
+            .map_err(|err| UibeniError::Codec(format!("thumbnail WebP encode failed: {err:?}")))?;
+        write_atomic(&target, &encoded)?;
+    }
+    Ok((target, dhash, sharpness))
+}
+
+pub fn ensure_thumbnail_from_image(
+    runtime_dir: &Path,
+    sha256: &str,
+    img: &DynamicImage,
+) -> Result<PathBuf> {
+    let target = thumb_abs_path(runtime_dir, sha256);
+    if target.is_file() {
+        return Ok(target);
+    }
+    let rgb = resize_dynamic_to_rgb_fit(img, THUMB_MAX_SIDE, Rgb([20, 23, 31]), ResizeQuality::Fast)?;
+    let encoded = webp::Encoder::from_rgb(rgb.as_raw(), rgb.width(), rgb.height())
+        .encode_simple(false, 80.0)
+        .map_err(|err| UibeniError::Codec(format!("thumbnail WebP encode failed: {err:?}")))?;
+    write_atomic(&target, &encoded)?;
+    Ok(target)
+}
+
 pub fn ensure_thumbnail_from_bytes(
     runtime_dir: &Path,
     sha256: &str,
@@ -151,12 +206,7 @@ pub fn ensure_thumbnail_from_bytes(
     }
     let img = image::load_from_memory(raw_bytes)
         .map_err(|err| UibeniError::Codec(format!("thumbnail decode failed: {err}")))?;
-    let rgb = resize_dynamic_to_rgb_fit(&img, THUMB_MAX_SIDE, Rgb([20, 23, 31]), ResizeQuality::Fast)?;
-    let encoded = webp::Encoder::from_rgb(rgb.as_raw(), rgb.width(), rgb.height())
-        .encode_simple(false, 80.0)
-        .map_err(|err| UibeniError::Codec(format!("thumbnail WebP encode failed: {err:?}")))?;
-    write_atomic(&target, &encoded)?;
-    Ok(target)
+    ensure_thumbnail_from_image(runtime_dir, sha256, &img)
 }
 
 pub fn ensure_thumbnail_from_file(
@@ -170,6 +220,21 @@ pub fn ensure_thumbnail_from_file(
     }
     let bytes = fs::read(src_path)?;
     ensure_thumbnail_from_bytes(runtime_dir, sha256, &bytes)
+}
+
+pub fn ensure_thumbnails_batch(
+    runtime_dir: &Path,
+    items: &[(String, PathBuf)],
+) -> Vec<(String, PathBuf)> {
+    use rayon::prelude::*;
+    items
+        .par_iter()
+        .filter_map(|(sha, src)| {
+            ensure_thumbnail_from_file(runtime_dir, sha, src)
+                .ok()
+                .map(|path| (sha.clone(), path))
+        })
+        .collect()
 }
 
 pub fn compute_dhash64_rgb(img: &RgbImage) -> u64 {
@@ -207,13 +272,17 @@ pub fn compute_sharpness_rgb(img: &RgbImage) -> f32 {
         return 0.0;
     }
     let (sw, sh) = fit_dimensions(w, h, 160);
+    let owned_sample;
     let sample = if sw != w || sh != h {
         match resize_rgb_fast(img, sw, sh, ResizeQuality::Fast) {
-            Ok(s) => s,
-            Err(_) => img.clone(),
+            Ok(s) => {
+                owned_sample = s;
+                &owned_sample
+            }
+            Err(_) => img,
         }
     } else {
-        img.clone()
+        img
     };
     let sw = sample.width() as usize;
     let sh = sample.height() as usize;
@@ -276,13 +345,22 @@ mod tests {
         assert!(compute_sharpness_rgb(&flat) < 0.01);
 
         let dir = tempdir().unwrap();
+        let dyn_img = DynamicImage::ImageRgb8(img);
+        let (thumb, dh, sh) =
+            ensure_thumbnail_and_metrics_from_image(dir.path(), "fedcba98765432109999", &dyn_img)
+                .unwrap();
+        assert!(thumb.is_file());
+        assert_eq!(dh, compute_dhash64_rgb(&resized));
+        assert!(sh > 50.0);
+
         let mut png = Vec::new();
         DynamicImage::ImageRgba8(RgbaImage::from_pixel(500, 750, Rgba([100, 140, 200, 255])))
             .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
             .unwrap();
-        let thumb = ensure_thumbnail_from_bytes(dir.path(), "0123456789abcdef9999", &png).unwrap();
-        assert!(thumb.is_file());
-        let decoded = image::open(&thumb).unwrap();
+        let thumb2 =
+            ensure_thumbnail_from_bytes(dir.path(), "0123456789abcdef9999", &png).unwrap();
+        assert!(thumb2.is_file());
+        let decoded = image::open(&thumb2).unwrap();
         assert_eq!(decoded.dimensions(), (240, 360));
     }
 }

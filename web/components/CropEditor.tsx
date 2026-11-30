@@ -1,5 +1,15 @@
 import { Layers, RotateCcw, Save } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
+import {
+  type AspectPreset,
+  DEFAULT_CROP,
+  applyHeightWithRatio,
+  applyWidthWithRatio,
+  clampCrop,
+  computeAspectPresetRect,
+  isFullFrameCrop,
+  presetNormalizedRatio,
+} from '../cropMath';
 import type { CropRect } from '../types';
 
 interface CropEditorProps {
@@ -14,22 +24,7 @@ interface CropEditorProps {
   onSaveBatch?: (crop: CropRect | null) => Promise<void>;
 }
 
-const DEFAULT_CROP: CropRect = { x: 0, y: 0, w: 1, h: 1 };
-type AspectPreset = 'free' | '1:1' | '3:4' | '4:5';
 type DragHandle = 'move' | 'nw' | 'ne' | 'sw' | 'se';
-
-function clampCrop(rect: CropRect): CropRect {
-  const w = Math.min(1, Math.max(0.12, rect.w));
-  const h = Math.min(1, Math.max(0.12, rect.h));
-  const x = Math.min(1 - w, Math.max(0, rect.x));
-  const y = Math.min(1 - h, Math.max(0, rect.y));
-  return {
-    x: Math.round(x * 1000) / 1000,
-    y: Math.round(y * 1000) / 1000,
-    w: Math.round(w * 1000) / 1000,
-    h: Math.round(h * 1000) / 1000,
-  };
-}
 
 export function CropEditor({
   imageSrc,
@@ -61,65 +56,19 @@ export function CropEditor({
 
   const imgRatio = imageWidth > 0 && imageHeight > 0 ? imageWidth / imageHeight : 0.8;
 
-  function presetNormalizedRatio(preset: AspectPreset): number | null {
-    if (preset === 'free') return null;
-    const targetRatio = preset === '1:1' ? 1 : preset === '3:4' ? 3 / 4 : 4 / 5;
-    return targetRatio / imgRatio;
-  }
-
   function applyAspectPreset(preset: AspectPreset) {
     setAspectPreset(preset);
-    if (preset === 'free') {
-      setRect(DEFAULT_CROP);
-      return;
-    }
-    const targetRatio = preset === '1:1' ? 1 : preset === '3:4' ? 3 / 4 : 4 / 5;
-    let w = 0.84;
-    let h = (w * imgRatio) / targetRatio;
-    if (h > 0.92) {
-      h = 0.92;
-      w = (h * targetRatio) / imgRatio;
-    }
-    setRect(
-      clampCrop({
-        x: (1 - w) / 2,
-        y: Math.max(0.04, (1 - h) / 3),
-        w,
-        h,
-      }),
-    );
+    setRect(computeAspectPresetRect(preset, imgRatio));
   }
 
   function handleWidthChange(nextW: number) {
-    const lockedNormRatio = presetNormalizedRatio(aspectPreset);
-    const centerX = rect.x + rect.w / 2;
-    const centerY = rect.y + rect.h / 2;
-    const w = Math.min(1, Math.max(0.15, nextW));
-    const h = lockedNormRatio ? Math.min(1, Math.max(0.15, w / lockedNormRatio)) : rect.h;
-    setRect(
-      clampCrop({
-        x: centerX - w / 2,
-        y: centerY - h / 2,
-        w,
-        h,
-      }),
-    );
+    const lockedNormRatio = presetNormalizedRatio(aspectPreset, imgRatio);
+    setRect((prev) => applyWidthWithRatio(prev, nextW, lockedNormRatio));
   }
 
   function handleHeightChange(nextH: number) {
-    const lockedNormRatio = presetNormalizedRatio(aspectPreset);
-    const centerX = rect.x + rect.w / 2;
-    const centerY = rect.y + rect.h / 2;
-    const h = Math.min(1, Math.max(0.15, nextH));
-    const w = lockedNormRatio ? Math.min(1, Math.max(0.15, h * lockedNormRatio)) : rect.w;
-    setRect(
-      clampCrop({
-        x: centerX - w / 2,
-        y: centerY - h / 2,
-        w,
-        h,
-      }),
-    );
+    const lockedNormRatio = presetNormalizedRatio(aspectPreset, imgRatio);
+    setRect((prev) => applyHeightWithRatio(prev, nextH, lockedNormRatio));
   }
 
   function beginDrag(handle: DragHandle, event: React.PointerEvent<HTMLElement>) {
@@ -170,7 +119,7 @@ export function CropEditor({
       y2 = Math.max(y1 + minSize, Math.min(1, orig.y + orig.h + dy));
     }
 
-    const lockedNormRatio = presetNormalizedRatio(aspectPreset);
+    const lockedNormRatio = presetNormalizedRatio(aspectPreset, imgRatio);
     if (lockedNormRatio) {
       let w = x2 - x1;
       let h = w / lockedNormRatio;
@@ -211,8 +160,7 @@ export function CropEditor({
     }
   }
 
-  const isFullFrame = rect.x <= 0.002 && rect.y <= 0.002 && rect.w >= 0.998 && rect.h >= 0.998;
-  const payload = isFullFrame ? null : rect;
+  const payload = isFullFrameCrop(rect) ? null : rect;
 
   return (
     <div className="crop-workspace">

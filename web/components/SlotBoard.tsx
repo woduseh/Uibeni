@@ -1,7 +1,14 @@
-import { Anchor, Lock, Sparkles } from 'lucide-react';
-import { useMemo } from 'react';
+import { Anchor, Lock, Sparkles, Square } from 'lucide-react';
+import { useEffect, useMemo, useRef } from 'react';
 import { resolveImageSrc, resolveThumbSrc } from '../api';
-import type { StudioSlotView } from '../types';
+import { type MatrixLayout, buildMatrixLayout, slotSelectionCandidateId } from '../boardLogic';
+import type {
+  LivePreviewEvent,
+  LiveProgressInfo,
+  MatrixDensity,
+  StudioCandidateView,
+  StudioSlotView,
+} from '../types';
 
 export type BoardViewMode = 'matrix' | 'grid';
 
@@ -10,18 +17,19 @@ interface SlotBoardProps {
   allSlots: StudioSlotView[];
   axes: Record<string, string[]>;
   viewMode: BoardViewMode;
+  density: MatrixDensity;
   rowAxis: string;
   colAxis: string;
   focusedSlotId: string | null;
   previewCandidateBySlot: Record<string, string>;
+  livePreviewBySlot: Record<string, LivePreviewEvent>;
+  liveProgress: LiveProgressInfo | null;
   onChangeRowAxis: (axis: string) => void;
   onChangeColAxis: (axis: string) => void;
   onPreviewCandidate: (slotId: string, candidateId: string) => void;
+  onFocusSlot: (slotId: string) => void;
   onOpenSlot: (slot: StudioSlotView) => void;
-}
-
-function slotSelectionCandidateId(slot: StudioSlotView): string | null {
-  return slot.selection.state === 'empty' ? null : slot.selection.candidate_id;
+  onCancelSlotJob?: (slotId: string) => void;
 }
 
 export function slotStatusText(slot: StudioSlotView): string {
@@ -43,13 +51,34 @@ export function slotRailClass(slot: StudioSlotView): string {
   return 'rail-empty';
 }
 
+function candidateCueLabel(
+  cand: StudioCandidateView | null,
+): { text: string; warn: boolean } | null {
+  if (!cand) return null;
+  const firstHint = cand.quality_hints?.[0];
+  if (firstHint) {
+    return { text: firstHint, warn: true };
+  }
+  if (cand.stage === 'ingest' || cand.backend.toLowerCase() === 'nanobanana') {
+    return { text: 'NB', warn: false };
+  }
+  if (cand.stage === 'refine') {
+    return { text: 'refine', warn: false };
+  }
+  return null;
+}
+
 interface SlotCardProps {
   slot: StudioSlotView;
   compact?: boolean;
   isFocused: boolean;
   previewCandidateId?: string;
+  livePreview?: LivePreviewEvent;
+  slotProgress?: LiveProgressInfo | null;
   onPreviewCandidate: (slotId: string, candidateId: string) => void;
+  onFocusSlot: (slotId: string) => void;
   onOpenSlot: (slot: StudioSlotView) => void;
+  onCancelSlotJob?: (slotId: string) => void;
 }
 
 function SlotCard({
@@ -57,17 +86,37 @@ function SlotCard({
   compact = false,
   isFocused,
   previewCandidateId,
+  livePreview,
+  slotProgress,
   onPreviewCandidate,
+  onFocusSlot,
   onOpenSlot,
+  onCancelSlotJob,
 }: SlotCardProps) {
+  const cardRef = useRef<HTMLElement | null>(null);
+  useEffect(() => {
+    if (isFocused) {
+      cardRef.current?.scrollIntoView({ block: 'nearest', inline: 'nearest' });
+    }
+  }, [isFocused]);
+
   const selectedId = slotSelectionCandidateId(slot);
   const shownId = previewCandidateId ?? selectedId;
   const previewCand = slot.candidates.find((c) => c.id === shownId) ?? slot.candidates[0] ?? null;
-  const previewSrc = resolveThumbSrc(previewCand);
+  const isGenerating =
+    slot.active_job_status === 'running' || slot.active_job_status === 'submitting';
+  const liveSrc =
+    isGenerating && livePreview ? `data:${livePreview.mime};base64,${livePreview.data_b64}` : null;
+  const previewSrc = liveSrc ?? resolveThumbSrc(previewCand);
   const rail = slotRailClass(slot);
+  const cue = candidateCueLabel(previewCand);
+
+  const stepCurrent = livePreview?.step ?? slotProgress?.step ?? 0;
+  const stepMax = livePreview?.max_steps ?? slotProgress?.max_steps ?? 0;
+  const stepPct = stepMax > 0 ? Math.min(100, Math.round((stepCurrent / stepMax) * 100)) : 0;
 
   const cropStyle =
-    slot.crop && previewSrc
+    !liveSrc && slot.crop && previewSrc
       ? {
           width: `${(1 / slot.crop.w) * 100}%`,
           height: `${(1 / slot.crop.h) * 100}%`,
@@ -78,7 +127,10 @@ function SlotCard({
 
   return (
     <article
+      ref={cardRef}
+      data-slot-id={slot.id}
       className={`slot-tile ${rail}${isFocused ? ' is-focused' : ''}${compact ? ' is-compact' : ''}`}
+      onMouseDown={() => onFocusSlot(slot.id)}
       onClick={() => onOpenSlot(slot)}
     >
       <div className="tile-stage">
@@ -96,7 +148,29 @@ function SlotCard({
           </div>
         )}
 
-        {slot.candidates.length > 1 ? (
+        {isGenerating ? (
+          <div className="tile-live-bar" onClick={(event) => event.stopPropagation()}>
+            <div className="tile-live-meta num">
+              <span>{stepMax > 0 ? `LIVE ${stepCurrent}/${stepMax}` : '생성 중'}</span>
+              {onCancelSlotJob ? (
+                <button
+                  type="button"
+                  className="tile-cut-btn"
+                  title="이 슬롯 생성을 초반 중단합니다"
+                  onClick={() => onCancelSlotJob(slot.id)}
+                >
+                  <Square size={10} />
+                  <span>컷</span>
+                </button>
+              ) : null}
+            </div>
+            {stepMax > 0 ? (
+              <div className="tile-live-track" aria-hidden="true">
+                <div className="tile-live-fill" style={{ width: `${stepPct}%` }} />
+              </div>
+            ) : null}
+          </div>
+        ) : slot.candidates.length > 1 ? (
           <div
             className="tile-quick-dots"
             onClick={(event) => event.stopPropagation()}
@@ -138,12 +212,14 @@ function SlotCard({
             {slot.is_anchor ? <Anchor size={13} /> : null}
             <span>{slotStatusText(slot)}</span>
           </span>
-          <span className="tile-sub num">
-            {slot.crop
-              ? '크롭'
-              : slot.estimated_anlas > 0
-                ? `${slot.estimated_anlas}A`
-                : `d${slot.depth}`}
+          <span className={`tile-sub num${cue?.warn ? ' tone-warn' : ''}`}>
+            {cue
+              ? cue.text
+              : slot.crop
+                ? '크롭'
+                : slot.estimated_anlas > 0
+                  ? `${slot.estimated_anlas}A`
+                  : `d${slot.depth}`}
           </span>
         </div>
       </div>
@@ -151,94 +227,69 @@ function SlotCard({
   );
 }
 
+const MATRIX_COL_TRACK: Record<MatrixDensity, string> = {
+  s: 'minmax(128px, 168px)',
+  m: 'minmax(176px, 240px)',
+  l: 'minmax(236px, 1fr)',
+};
+
+const MATRIX_ROW_HEAD_WIDTH: Record<MatrixDensity, number> = {
+  s: 138,
+  m: 168,
+  l: 192,
+};
+
 export function SlotBoard({
   slots,
   allSlots,
   axes,
   viewMode,
+  density,
   rowAxis,
   colAxis,
   focusedSlotId,
   previewCandidateBySlot,
+  livePreviewBySlot,
+  liveProgress,
   onChangeRowAxis,
   onChangeColAxis,
   onPreviewCandidate,
+  onFocusSlot,
   onOpenSlot,
+  onCancelSlotJob,
 }: SlotBoardProps) {
   const axisNames = useMemo(() => Object.keys(axes), [axes]);
-  const canRenderMatrix =
-    viewMode === 'matrix' &&
-    axisNames.length >= 2 &&
-    rowAxis.length > 0 &&
-    colAxis.length > 0 &&
-    rowAxis !== colAxis &&
-    Boolean(axes[rowAxis]?.length) &&
-    Boolean(axes[colAxis]?.length);
+  const matrixLayout: MatrixLayout | null = useMemo(() => {
+    if (viewMode !== 'matrix' || axisNames.length < 2) return null;
+    return buildMatrixLayout(slots, allSlots, axes, rowAxis, colAxis);
+  }, [viewMode, axisNames.length, slots, allSlots, axes, rowAxis, colAxis]);
 
-  const matrixLayout = useMemo(() => {
-    if (!canRenderMatrix) return null;
-    const rowItems = axes[rowAxis] ?? [];
-    const colItems = axes[colAxis] ?? [];
-
-    const cellMap = new Map<string, StudioSlotView[]>();
-    const standalone: StudioSlotView[] = [];
-
-    for (const slot of slots) {
-      const rv = slot.axis_values?.[rowAxis];
-      const cv = slot.axis_values?.[colAxis];
-      if (rv && cv) {
-        const key = `${rv}\u0000${cv}`;
-        const list = cellMap.get(key) ?? [];
-        list.push(slot);
-        cellMap.set(key, list);
-      } else {
-        standalone.push(slot);
-      }
-    }
-
-    const rowAnchorByKey = new Map<string, StudioSlotView>();
-    for (const slot of allSlots) {
-      const rv = slot.axis_values?.[rowAxis];
-      if (rv && slot.is_anchor && !rowAnchorByKey.has(rv)) {
-        rowAnchorByKey.set(rv, slot);
-      }
-    }
-
-    const visibleRows = rowItems.filter((rv) =>
-      colItems.some((cv) => (cellMap.get(`${rv}\u0000${cv}`)?.length ?? 0) > 0),
-    );
-    const visibleCols = colItems.filter((cv) =>
-      visibleRows.some((rv) => (cellMap.get(`${rv}\u0000${cv}`)?.length ?? 0) > 0),
-    );
-
-    return {
-      visibleRows,
-      visibleCols,
-      cellMap,
-      rowAnchorByKey,
-      standalone,
-    };
-  }, [canRenderMatrix, axes, rowAxis, colAxis, slots, allSlots]);
-
-  if (!canRenderMatrix || !matrixLayout || matrixLayout.visibleRows.length === 0) {
+  if (!matrixLayout) {
     return (
-      <div className="slot-grid">
+      <div className={`slot-grid density-${density}`}>
         {slots.map((slot) => (
           <SlotCard
             key={slot.id}
             slot={slot}
             isFocused={focusedSlotId === slot.id}
             previewCandidateId={previewCandidateBySlot[slot.id]}
+            livePreview={livePreviewBySlot[slot.id]}
+            slotProgress={liveProgress?.slot_id === slot.id ? liveProgress : null}
             onPreviewCandidate={onPreviewCandidate}
+            onFocusSlot={onFocusSlot}
             onOpenSlot={onOpenSlot}
+            onCancelSlotJob={onCancelSlotJob}
           />
         ))}
       </div>
     );
   }
 
+  const colTrack = MATRIX_COL_TRACK[density];
+  const rowHeadWidth = MATRIX_ROW_HEAD_WIDTH[density];
+
   return (
-    <div className="matrix-stack">
+    <div className={`matrix-stack density-${density}`}>
       {axisNames.length > 2 ? (
         <div className="matrix-axis-bar">
           <label className="axis-select-label">
@@ -268,7 +319,7 @@ export function SlotBoard({
         <div
           className="matrix-table"
           style={{
-            gridTemplateColumns: `168px repeat(${matrixLayout.visibleCols.length}, minmax(176px, 1fr))`,
+            gridTemplateColumns: `${rowHeadWidth}px repeat(${matrixLayout.visibleCols.length}, ${colTrack})`,
           }}
         >
           <div className="matrix-corner">
@@ -292,6 +343,11 @@ export function SlotBoard({
               : null;
             const anchorThumb =
               resolveThumbSrc(anchorCand) ?? resolveImageSrc(anchorSlot?.ref_image_path);
+            const prog = matrixLayout.rowProgressByKey.get(rowVal);
+            const lockPct =
+              prog && prog.total > 0 ? Math.round((prog.locked / prog.total) * 100) : 0;
+            const stagedPct =
+              prog && prog.total > 0 ? Math.round((prog.staged / prog.total) * 100) : 0;
 
             return (
               <div key={rowVal} className="matrix-row-group">
@@ -310,9 +366,22 @@ export function SlotBoard({
                   </div>
                   <div className="matrix-row-meta">
                     <strong>{rowVal}</strong>
-                    <span className="tone-muted">
-                      {anchorSlot ? `앵커 ${slotStatusText(anchorSlot)}` : '그룹 행'}
+                    <span className="tone-muted num">
+                      {prog
+                        ? `${prog.locked}/${prog.total} 잠금`
+                        : anchorSlot
+                          ? `앵커 ${slotStatusText(anchorSlot)}`
+                          : '그룹 행'}
                     </span>
+                    {prog && prog.total > 0 ? (
+                      <div
+                        className="row-progress-track"
+                        title={`잠금 ${prog.locked}, 가승인 ${prog.staged}, 전체 ${prog.total}`}
+                      >
+                        <div className="row-progress-locked" style={{ width: `${lockPct}%` }} />
+                        <div className="row-progress-staged" style={{ width: `${stagedPct}%` }} />
+                      </div>
+                    ) : null}
                   </div>
                 </div>
 
@@ -330,8 +399,12 @@ export function SlotBoard({
                             compact
                             isFocused={focusedSlotId === slot.id}
                             previewCandidateId={previewCandidateBySlot[slot.id]}
+                            livePreview={livePreviewBySlot[slot.id]}
+                            slotProgress={liveProgress?.slot_id === slot.id ? liveProgress : null}
                             onPreviewCandidate={onPreviewCandidate}
+                            onFocusSlot={onFocusSlot}
                             onOpenSlot={onOpenSlot}
+                            onCancelSlotJob={onCancelSlotJob}
                           />
                         ))
                       )}
@@ -347,15 +420,19 @@ export function SlotBoard({
       {matrixLayout.standalone.length > 0 ? (
         <section className="standalone-section" aria-label="단독 및 아이콘 슬롯">
           <h2 className="section-heading">단독 · 아이콘 슬롯</h2>
-          <div className="slot-grid">
+          <div className={`slot-grid density-${density}`}>
             {matrixLayout.standalone.map((slot) => (
               <SlotCard
                 key={slot.id}
                 slot={slot}
                 isFocused={focusedSlotId === slot.id}
                 previewCandidateId={previewCandidateBySlot[slot.id]}
+                livePreview={livePreviewBySlot[slot.id]}
+                slotProgress={liveProgress?.slot_id === slot.id ? liveProgress : null}
                 onPreviewCandidate={onPreviewCandidate}
+                onFocusSlot={onFocusSlot}
                 onOpenSlot={onOpenSlot}
+                onCancelSlotJob={onCancelSlotJob}
               />
             ))}
           </div>

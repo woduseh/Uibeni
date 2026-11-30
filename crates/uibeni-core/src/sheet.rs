@@ -128,6 +128,7 @@ struct SlotRowPlan {
     selection: SelectionRecord,
     ref_source: Option<String>,
     ref_path: Option<PathBuf>,
+    ref_cached_dhash: Option<u64>,
     candidates: Vec<CandidateRecord>,
 }
 
@@ -158,6 +159,7 @@ fn plan_slot_row(
 
     let mut ref_source: Option<String> = None;
     let mut ref_path: Option<PathBuf> = None;
+    let mut ref_cached_dhash: Option<u64> = None;
 
     for dep in &slot.depends_on {
         if let Some(dep_sel) = selections.get(dep) {
@@ -170,6 +172,7 @@ fn plan_slot_row(
                     if p.is_file() {
                         ref_source = Some(format!("{dep} ({})", winner_cand.id));
                         ref_path = Some(p);
+                        ref_cached_dhash = winner_cand.dhash;
                         break;
                     }
                 }
@@ -206,6 +209,7 @@ fn plan_slot_row(
         selection,
         ref_source,
         ref_path,
+        ref_cached_dhash,
         candidates,
     })
 }
@@ -216,20 +220,20 @@ fn materialize_slot_rows_parallel(
     max_side: u32,
     inspect_roi: Option<&CropRect>,
 ) -> Result<Vec<PreparedSlotRow>> {
-    let mut unique_refs: Vec<PathBuf> = Vec::new();
+    let mut unique_refs: Vec<(PathBuf, Option<u64>)> = Vec::new();
     for rp in &row_plans {
         if let Some(ref p) = rp.ref_path {
-            if !unique_refs.iter().any(|u| u == p) {
-                unique_refs.push(p.clone());
+            if !unique_refs.iter().any(|(u, _)| u == p) {
+                unique_refs.push((p.clone(), rp.ref_cached_dhash));
             }
         }
     }
 
     let decoded_refs: HashMap<PathBuf, (Arc<RgbImage>, u64)> = unique_refs
         .into_par_iter()
-        .map(|path| -> Result<(PathBuf, (Arc<RgbImage>, u64))> {
+        .map(|(path, cached_dh)| -> Result<(PathBuf, (Arc<RgbImage>, u64))> {
             let img = load_tile_rgb(&path, None, runtime_dir, max_side, inspect_roi)?;
-            let dhash = compute_dhash64_rgb(&img);
+            let dhash = cached_dh.unwrap_or_else(|| compute_dhash64_rgb(&img));
             Ok((path, (Arc::new(img), dhash)))
         })
         .collect::<Result<HashMap<_, _>>>()?;
@@ -245,7 +249,7 @@ fn materialize_slot_rows_parallel(
             .to_string();
 
             let mut tiles = Vec::with_capacity(rp.candidates.len() + 1);
-            let mut ref_dhash: Option<u64> = None;
+            let mut ref_dhash: Option<u64> = rp.ref_cached_dhash;
 
             if let Some(ref p) = rp.ref_path {
                 if let Some((ref_img, dh)) = decoded_refs.get(p) {
@@ -278,20 +282,23 @@ fn materialize_slot_rows_parallel(
                     let mut quality_hints = Vec::new();
                     if !rp.is_anchor {
                         if let Some(rdh) = ref_dhash {
-                            let cdh = compute_dhash64_rgb(&img);
+                            let cdh = cand.dhash.unwrap_or_else(|| compute_dhash64_rgb(&img));
                             if dhash_distance(rdh, cdh) <= 2 {
                                 quality_hints.push("SAME?".to_string());
                             }
                         }
                     }
                     if cand.width >= 128 && cand.height >= 128 {
-                        let sharp = compute_sharpness_rgb(&img);
+                        let sharp = cand
+                            .sharpness
+                            .unwrap_or_else(|| compute_sharpness_rgb(&img));
                         if sharp < 8.0 {
                             quality_hints.push("BLUR?".to_string());
                         }
                     }
 
-                    let is_ingested = cand.backend.eq_ignore_ascii_case("nanobanana")
+                    let is_ingested = cand.stage == "ingest"
+                        || cand.backend.eq_ignore_ascii_case("nanobanana")
                         || cand
                             .meta
                             .get("source_kind")
@@ -299,6 +306,8 @@ fn materialize_slot_rows_parallel(
                             == Some("ingest");
                     let base_label = if is_ingested {
                         format!("{badge} NB")
+                    } else if cand.stage == "refine" {
+                        format!("{badge} REFINE")
                     } else {
                         badge.clone()
                     };
@@ -459,9 +468,17 @@ pub fn build_contact_sheet_with_options(
         .find(|s| s.id == slot_id)
         .ok_or_else(|| UibeniError::NotFound(format!("slot '{slot_id}' not found in manifest")))?;
 
-    let store = AtelierStore::open(workspace_dir)?;
+    let store = AtelierStore::open_read_only(workspace_dir)?
+        .ok_or_else(|| {
+            UibeniError::NotFound(format!(
+                "slot '{slot_id}' has no candidates to render in contact sheet"
+            ))
+        })?;
     let selections = store.list_selections()?;
-    let all_candidates = store.list_all_candidates(options.include_rejected)?;
+    let mut needed_slots = Vec::with_capacity(1 + slot.depends_on.len());
+    needed_slots.push(slot.id.clone());
+    needed_slots.extend(slot.depends_on.iter().cloned());
+    let scoped_candidates = store.list_candidates_for_slots(&needed_slots, options.include_rejected)?;
     let mut profile_cache = HashMap::new();
     let rt_dir = store.runtime_dir();
 
@@ -471,7 +488,7 @@ pub fn build_contact_sheet_with_options(
         &manifest,
         slot,
         &selections,
-        &all_candidates,
+        &scoped_candidates,
         &mut profile_cache,
     ) else {
         return Err(UibeniError::NotFound(format!(
@@ -571,9 +588,26 @@ pub fn build_mega_contact_sheets_with_options(
     }
     let manifest = load_manifest(workspace_dir)?;
     let plan = resolve_slot_plan(&manifest)?;
-    let store = AtelierStore::open(workspace_dir)?;
+    let store = AtelierStore::open_read_only(workspace_dir)?.ok_or_else(|| {
+        UibeniError::NotFound(
+            "none of the requested slots have candidates to render in mega contact sheet"
+                .to_string(),
+        )
+    })?;
     let selections = store.list_selections()?;
-    let all_candidates = store.list_all_candidates(options.include_rejected)?;
+
+    let mut needed_slots: Vec<String> = Vec::with_capacity(slot_ids.len() * 2);
+    for id in slot_ids {
+        let slot = plan
+            .slots
+            .iter()
+            .find(|s| &s.id == id)
+            .ok_or_else(|| UibeniError::NotFound(format!("slot '{id}' not found in manifest")))?;
+        needed_slots.push(slot.id.clone());
+        needed_slots.extend(slot.depends_on.iter().cloned());
+    }
+    let scoped_candidates =
+        store.list_candidates_for_slots(&needed_slots, options.include_rejected)?;
     let rt_dir = store.runtime_dir();
 
     let mut profile_cache = HashMap::new();
@@ -585,14 +619,14 @@ pub fn build_mega_contact_sheets_with_options(
             .slots
             .iter()
             .find(|s| &s.id == id)
-            .ok_or_else(|| UibeniError::NotFound(format!("slot '{id}' not found in manifest")))?;
+            .expect("validated above");
         match plan_slot_row(
             workspace_dir,
             &rt_dir,
             &manifest,
             slot,
             &selections,
-            &all_candidates,
+            &scoped_candidates,
             &mut profile_cache,
         ) {
             Some(rp) => row_plans.push(rp),
@@ -831,15 +865,31 @@ fn fill_rect(canvas: &mut RgbImage, x0: u32, y0: u32, w: u32, h: u32, color: Rgb
     let max_x = (x0 + w).min(cw);
     let max_y = (y0 + h).min(ch);
     let span_px = (max_x - x0) as usize;
-    let mut row_pattern = Vec::with_capacity(span_px * 3);
-    for _ in 0..span_px {
-        row_pattern.extend_from_slice(&color.0);
-    }
     let stride = (cw as usize) * 3;
     let raw = canvas.as_mut();
-    for y in y0..max_y {
-        let start = (y as usize) * stride + (x0 as usize) * 3;
-        raw[start..start + row_pattern.len()].copy_from_slice(&row_pattern);
+    let c = color.0;
+
+    if span_px <= 16 {
+        for y in y0..max_y {
+            let mut pos = (y as usize) * stride + (x0 as usize) * 3;
+            for _ in 0..span_px {
+                raw[pos] = c[0];
+                raw[pos + 1] = c[1];
+                raw[pos + 2] = c[2];
+                pos += 3;
+            }
+        }
+        return;
+    }
+
+    let first_start = (y0 as usize) * stride + (x0 as usize) * 3;
+    let row_len = span_px * 3;
+    for chunk in raw[first_start..first_start + row_len].as_chunks_mut::<3>().0 {
+        chunk.copy_from_slice(&c);
+    }
+    for y in (y0 + 1)..max_y {
+        let dst_start = (y as usize) * stride + (x0 as usize) * 3;
+        raw.copy_within(first_start..first_start + row_len, dst_start);
     }
 }
 

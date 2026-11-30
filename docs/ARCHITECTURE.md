@@ -9,18 +9,19 @@
 - **`crates/uibeni-core/`**: CLI·MCP·워커·Tauri 스튜디오가 공유하는 유일한 도메인 엔진.
   - `manifest.rs` · `planner.rs`: `uibeni.yaml` 파싱(YAML 1.2 strict booleans)과 다중 규칙 슬롯 전개·`@winner` DAG 검증.
   - `profile.rs`: NovelAI/ComfyUI 네이티브 프로필, `extends` 상속 병합, ComfyUI UI 그래프 JSON → API JSON 자동 컴파일러.
-  - `novelai.rs` · `comfyui.rs`: 백엔드 HTTP/WebSocket 클라이언트, V4.5 Precise Reference 캔버스 정규화, `/upload/image` 캐싱.
-  - `store.rs` · `worker.rs`: SQLite WAL(v2) 큐·후보·선별·`export_ledger`·`upload_cache` 저장소와 온디맨드 멀티-레인 Lease 워커.
-  - `sheet.rs` · `imgops.rs`: 360px 콘텐츠 주소 썸네일(`.uibeni/thumbs/`), `rayon`+SIMD 병렬 리사이즈, 단건/메가 컨택트 시트(`inspect_roi`, `SAME?`/`BLUR?` 힌트).
-  - `ingest.rs`: 외부/나노바나나 편집 준비(`prepare_edit`)·편입(`ingest`), 1-hop 계보 가드, 영역 페더링 합성(`Region Feather Lock` + Reinhard 링 색감 전이).
-  - `export.rs`: 크롭·리사이즈·메타데이터 제거·알파 보존 WebP/PNG 증분 배포, 고아 정리, `uifumi_lorebook_block` 카탈로그 생성.
-  - `service.rs` · `rpc.rs` · `config.rs` · `danbooru.rs` · `lib.rs`: 유스케이스 진입점, 스튜디오 RPC, WinCred/환경변수 시크릿, 오프라인 Danbooru 사전, 공방 초기화 프리셋.
+  - `novelai.rs` · `comfyui.rs`: 백엔드 HTTP/WebSocket 클라이언트(레인별 HTTP `Agent` Keep-Alive 재사용), V4.5 Precise Reference 캔버스 정규화, `/upload/image` 캐싱, `/object_info/{class}` 선택 조회 + TTL 캐시, ComfyUI WS 바이너리 latent 프리뷰 파싱.
+  - `store.rs` · `worker.rs` · `live_stream.rs`: SQLite WAL(v3, `PRAGMA user_version = 3`) 큐·후보·선별·`export_ledger`·`upload_cache` 저장소(읽기 전용 경로 분리, 전 쓰기 `BEGIN IMMEDIATE`, 단조 `studio_rev` O(1) 지문, 후보 `dhash`/`sharpness`/Provenance `recipe_json`·계보 저장), 영속 멀티-레인 Lease 워커, 로컬 루프백 SSE 이벤트 스트림(`LiveEventServer`, 토큰 인증).
+  - `cache.rs` · `ts_bindings.rs`: 매니페스트/프로필/워크플로/읽기 전용 DB 및 `RuntimeConfig` 상주 캐시, `ts-rs` 기반 Rust↔TS 타입 동기화(`web/generated/types.ts`).
+  - `sheet.rs` · `imgops.rs`: 360px 콘텐츠 주소 썸네일(`.uibeni/thumbs/`), `thread_local` SIMD 리사이저 + 단일 패스 썸네일·`dhash`·`sharpness` 계산, 단건/메가 컨택트 시트(`inspect_roi`, DB 캐시 기반 `SAME?`/`BLUR?` 힌트).
+  - `ingest.rs`: 외부/나노바나나 편집 준비(`prepare_edit`)·편입(`ingest`), 잠금 사전 검증 + 배치 병렬화, 1-hop 계보 가드, 영역 페더링 합성(`Region Feather Lock` + Reinhard 링 색감 전이).
+  - `export.rs`: 크롭·리사이즈(불투명 RGB 직통 경로)·메타데이터 제거·알파 보존 WebP/PNG 증분 배포, 고아 정리, `uifumi_lorebook_block` 카탈로그 생성.
+  - `service.rs` · `rpc.rs` · `config.rs` · `danbooru.rs` · `lib.rs`: 유스케이스 진입점(`unreject`, 시드/파라미터 변형 리롤, 병렬 `env status`), 스튜디오 RPC, Windows 파일 잠금 백오프 원자 쓰기(`write_atomic`), WinCred/환경변수 시크릿, 오프라인 Danbooru 사전, 공방 초기화 프리셋.
 - **`crates/uibeni-cli/` (`uibeni.exe`)**:
   - `main.rs`: `init`, `plan`, `call`, `worker`, `auth`, `lock`/`unlock`, `ingest`, `gc`, `mcp` 서브커맨드.
-  - `mcp.rs`: 무토큰 stdio JSON-RPC MCP 서버(`SERVER_INSTRUCTIONS` + 6-Tool 스키마 정의의 단일 원본).
+  - `mcp.rs`: 무토큰 stdio JSON-RPC MCP 서버(세션 단위 `RuntimeConfigCache` 보유, `SERVER_INSTRUCTIONS` + 6-Tool 스키마 정의의 단일 원본).
 - **`src-tauri/` (`uibeni-studio.exe`) + `web/`**:
-  - 프롬프트 저작기가 아닌 **시각 비교·선별·크롭·큐 모니터·원클릭 배포** 전용 Tauri v2 + React 19 스튜디오.
-  - `src-tauri/src/lib.rs`는 `notify` 감시 중 하트비트 전용 WAL 쓰기를 `studio_db_fingerprint`로 걸러 불필요한 리로드를 막는다.
+  - 프롬프트 저작기가 아닌 **시각 비교·선별·크롭·실시간 프리뷰/큐 모니터·원클릭 배포** 전용 Tauri v2 + React 19 스튜디오(`StudioClient` 추상화로 Tauri/Demo 완전 분리, 오프라인 Pretendard 번들링, Vitest 회귀 테스트).
+  - `src-tauri/src/lib.rs`는 `StudioState`에 `AtelierCache`를 상주시키고, 누락 썸네일을 백그라운드 병렬 생성해 `atelier:thumbs-ready`로 패치하며, `studio_db_fingerprint` + 자가 발신 `studio_rev` 억제로 중복 리로드를 막고, 워커 SSE 브리지로 `atelier:progress`·`atelier:preview`·`atelier:job`을 실시간 중계한다.
 
 ---
 
@@ -36,7 +37,7 @@ Git 추적 대상 **평문 레시피**와 로컬 전용 **런타임 격리 영�
 ├── refs/              # 캐릭터 마스터 기준 원화·외형 시트
 ├── .gitignore         # .uibeni/ 제외
 └── .uibeni/           # 로컬 전용 런타임 영역
-    ├── queue.db       # SQLite WAL(v2): jobs, candidates, selections, worker_lease, export_ledger, upload_cache
+    ├── queue.db       # SQLite WAL(v3): jobs, candidates(dhash/sharpness/provenance), selections, worker_lease(SSE), export_ledger, upload_cache
     ├── candidates/    # <slot_id>/<candidate_id>.png (생성 메타 보존 원본)
     ├── thumbs/        # <sha16>_360.webp (스튜디오·시트용 콘텐츠 주소 썸네일)
     ├── sheets/        # 비전 검수용 임시 컨택트 시트 (uibeni gc 정리 대상)
@@ -82,9 +83,10 @@ submitting ──▶ running (ComfyUI prompt_id 수신 / NAI 응답 대기)
 
 - **중복 과금 차단**: `submitting`을 전송 직전에 선기록하고, 전송 이후 불확실해진 작업은 `uncertain`으로 격리해 절대 자동 재시도하지 않는다. ComfyUI는 `recover`로 `/history/{prompt_id}` 결과만 회수하고, 조회 API가 없는 NovelAI는 `acknowledge_discard=true`로만 정리한다.
 - **비용·폭주·레이트리밋 가드레일**: `max_anlas = 0` 기본값, `max_images = 64` 기본 상한, NovelAI 동시성 `1` 고정 + 요청 간 랜덤 지터(`1500~3500ms` 하한).
-- **온디맨드 단일 분리 멀티-레인 워커 (`worker.rs`)**:
+- **온디맨드 단일 분리 멀티-레인 워커 (`worker.rs`, `live_stream.rs`)**:
   - 활성 `worker_lease`가 없으면 `uibeni.exe worker --workspace <dir>`을 분리 프로세스로 스폰한다.
-  - 단일 Lease 아래 `novelai` 레인(동시성 1 + 지터)과 `comfyui` 레인(WebSocket + 2-deep 프리큐잉)을 병렬 실행하고, 대기 작업이 완전히 비면 원자적 `release_lease_if_idle` + `Condvar` 신호로 즉시 종료한다(상주 데몬 없음).
+  - 단일 Lease 아래 `novelai` 레인(동시성 1 + 지터)과 `comfyui` 레인(WebSocket + 바이너리 latent 프리뷰 + 2-deep 프리큐잉)이 영속 공존하며, 형제 레인이 실행 중인 동안 유휴 레인은 `Condvar` 대기로 뒤늦은 작업을 즉시 소비한다. 양쪽 레인이 모두 유휴가 되면 원자적 `release_lease_if_idle`로 즉시 종료한다(상주 데몬 없음).
+  - 워커 생존 중 루프백 `127.0.0.1:0` SSE(`LiveEventServer`, 작업별 랜덤 토큰)를 `worker_lease`에 게시해 스튜디오에 실시간 스텝 진행률과 ComfyUI latent 프리뷰를 전달한다.
 - **시크릿 격리 (`config.rs`)**: 공방 폴더에는 키를 저장하지 않는다. 연결 설정은 `%APPDATA%\uibeni\config.yaml`, NovelAI 토큰은 Windows 자격 증명 관리자(WinCred) 또는 환경변수(`NOVELAI_API_TOKEN`, `UIBENI_COMFYUI_URL`)를 사용한다.
 
 ---

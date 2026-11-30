@@ -30,6 +30,7 @@ sha2 = "0.10"
 base64 = "0.23"
 uuid = { version = "1.11", features = ["v4"] }
 tiny_http = "0.12"
+ts-rs = { version = "12", features = ["serde-json-impl", "no-serde-warnings"] }
 notify = "7.0"
 rfd = "0.17"
 windows-sys = { version = "0.61", features = ["Win32_Security_Credentials", "Win32_Foundation"] }

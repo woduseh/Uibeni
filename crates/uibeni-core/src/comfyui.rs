@@ -3,15 +3,17 @@ use crate::{
     novelai::detect_image_ext,
     store::{runtime_dir, AtelierStore},
 };
-use image::GenericImageView;
+use image::{DynamicImage, GenericImageView};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs, io,
     net::TcpStream,
     path::Path,
+    sync::{OnceLock, RwLock},
     thread,
     time::{Duration, Instant},
 };
@@ -28,6 +30,18 @@ const MAX_OBJECT_INFO_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_JSON_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_IMAGE_BYTES: u64 = 64 * 1024 * 1024;
 const UPLOAD_CACHE_FILENAME: &str = "upload-cache.json";
+const OBJECT_INFO_CACHE_TTL: Duration = Duration::from_secs(300);
+
+#[derive(Default)]
+struct ObjectInfoCacheEntry {
+    full_map: Option<(Instant, serde_json::Map<String, Value>)>,
+    per_class: HashMap<String, (Instant, Option<Value>)>,
+}
+
+fn object_info_cache() -> &'static RwLock<HashMap<String, ObjectInfoCacheEntry>> {
+    static CACHE: OnceLock<RwLock<HashMap<String, ObjectInfoCacheEntry>>> = OnceLock::new();
+    CACHE.get_or_init(|| RwLock::new(HashMap::new()))
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComfyDeviceInfo {
@@ -70,6 +84,7 @@ pub struct ComfyImageOutput {
     pub bytes: Vec<u8>,
     pub width: u32,
     pub height: u32,
+    pub decoded: Option<DynamicImage>,
 }
 
 #[derive(Debug, Clone)]
@@ -85,6 +100,13 @@ pub struct ComfyCancelResult {
     pub removed_from_queue: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ComfyWaitAbort {
+    None,
+    Cancelled,
+    LeaseLost,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComfyProgressEvent {
     pub prompt_id: String,
@@ -93,18 +115,77 @@ pub struct ComfyProgressEvent {
     pub max: u32,
 }
 
+#[derive(Debug, Clone)]
+pub struct ComfyPreviewFrame {
+    pub mime: String,
+    pub bytes: Vec<u8>,
+}
+
 pub struct ComfyWsStream {
     socket: WebSocket<MaybeTlsStream<TcpStream>>,
 }
 
 enum WsReadOutcome {
     Json(Value),
+    Preview(ComfyPreviewFrame),
     Timeout,
     Closed,
 }
 
+// ComfyUI WS binary preview framing (server.py BinaryEventTypes):
+// type 1 (PREVIEW_IMAGE): [u32 BE type=1][u32 BE fmt (1=JPEG,2=PNG)][image bytes]
+// type 4 (PREVIEW_IMAGE_WITH_METADATA): [u32 BE type=4][u32 BE meta_len][meta json][image bytes]
+pub fn parse_comfy_binary_preview(data: &[u8]) -> Option<ComfyPreviewFrame> {
+    if data.len() < 12 {
+        return None;
+    }
+    let event_type = u32::from_be_bytes([data[0], data[1], data[2], data[3]]);
+    match event_type {
+        1 => {
+            let fmt = u32::from_be_bytes([data[4], data[5], data[6], data[7]]);
+            let payload = &data[8..];
+            if payload.is_empty() {
+                return None;
+            }
+            let mime = match fmt {
+                1 => "image/jpeg",
+                2 => "image/png",
+                _ => match detect_image_ext(payload) {
+                    Some("png") => "image/png",
+                    Some("webp") => "image/webp",
+                    Some("jpg") => "image/jpeg",
+                    _ => return None,
+                },
+            };
+            Some(ComfyPreviewFrame {
+                mime: mime.to_string(),
+                bytes: payload.to_vec(),
+            })
+        }
+        4 => {
+            let meta_len = u32::from_be_bytes([data[4], data[5], data[6], data[7]]) as usize;
+            let payload_start = 8usize.checked_add(meta_len)?;
+            if payload_start >= data.len() {
+                return None;
+            }
+            let payload = &data[payload_start..];
+            let mime = match detect_image_ext(payload) {
+                Some("png") => "image/png",
+                Some("webp") => "image/webp",
+                Some("jpg") => "image/jpeg",
+                _ => return None,
+            };
+            Some(ComfyPreviewFrame {
+                mime: mime.to_string(),
+                bytes: payload.to_vec(),
+            })
+        }
+        _ => None,
+    }
+}
+
 impl ComfyWsStream {
-    fn read_json(&mut self) -> WsReadOutcome {
+    fn read_next(&mut self) -> WsReadOutcome {
         loop {
             match self.socket.read() {
                 Ok(Message::Text(text)) => {
@@ -112,11 +193,16 @@ impl ComfyWsStream {
                         return WsReadOutcome::Json(val);
                     }
                 }
+                Ok(Message::Binary(bin)) => {
+                    if let Some(frame) = parse_comfy_binary_preview(bin.as_ref()) {
+                        return WsReadOutcome::Preview(frame);
+                    }
+                }
                 Ok(Message::Ping(payload)) => {
                     let _ = self.socket.send(Message::Pong(payload));
                 }
                 Ok(Message::Close(_)) => return WsReadOutcome::Closed,
-                Ok(Message::Binary(_) | Message::Pong(_) | Message::Frame(_)) => continue,
+                Ok(Message::Pong(_) | Message::Frame(_)) => continue,
                 Err(tungstenite::Error::Io(ref err))
                     if matches!(
                         err.kind(),
@@ -151,10 +237,20 @@ pub struct ComfyUiClient {
     agent: Agent,
     base_url: String,
     auth_header: Option<String>,
+    default_timeout_ms: u64,
 }
 
 impl ComfyUiClient {
     pub fn new(base_url: String, auth_header: Option<String>, timeout_ms: u64) -> Self {
+        Self::new_with_connect_timeout(base_url, auth_header, 10_000, timeout_ms)
+    }
+
+    pub fn new_with_connect_timeout(
+        base_url: String,
+        auth_header: Option<String>,
+        connect_timeout_ms: u64,
+        timeout_ms: u64,
+    ) -> Self {
         let tls_config = TlsConfig::builder()
             .provider(TlsProvider::NativeTls)
             .root_certs(RootCerts::PlatformVerifier)
@@ -163,13 +259,14 @@ impl ComfyUiClient {
             .tls_config(tls_config)
             .http_status_as_error(false)
             .max_redirects(0)
-            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_connect(Some(Duration::from_millis(connect_timeout_ms.max(500))))
             .timeout_global(Some(Duration::from_millis(timeout_ms.max(1_000))))
             .build();
         Self {
             agent: config.into(),
             base_url: base_url.trim_end_matches('/').to_string(),
             auth_header,
+            default_timeout_ms: timeout_ms.max(1_000),
         }
     }
 
@@ -182,8 +279,22 @@ impl ComfyUiClient {
     }
 
     fn get_bytes(&self, path: &str, limit: u64) -> Result<(u16, Vec<u8>)> {
+        self.get_bytes_with_timeout(path, limit, self.default_timeout_ms)
+    }
+
+    fn get_bytes_with_timeout(
+        &self,
+        path: &str,
+        limit: u64,
+        timeout_ms: u64,
+    ) -> Result<(u16, Vec<u8>)> {
         let url = self.url(path);
-        let mut req = self.agent.get(&url);
+        let mut req = self
+            .agent
+            .get(&url)
+            .config()
+            .timeout_global(Some(Duration::from_millis(timeout_ms.max(1_000))))
+            .build();
         if let Some(ref auth) = self.auth_header {
             req = req.header("Authorization", auth);
         }
@@ -272,6 +383,15 @@ impl ComfyUiClient {
     }
 
     pub fn fetch_object_info_map(&self) -> Result<serde_json::Map<String, Value>> {
+        if let Ok(guard) = object_info_cache().read() {
+            if let Some(entry) = guard.get(&self.base_url) {
+                if let Some((at, ref map)) = entry.full_map {
+                    if at.elapsed() < OBJECT_INFO_CACHE_TTL {
+                        return Ok(map.clone());
+                    }
+                }
+            }
+        }
         let (status, body) = self.get_bytes("object_info", MAX_OBJECT_INFO_BYTES)?;
         if !(200..300).contains(&status) {
             return Err(UibeniError::Backend {
@@ -288,7 +408,13 @@ impl ComfyUiClient {
             uncertain: false,
         })?;
         match parsed {
-            Value::Object(map) => Ok(map),
+            Value::Object(map) => {
+                if let Ok(mut guard) = object_info_cache().write() {
+                    let entry = guard.entry(self.base_url.clone()).or_default();
+                    entry.full_map = Some((Instant::now(), map.clone()));
+                }
+                Ok(map)
+            }
             _ => Err(UibeniError::Backend {
                 backend: "comfyui",
                 code: "COMFYUI_RESPONSE_INVALID".to_string(),
@@ -296,6 +422,131 @@ impl ComfyUiClient {
                 uncertain: false,
             }),
         }
+    }
+
+    /// Targeted `/object_info/{node_class}` fetcher with TTL cache and automatic
+    /// fallback to full `/object_info` when a server does not expose per-node endpoints.
+    pub fn fetch_object_info_for_classes(
+        &self,
+        classes: &[String],
+    ) -> Result<serde_json::Map<String, Value>> {
+        if classes.is_empty() {
+            return Ok(serde_json::Map::new());
+        }
+
+        let mut unique: Vec<String> = Vec::new();
+        for c in classes {
+            let trimmed = c.trim();
+            if !trimmed.is_empty() && !unique.iter().any(|u| u == trimmed) {
+                unique.push(trimmed.to_string());
+            }
+        }
+
+        let mut result = serde_json::Map::new();
+        let mut missing = Vec::new();
+        if let Ok(guard) = object_info_cache().read() {
+            if let Some(entry) = guard.get(&self.base_url) {
+                if let Some((at, ref full)) = entry.full_map {
+                    if at.elapsed() < OBJECT_INFO_CACHE_TTL {
+                        for cls in &unique {
+                            if let Some(v) = full.get(cls) {
+                                result.insert(cls.clone(), v.clone());
+                            }
+                        }
+                        return Ok(result);
+                    }
+                }
+                for cls in &unique {
+                    if let Some((at, ref val_opt)) = entry.per_class.get(cls) {
+                        if at.elapsed() < OBJECT_INFO_CACHE_TTL {
+                            if let Some(v) = val_opt {
+                                result.insert(cls.clone(), v.clone());
+                            }
+                            continue;
+                        }
+                    }
+                    missing.push(cls.clone());
+                }
+            } else {
+                missing = unique.clone();
+            }
+        } else {
+            missing = unique.clone();
+        }
+
+        if missing.is_empty() {
+            return Ok(result);
+        }
+
+        // Probe per-node endpoints in parallel; fall back to full /object_info on 404/405.
+        enum SingleFetch {
+            Found(String, Option<Value>),
+            UnsupportedEndpoint,
+        }
+
+        let fetched: Vec<Result<SingleFetch>> = missing
+            .par_iter()
+            .map(|cls| {
+                let encoded = percent_encode_segment(cls);
+                let (status, body) = self.get_bytes(&format!("object_info/{encoded}"), MAX_JSON_BYTES)?;
+                if status == 404 || status == 405 {
+                    return Ok(SingleFetch::UnsupportedEndpoint);
+                }
+                if !(200..300).contains(&status) {
+                    return Err(UibeniError::Backend {
+                        backend: "comfyui",
+                        code: "COMFYUI_HTTP_ERROR".to_string(),
+                        message: format!("GET /object_info/{cls} returned HTTP {status}"),
+                        uncertain: false,
+                    });
+                }
+                let parsed: Value = serde_json::from_slice(&body).map_err(|err| UibeniError::Backend {
+                    backend: "comfyui",
+                    code: "COMFYUI_RESPONSE_INVALID".to_string(),
+                    message: err.to_string(),
+                    uncertain: false,
+                })?;
+                let node_val = parsed.get(cls).cloned();
+                Ok(SingleFetch::Found(cls.clone(), node_val))
+            })
+            .collect();
+
+        let mut need_full_fallback = false;
+        let mut updates: Vec<(String, Option<Value>)> = Vec::new();
+        for item in fetched {
+            match item? {
+                SingleFetch::Found(cls, val_opt) => {
+                    if let Some(ref v) = val_opt {
+                        result.insert(cls.clone(), v.clone());
+                    }
+                    updates.push((cls, val_opt));
+                }
+                SingleFetch::UnsupportedEndpoint => {
+                    need_full_fallback = true;
+                    break;
+                }
+            }
+        }
+
+        if need_full_fallback {
+            let full = self.fetch_object_info_map()?;
+            for cls in &unique {
+                if let Some(v) = full.get(cls) {
+                    result.insert(cls.clone(), v.clone());
+                }
+            }
+            return Ok(result);
+        }
+
+        if let Ok(mut guard) = object_info_cache().write() {
+            let entry = guard.entry(self.base_url.clone()).or_default();
+            let now = Instant::now();
+            for (cls, val_opt) in updates {
+                entry.per_class.insert(cls, (now, val_opt));
+            }
+        }
+
+        Ok(result)
     }
 
     pub fn inspect_environment(
@@ -713,8 +964,9 @@ impl ComfyUiClient {
         }
 
         let limit = max_images.clamp(1, 16);
-        let mut images = Vec::new();
-        for (filename, subfolder, img_type) in selected.into_iter().take(limit) {
+        let to_fetch: Vec<(String, String, String)> = selected.into_iter().take(limit).collect();
+
+        let download_one = |(filename, subfolder, img_type): (String, String, String)| -> Result<ComfyImageOutput> {
             let query = format!(
                 "view?filename={}&subfolder={}&type={}",
                 percent_encode_segment(&filename),
@@ -743,14 +995,27 @@ impl ComfyUiClient {
                 uncertain: false,
             })?;
             let (width, height) = decoded.dimensions();
-            images.push(ComfyImageOutput {
+            Ok(ComfyImageOutput {
                 filename,
                 ext: ext.to_string(),
                 bytes: v_bytes,
                 width,
                 height,
-            });
-        }
+                decoded: Some(decoded),
+            })
+        };
+
+        let images: Vec<ComfyImageOutput> = if to_fetch.len() > 1 {
+            to_fetch
+                .into_par_iter()
+                .map(download_one)
+                .collect::<Result<Vec<_>>>()?
+        } else {
+            to_fetch
+                .into_iter()
+                .map(download_one)
+                .collect::<Result<Vec<_>>>()?
+        };
 
         Ok(ComfyHistoryPoll::Completed(images))
     }
@@ -783,20 +1048,27 @@ impl ComfyUiClient {
         output_node: Option<&str>,
         poll_interval_ms: u64,
         timeout_ms: u64,
-        should_abort: F,
+        mut should_abort: F,
     ) -> Result<Vec<ComfyImageOutput>>
     where
         F: FnMut() -> bool,
     {
         let mut no_ws = None;
-        self.wait_for_prompt_done(
+        self.wait_for_prompt_done_with_preview(
             &mut no_ws,
             prompt_id,
             output_node,
             16,
             poll_interval_ms,
             timeout_ms,
-            should_abort,
+            || {
+                if should_abort() {
+                    ComfyWaitAbort::Cancelled
+                } else {
+                    ComfyWaitAbort::None
+                }
+            },
+            |_| {},
             |_| {},
         )
     }
@@ -811,21 +1083,83 @@ impl ComfyUiClient {
         poll_interval_ms: u64,
         timeout_ms: u64,
         mut should_abort: F,
-        mut on_progress: P,
+        on_progress: P,
     ) -> Result<Vec<ComfyImageOutput>>
     where
         F: FnMut() -> bool,
         P: FnMut(ComfyProgressEvent),
     {
+        self.wait_for_prompt_done_with_preview(
+            ws,
+            prompt_id,
+            output_node,
+            max_images,
+            poll_interval_ms,
+            timeout_ms,
+            || {
+                if should_abort() {
+                    ComfyWaitAbort::Cancelled
+                } else {
+                    ComfyWaitAbort::None
+                }
+            },
+            on_progress,
+            |_| {},
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn wait_for_prompt_done_with_preview<F, P, V>(
+        &self,
+        ws: &mut Option<ComfyWsStream>,
+        prompt_id: &str,
+        output_node: Option<&str>,
+        max_images: usize,
+        poll_interval_ms: u64,
+        timeout_ms: u64,
+        mut check_abort: F,
+        mut on_progress: P,
+        mut on_preview: V,
+    ) -> Result<Vec<ComfyImageOutput>>
+    where
+        F: FnMut() -> ComfyWaitAbort,
+        P: FnMut(ComfyProgressEvent),
+        V: FnMut(ComfyPreviewFrame),
+    {
         let start = Instant::now();
         let deadline = Duration::from_millis(timeout_ms.max(1_000));
         let interval = Duration::from_millis(poll_interval_ms.clamp(50, 10_000));
         let mut last_http_check = Instant::now();
+        let mut last_abort_check = Instant::now() - Duration::from_secs(1);
+
+        let handle_abort = |reason: ComfyWaitAbort| -> Result<()> {
+            match reason {
+                ComfyWaitAbort::None => Ok(()),
+                ComfyWaitAbort::Cancelled => {
+                    let _ = self.cancel_prompt(prompt_id);
+                    Err(UibeniError::Backend {
+                        backend: "comfyui",
+                        code: "COMFYUI_CANCELLED".to_string(),
+                        message: format!("job '{prompt_id}' cancelled"),
+                        uncertain: false,
+                    })
+                }
+                ComfyWaitAbort::LeaseLost => Err(UibeniError::Backend {
+                    backend: "comfyui",
+                    code: "WORKER_LEASE_LOST".to_string(),
+                    message: format!("worker lease lost while awaiting '{prompt_id}'"),
+                    uncertain: true,
+                }),
+            }
+        };
+
+        handle_abort(check_abort())?;
 
         if ws.is_some() {
             match self.fetch_history_once_with_limit(prompt_id, output_node, max_images)? {
                 ComfyHistoryPoll::Completed(images) => return Ok(images),
                 ComfyHistoryPoll::Error(messages) => {
+                    handle_abort(check_abort())?;
                     return Err(UibeniError::Backend {
                         backend: "comfyui",
                         code: "COMFYUI_EXECUTION_FAILED".to_string(),
@@ -842,14 +1176,9 @@ impl ComfyUiClient {
         }
 
         loop {
-            if should_abort() {
-                let _ = self.cancel_prompt(prompt_id);
-                return Err(UibeniError::Backend {
-                    backend: "comfyui",
-                    code: "COMFYUI_CANCELLED".to_string(),
-                    message: format!("job '{prompt_id}' cancelled"),
-                    uncertain: false,
-                });
+            if last_abort_check.elapsed() >= Duration::from_millis(250) {
+                last_abort_check = Instant::now();
+                handle_abort(check_abort())?;
             }
             if start.elapsed() >= deadline {
                 return Err(UibeniError::Backend {
@@ -862,7 +1191,10 @@ impl ComfyUiClient {
 
             if let Some(stream) = ws.as_mut() {
                 let mut check_history_now = false;
-                match stream.read_json() {
+                match stream.read_next() {
+                    WsReadOutcome::Preview(frame) => {
+                        on_preview(frame);
+                    }
                     WsReadOutcome::Json(msg) => {
                         let msg_type = msg.get("type").and_then(Value::as_str).unwrap_or("");
                         let data = msg.get("data").and_then(Value::as_object);
@@ -908,6 +1240,7 @@ impl ComfyUiClient {
                                     }
                                 }
                                 "execution_error" if msg_pid == Some(prompt_id) => {
+                                    handle_abort(check_abort())?;
                                     let detail = data
                                         .and_then(|d| {
                                             d.get("exception_message").and_then(Value::as_str)
@@ -941,6 +1274,7 @@ impl ComfyUiClient {
                     match self.fetch_history_once_with_limit(prompt_id, output_node, max_images)? {
                         ComfyHistoryPoll::Completed(images) => return Ok(images),
                         ComfyHistoryPoll::Error(messages) => {
+                            handle_abort(check_abort())?;
                             return Err(UibeniError::Backend {
                                 backend: "comfyui",
                                 code: "COMFYUI_EXECUTION_FAILED".to_string(),
@@ -961,6 +1295,7 @@ impl ComfyUiClient {
             match self.fetch_history_once_with_limit(prompt_id, output_node, max_images)? {
                 ComfyHistoryPoll::Completed(images) => return Ok(images),
                 ComfyHistoryPoll::Error(messages) => {
+                    handle_abort(check_abort())?;
                     return Err(UibeniError::Backend {
                         backend: "comfyui",
                         code: "COMFYUI_EXECUTION_FAILED".to_string(),
@@ -1221,4 +1556,30 @@ fn percent_encode_segment(input: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parses_comfy_ws_binary_preview_v1_and_v4() {
+        let mut frame1 = Vec::new();
+        frame1.extend_from_slice(&1u32.to_be_bytes());
+        frame1.extend_from_slice(&1u32.to_be_bytes());
+        frame1.extend_from_slice(b"\xFF\xD8\xFF\xE0jpeg-data");
+        let parsed1 = parse_comfy_binary_preview(&frame1).unwrap();
+        assert_eq!(parsed1.mime, "image/jpeg");
+        assert!(parsed1.bytes.starts_with(b"\xFF\xD8\xFF"));
+
+        let meta = br#"{"image_type":"image/png"}"#;
+        let mut frame4 = Vec::new();
+        frame4.extend_from_slice(&4u32.to_be_bytes());
+        frame4.extend_from_slice(&(meta.len() as u32).to_be_bytes());
+        frame4.extend_from_slice(meta);
+        frame4.extend_from_slice(b"\x89PNG\r\n\x1a\npng-data");
+        let parsed4 = parse_comfy_binary_preview(&frame4).unwrap();
+        assert_eq!(parsed4.mime, "image/png");
+        assert!(parsed4.bytes.starts_with(b"\x89PNG"));
+    }
 }

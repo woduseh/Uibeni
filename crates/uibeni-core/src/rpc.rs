@@ -3,9 +3,9 @@ use crate::{
     error::Result,
     init_workspace_with_options,
     service::{
-        gc_workspace, handle_batch, handle_danbooru, handle_env, handle_export, handle_plan,
-        handle_review, handle_studio_snapshot, BatchRequest, DanbooruRequest, EnvRequest,
-        ExportRequest, PlanRequest, ReviewRequest, WorkerLauncher,
+        gc_workspace, handle_batch, handle_danbooru, handle_env, handle_export,
+        handle_list_rejected, handle_plan, handle_review, handle_studio_snapshot, BatchRequest,
+        DanbooruRequest, EnvRequest, ExportRequest, PlanRequest, ReviewRequest, WorkerLauncher,
     },
     store::{AtelierStore, CropRect},
     worker::ensure_worker_spawned,
@@ -53,6 +53,15 @@ pub enum RpcRequest {
         workspace_dir: String,
         slot_id: String,
     },
+    UnrejectCandidate {
+        workspace_dir: String,
+        slot_id: String,
+        candidate_id: String,
+    },
+    ListRejected {
+        workspace_dir: String,
+        slot_id: String,
+    },
     SetCrop {
         workspace_dir: String,
         slot_id: String,
@@ -87,6 +96,8 @@ impl RpcRequest {
             | Self::LockPick { workspace_dir, .. }
             | Self::LockAllStaged { workspace_dir }
             | Self::UnlockSlot { workspace_dir, .. }
+            | Self::UnrejectCandidate { workspace_dir, .. }
+            | Self::ListRejected { workspace_dir, .. }
             | Self::SetCrop { workspace_dir, .. }
             | Self::SetCropBatch { workspace_dir, .. }
             | Self::Gc { workspace_dir, .. } => Some(workspace_dir.as_str()),
@@ -145,7 +156,9 @@ pub fn dispatch_rpc(request: RpcRequest) -> Result<Value> {
         } => {
             let ws = Path::new(&workspace_dir);
             let mut store = AtelierStore::open(ws)?;
+            let prev_studio_rev = store.studio_rev()?;
             let (selection, promoted) = store.stage_pick(&slot_id, &candidate_id)?;
+            let studio_rev = store.studio_rev()?;
             let worker_started = if promoted > 0 && !store.is_paused()? {
                 ensure_worker_spawned(ws).unwrap_or(false)
             } else {
@@ -155,6 +168,8 @@ pub fn dispatch_rpc(request: RpcRequest) -> Result<Value> {
                 "selection": selection,
                 "promoted_waiting_jobs": promoted,
                 "worker_started": worker_started,
+                "prev_studio_rev": prev_studio_rev,
+                "studio_rev": studio_rev,
             }))
         }
         RpcRequest::LockPick {
@@ -164,7 +179,9 @@ pub fn dispatch_rpc(request: RpcRequest) -> Result<Value> {
         } => {
             let ws = Path::new(&workspace_dir);
             let mut store = AtelierStore::open(ws)?;
+            let prev_studio_rev = store.studio_rev()?;
             let (selection, promoted) = store.lock_pick(&slot_id, &candidate_id)?;
+            let studio_rev = store.studio_rev()?;
             let worker_started = if promoted > 0 && !store.is_paused()? {
                 ensure_worker_spawned(ws).unwrap_or(false)
             } else {
@@ -174,12 +191,16 @@ pub fn dispatch_rpc(request: RpcRequest) -> Result<Value> {
                 "selection": selection,
                 "promoted_waiting_jobs": promoted,
                 "worker_started": worker_started,
+                "prev_studio_rev": prev_studio_rev,
+                "studio_rev": studio_rev,
             }))
         }
         RpcRequest::LockAllStaged { workspace_dir } => {
             let ws = Path::new(&workspace_dir);
             let mut store = AtelierStore::open(ws)?;
+            let prev_studio_rev = store.studio_rev()?;
             let (selections, promoted) = store.lock_all_staged()?;
+            let studio_rev = store.studio_rev()?;
             let worker_started = if promoted > 0 && !store.is_paused()? {
                 ensure_worker_spawned(ws).unwrap_or(false)
             } else {
@@ -190,6 +211,8 @@ pub fn dispatch_rpc(request: RpcRequest) -> Result<Value> {
                 "selections": selections,
                 "promoted_waiting_jobs": promoted,
                 "worker_started": worker_started,
+                "prev_studio_rev": prev_studio_rev,
+                "studio_rev": studio_rev,
             }))
         }
         RpcRequest::UnlockSlot {
@@ -197,8 +220,37 @@ pub fn dispatch_rpc(request: RpcRequest) -> Result<Value> {
             slot_id,
         } => {
             let mut store = AtelierStore::open(Path::new(&workspace_dir))?;
+            let prev_studio_rev = store.studio_rev()?;
             let selection = store.unlock_slot(&slot_id)?;
-            Ok(json!({ "selection": selection }))
+            let studio_rev = store.studio_rev()?;
+            Ok(json!({
+                "selection": selection,
+                "prev_studio_rev": prev_studio_rev,
+                "studio_rev": studio_rev,
+            }))
+        }
+        RpcRequest::UnrejectCandidate {
+            workspace_dir,
+            slot_id,
+            candidate_id,
+        } => {
+            let mut store = AtelierStore::open(Path::new(&workspace_dir))?;
+            let prev_studio_rev = store.studio_rev()?;
+            let restored = store.unreject_candidates(&slot_id, &[candidate_id], false)?;
+            let studio_rev = store.studio_rev()?;
+            Ok(json!({
+                "slot_id": slot_id,
+                "restored_count": restored,
+                "prev_studio_rev": prev_studio_rev,
+                "studio_rev": studio_rev,
+            }))
+        }
+        RpcRequest::ListRejected {
+            workspace_dir,
+            slot_id,
+        } => {
+            let list = handle_list_rejected(Path::new(&workspace_dir), &slot_id)?;
+            Ok(serde_json::to_value(list)?)
         }
         RpcRequest::SetCrop {
             workspace_dir,
@@ -206,8 +258,14 @@ pub fn dispatch_rpc(request: RpcRequest) -> Result<Value> {
             crop,
         } => {
             let mut store = AtelierStore::open(Path::new(&workspace_dir))?;
+            let prev_studio_rev = store.studio_rev()?;
             let selection = store.set_slot_crop(&slot_id, crop, false)?;
-            Ok(json!({ "selection": selection }))
+            let studio_rev = store.studio_rev()?;
+            Ok(json!({
+                "selection": selection,
+                "prev_studio_rev": prev_studio_rev,
+                "studio_rev": studio_rev,
+            }))
         }
         RpcRequest::SetCropBatch {
             workspace_dir,
@@ -215,11 +273,15 @@ pub fn dispatch_rpc(request: RpcRequest) -> Result<Value> {
             crop,
         } => {
             let mut store = AtelierStore::open(Path::new(&workspace_dir))?;
-            let mut updated = Vec::with_capacity(slot_ids.len());
-            for sid in &slot_ids {
-                updated.push(store.set_slot_crop(sid, crop.clone(), false)?);
-            }
-            Ok(json!({ "updated_count": updated.len(), "selections": updated }))
+            let prev_studio_rev = store.studio_rev()?;
+            let updated = store.set_slot_crop_batch(&slot_ids, crop, false)?;
+            let studio_rev = store.studio_rev()?;
+            Ok(json!({
+                "updated_count": updated.len(),
+                "selections": updated,
+                "prev_studio_rev": prev_studio_rev,
+                "studio_rev": studio_rev,
+            }))
         }
         RpcRequest::Gc {
             workspace_dir,
@@ -274,7 +336,7 @@ mod tests {
         assert_eq!(initial["empty_slots"], json!(9));
         assert!(!dir.path().join(".uibeni").exists());
 
-        let store = AtelierStore::open(dir.path()).unwrap();
+        let mut store = AtelierStore::open(dir.path()).unwrap();
         let rel = "candidates/Char_Home_default/cand_a.png";
         write_atomic(&store.runtime_dir().join(rel), b"png-placeholder").unwrap();
         store
@@ -292,6 +354,12 @@ mod tests {
                 rejected: false,
                 meta: json!({}),
                 created_at: now_epoch_ms(),
+                dhash: Some(0x1234_5678_9abc_def0),
+                sharpness: Some(18.5),
+                stage: "final".into(),
+                parent_candidate_id: None,
+                generation_hop: 0,
+                recipe: Some(json!({ "model": "nai-diffusion-4-5-full", "seed": 7 })),
             })
             .unwrap();
         drop(store);
@@ -348,14 +416,64 @@ mod tests {
         drop(store);
 
         let lock_all = dispatch_rpc(RpcRequest::LockAllStaged {
-            workspace_dir: ws_str,
+            workspace_dir: ws_str.clone(),
         })
         .unwrap();
         assert_eq!(lock_all["locked_count"], json!(1));
+        assert!(lock_all["studio_rev"].as_i64().unwrap_or(0) > 0);
         let store = AtelierStore::open(dir.path()).unwrap();
         assert!(matches!(
             store.get_selection("Char_Home_default").unwrap().state,
             crate::manifest::SelectionState::Locked { .. }
         ));
+        drop(store);
+
+        let batch_crop = dispatch_rpc(RpcRequest::SetCropBatch {
+            workspace_dir: ws_str.clone(),
+            slot_ids: vec!["Char_Home_default".into(), "Char_Home_smile".into()],
+            crop: Some(CropRect {
+                x: 0.05,
+                y: 0.05,
+                w: 0.9,
+                h: 0.9,
+            }),
+        })
+        .unwrap();
+        assert_eq!(batch_crop["updated_count"], json!(2));
+
+        dispatch_rpc(RpcRequest::UnlockSlot {
+            workspace_dir: ws_str.clone(),
+            slot_id: "Char_Home_default".into(),
+        })
+        .unwrap();
+        dispatch_rpc(RpcRequest::Review(Box::new(ReviewRequest {
+            workspace_dir: ws_str.clone(),
+            action: "reject".into(),
+            slot_id: Some("Char_Home_default".into()),
+            candidate_id: Some("cand_a".into()),
+            ..Default::default()
+        })))
+        .unwrap();
+        let rejected = dispatch_rpc(RpcRequest::ListRejected {
+            workspace_dir: ws_str.clone(),
+            slot_id: "Char_Home_default".into(),
+        })
+        .unwrap();
+        assert_eq!(rejected.as_array().unwrap().len(), 1);
+        assert_eq!(rejected[0]["id"], json!("cand_a"));
+
+        let restored = dispatch_rpc(RpcRequest::UnrejectCandidate {
+            workspace_dir: ws_str.clone(),
+            slot_id: "Char_Home_default".into(),
+            candidate_id: "cand_a".into(),
+        })
+        .unwrap();
+        assert_eq!(restored["restored_count"], json!(1));
+        let rejected_after = dispatch_rpc(RpcRequest::ListRejected {
+            workspace_dir: ws_str,
+            slot_id: "Char_Home_default".into(),
+        })
+        .unwrap();
+        assert!(rejected_after.as_array().unwrap().is_empty());
     }
 }

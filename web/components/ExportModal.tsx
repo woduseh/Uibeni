@@ -1,6 +1,7 @@
 import { Check, Copy, Download, FileCheck2, X } from 'lucide-react';
-import { useState } from 'react';
-import type { ExportReport } from '../types';
+import { useEffect, useRef, useState } from 'react';
+import type { ExportReport, ToastItem } from '../types';
+import { ToastStack } from './ToastStack';
 
 interface ExportModalProps {
   workspaceName: string;
@@ -16,6 +17,8 @@ interface ExportModalProps {
     pruneOrphans: boolean,
   ) => Promise<void>;
   onClose: () => void;
+  toasts?: ToastItem[];
+  onDismissToast?: (id: string) => void;
 }
 
 function statusLabel(status?: string): string {
@@ -40,11 +43,26 @@ export function ExportModal({
   report,
   onRunExport,
   onClose,
+  toasts = [],
+  onDismissToast,
 }: ExportModalProps) {
   const [includeStaged, setIncludeStaged] = useState(false);
   const [force, setForce] = useState(false);
   const [pruneOrphans, setPruneOrphans] = useState(false);
   const [copiedMode, setCopiedMode] = useState<'none' | 'lorebook' | 'json'>('none');
+  const dialogRef = useRef<HTMLDialogElement | null>(null);
+
+  useEffect(() => {
+    const dialog = dialogRef.current;
+    if (dialog && !dialog.open) {
+      dialog.showModal();
+    }
+    return () => {
+      if (dialog?.open) {
+        dialog.close();
+      }
+    };
+  }, []);
 
   async function handleCopy(mode: 'lorebook' | 'json') {
     if (!report) return;
@@ -60,9 +78,13 @@ export function ExportModal({
 
   return (
     <dialog
-      open
+      ref={dialogRef}
       className="modal-backdrop"
       aria-label="봇 에셋 WebP 배포"
+      onCancel={(event) => {
+        event.preventDefault();
+        onClose();
+      }}
       onMouseDown={(event) => {
         if (event.target === event.currentTarget) {
           onClose();
@@ -199,6 +221,7 @@ export function ExportModal({
           ) : null}
         </div>
       </div>
+      {onDismissToast ? <ToastStack toasts={toasts} onDismiss={onDismissToast} /> : null}
     </dialog>
   );
 }

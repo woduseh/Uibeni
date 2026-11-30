@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
 pub struct PreflightIssue {
     pub severity: String,
     pub code: String,
@@ -58,7 +60,7 @@ pub struct SlotPlanSummary {
     pub locked_slots: usize,
     #[serde(default)]
     pub estimated_anlas_total: u32,
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default)]
     pub preflight_issues: Vec<PreflightIssue>,
     pub slots: Vec<ResolvedSlot>,
 }

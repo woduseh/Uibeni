@@ -7,6 +7,9 @@ export default defineConfig({
     host: '127.0.0.1',
     port: 5176,
     strictPort: true,
+    watch: {
+      ignored: ['**/target/**', '**/crates/**', '**/src-tauri/**'],
+    },
   },
   build: {
     outDir: 'dist',

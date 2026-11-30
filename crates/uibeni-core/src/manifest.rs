@@ -75,6 +75,8 @@ pub struct AxisItem {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
 pub enum SlotRole {
     #[default]
     Inline,
@@ -162,6 +164,8 @@ pub struct SlotRule {
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
 pub enum SelectionState {
     #[default]
     Empty,

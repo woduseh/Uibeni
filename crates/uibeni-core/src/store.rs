@@ -2,7 +2,7 @@ use crate::{
     error::{Result, UibeniError},
     manifest::SelectionState,
 };
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -15,14 +15,21 @@ use std::{
 pub const UIBENI_RUNTIME_DIR: &str = ".uibeni";
 pub const QUEUE_DB_FILENAME: &str = "queue.db";
 pub const DEFAULT_LEASE_TTL_MS: i64 = 15_000;
+pub const SCHEMA_VERSION: i32 = 3;
 
 const JOB_SELECT_COLS: &str = "id, batch_id, slot_id, profile_path, backend, sample_index, seed,
     status, depends_on_json, estimated_anlas, remote_job_id, candidate_id,
     error_code, error_message, diagnostic_json, created_at, updated_at,
-    batch_size, stage, parent_candidate_id";
+    batch_size, stage, parent_candidate_id, params_override_json";
+
+const CANDIDATE_SELECT_COLS: &str = "id, slot_id, job_id, backend, profile_path, file_rel_path,
+    sha256, width, height, seed, rejected, meta_json, created_at,
+    dhash, sharpness, stage, parent_candidate_id, generation_hop, recipe_json";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
 pub enum JobStatus {
     Queued,
     WaitingAnchor,
@@ -75,6 +82,8 @@ impl JobStatus {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
 pub struct CropRect {
     pub x: f64,
     pub y: f64,
@@ -105,6 +114,61 @@ impl CropRect {
     }
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
+pub struct JobParamsOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cfg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denoise: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strength: Option<f64>,
+}
+
+impl JobParamsOverride {
+    pub fn is_empty(&self) -> bool {
+        self.scale.is_none()
+            && self.cfg.is_none()
+            && self.denoise.is_none()
+            && self.strength.is_none()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if let Some(v) = self.scale {
+            if !v.is_finite() || !(0.0..=10.0).contains(&v) {
+                return Err(UibeniError::Manifest(format!(
+                    "params_override.scale must be 0.0..=10.0, got {v}"
+                )));
+            }
+        }
+        if let Some(v) = self.cfg {
+            if !v.is_finite() || !(0.0..=30.0).contains(&v) {
+                return Err(UibeniError::Manifest(format!(
+                    "params_override.cfg must be 0.0..=30.0, got {v}"
+                )));
+            }
+        }
+        if let Some(v) = self.denoise {
+            if !v.is_finite() || !(0.01..=1.0).contains(&v) {
+                return Err(UibeniError::Manifest(format!(
+                    "params_override.denoise must be 0.01..=1.0, got {v}"
+                )));
+            }
+        }
+        if let Some(v) = self.strength {
+            if !v.is_finite() || !(0.01..=0.99).contains(&v) {
+                return Err(UibeniError::Manifest(format!(
+                    "params_override.strength must be 0.01..=0.99, got {v}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 fn default_job_batch_size() -> u32 {
     1
 }
@@ -114,6 +178,8 @@ fn default_job_stage() -> String {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
 pub struct JobRecord {
     pub id: String,
     pub batch_id: String,
@@ -121,6 +187,7 @@ pub struct JobRecord {
     pub profile_path: String,
     pub backend: String,
     pub sample_index: u32,
+    #[cfg_attr(test, ts(type = "number"))]
     pub seed: u64,
     pub status: JobStatus,
     pub depends_on: Vec<String>,
@@ -131,12 +198,17 @@ pub struct JobRecord {
     pub stage: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_candidate_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params_override: Option<JobParamsOverride>,
     pub remote_job_id: Option<String>,
     pub candidate_id: Option<String>,
     pub error_code: Option<String>,
     pub error_message: Option<String>,
+    #[cfg_attr(test, ts(type = "unknown | null"))]
     pub diagnostic: Option<Value>,
+    #[cfg_attr(test, ts(type = "number"))]
     pub created_at: i64,
+    #[cfg_attr(test, ts(type = "number"))]
     pub updated_at: i64,
 }
 
@@ -154,6 +226,7 @@ pub struct NewJobInput {
     pub batch_size: u32,
     pub stage: String,
     pub parent_candidate_id: Option<String>,
+    pub params_override: Option<JobParamsOverride>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -171,6 +244,18 @@ pub struct CandidateRecord {
     pub rejected: bool,
     pub meta: Value,
     pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dhash: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharpness: Option<f32>,
+    #[serde(default = "default_job_stage")]
+    pub stage: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_candidate_id: Option<String>,
+    #[serde(default)]
+    pub generation_hop: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -183,16 +268,32 @@ pub struct SelectionRecord {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
 pub struct WorkerLeaseInfo {
     pub worker_id: String,
     pub pid: u32,
+    #[cfg_attr(test, ts(type = "number"))]
     pub started_at: i64,
+    #[cfg_attr(test, ts(type = "number"))]
     pub heartbeat_at: i64,
+    #[cfg_attr(test, ts(type = "number"))]
     pub expires_at: i64,
     pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_port: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerStreamEndpoint {
+    pub worker_id: String,
+    pub port: u16,
+    pub token: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
 pub struct QueueCounts {
     pub queued: usize,
     pub waiting_anchor: usize,
@@ -266,14 +367,23 @@ pub fn queue_db_path(workspace_dir: &Path) -> PathBuf {
 impl AtelierStore {
     pub fn open(workspace_dir: &Path) -> Result<Self> {
         let rt = runtime_dir(workspace_dir);
-        fs::create_dir_all(rt.join("candidates"))?;
-        fs::create_dir_all(rt.join("sheets"))?;
-        fs::create_dir_all(rt.join("thumbs"))?;
+        let cands_dir = rt.join("candidates");
+        let sheets_dir = rt.join("sheets");
+        let thumbs_dir = rt.join("thumbs");
+        if !cands_dir.is_dir() {
+            fs::create_dir_all(&cands_dir)?;
+        }
+        if !sheets_dir.is_dir() {
+            fs::create_dir_all(&sheets_dir)?;
+        }
+        if !thumbs_dir.is_dir() {
+            fs::create_dir_all(&thumbs_dir)?;
+        }
 
         let db_path = queue_db_path(workspace_dir);
         let conn = Connection::open(&db_path)?;
-        configure_connection(&conn)?;
-        init_schema(&conn)?;
+        configure_rw_connection(&conn)?;
+        ensure_schema_current(&conn)?;
 
         Ok(Self {
             workspace_dir: workspace_dir.to_path_buf(),
@@ -287,8 +397,33 @@ impl AtelierStore {
             return Ok(None);
         }
         let conn = Connection::open(&db_path)?;
-        configure_connection(&conn)?;
-        init_schema(&conn)?;
+        configure_rw_connection(&conn)?;
+        ensure_schema_current(&conn)?;
+        Ok(Some(Self {
+            workspace_dir: workspace_dir.to_path_buf(),
+            conn,
+        }))
+    }
+
+    pub fn open_read_only(workspace_dir: &Path) -> Result<Option<Self>> {
+        let db_path = queue_db_path(workspace_dir);
+        if !db_path.is_file() {
+            return Ok(None);
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&db_path, flags)?;
+        configure_ro_connection(&conn)?;
+        let ver = read_user_version(&conn)?;
+        if ver < SCHEMA_VERSION {
+            drop(conn);
+            let _ = Self::open_if_exists(workspace_dir)?;
+            let upgraded = Connection::open_with_flags(&db_path, flags)?;
+            configure_ro_connection(&upgraded)?;
+            return Ok(Some(Self {
+                workspace_dir: workspace_dir.to_path_buf(),
+                conn: upgraded,
+            }));
+        }
         Ok(Some(Self {
             workspace_dir: workspace_dir.to_path_buf(),
             conn,
@@ -296,16 +431,7 @@ impl AtelierStore {
     }
 
     pub fn open_existing_lightweight(workspace_dir: &Path) -> Result<Option<Self>> {
-        let db_path = queue_db_path(workspace_dir);
-        if !db_path.is_file() {
-            return Ok(None);
-        }
-        let conn = Connection::open(&db_path)?;
-        configure_connection(&conn)?;
-        Ok(Some(Self {
-            workspace_dir: workspace_dir.to_path_buf(),
-            conn,
-        }))
+        Self::open_if_exists(workspace_dir)
     }
 
     pub fn workspace_dir(&self) -> &Path {
@@ -314,6 +440,15 @@ impl AtelierStore {
 
     pub fn runtime_dir(&self) -> PathBuf {
         runtime_dir(&self.workspace_dir)
+    }
+
+    pub fn studio_rev(&self) -> Result<i64> {
+        let rev: i64 = self.conn.query_row(
+            "SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM schema_meta WHERE key = 'studio_rev'), 0)",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(rev)
     }
 
     pub fn is_paused(&self) -> Result<bool> {
@@ -328,13 +463,18 @@ impl AtelierStore {
         Ok(val.as_deref() == Some("1"))
     }
 
-    pub fn set_paused(&self, paused: bool) -> Result<()> {
+    pub fn set_paused(&mut self, paused: bool) -> Result<()> {
         let val = if paused { "1" } else { "0" };
-        self.conn.execute(
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
             "INSERT INTO schema_meta (key, value) VALUES ('queue_paused', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
             params![val],
         )?;
+        bump_studio_rev_in_tx(&tx)?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -342,8 +482,11 @@ impl AtelierStore {
         let now = now_epoch_ms();
         let tx = self
             .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let inserted = enqueue_batch_in_tx(&tx, jobs, now)?;
+        if !inserted.is_empty() {
+            bump_studio_rev_in_tx(&tx)?;
+        }
         tx.commit()?;
         Ok(inserted)
     }
@@ -357,7 +500,8 @@ impl AtelierStore {
         let now = now_epoch_ms();
         let tx = self
             .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut mutated = false;
 
         for slot_id in clear_slots {
             let current = get_selection_in_tx(&tx, slot_id)?;
@@ -370,6 +514,7 @@ impl AtelierStore {
                      WHERE slot_id = ?3",
                     params![if by_agent { "agent" } else { "user" }, now, slot_id],
                 )?;
+                mutated = true;
             }
         }
 
@@ -379,8 +524,12 @@ impl AtelierStore {
                  ON CONFLICT(key) DO UPDATE SET value = '0'",
                 [],
             )?;
+            mutated = true;
         }
         let inserted = enqueue_batch_in_tx(&tx, jobs, now)?;
+        if mutated || !inserted.is_empty() {
+            bump_studio_rev_in_tx(&tx)?;
+        }
         tx.commit()?;
         Ok(inserted)
     }
@@ -393,7 +542,7 @@ impl AtelierStore {
         let actor = if input.by_agent { "agent" } else { "user" };
         let tx = self
             .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let mut affected_slots: BTreeSet<&str> = BTreeSet::new();
         for slot_id in input.rejects.keys() {
@@ -591,6 +740,15 @@ impl AtelierStore {
 
         let promoted_waiting_jobs = promote_waiting_in_tx(&tx, now)?;
 
+        if rejected_count > 0
+            || staged_count > 0
+            || cropped_count > 0
+            || promoted_waiting_jobs > 0
+            || !reroll_inserted.is_empty()
+        {
+            bump_studio_rev_in_tx(&tx)?;
+        }
+
         let mut selections = BTreeMap::new();
         for slot_id in resolved_picks.keys().chain(input.crops.keys()) {
             if !selections.contains_key(slot_id) {
@@ -611,8 +769,13 @@ impl AtelierStore {
 
     pub fn promote_waiting_jobs(&mut self) -> Result<usize> {
         let now = now_epoch_ms();
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let promoted = promote_waiting_in_tx(&tx, now)?;
+        if promoted > 0 {
+            bump_studio_rev_in_tx(&tx)?;
+        }
         tx.commit()?;
         Ok(promoted)
     }
@@ -634,8 +797,11 @@ impl AtelierStore {
         }
         let tx = self
             .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let _ = promote_waiting_in_tx(&tx, now_epoch_ms())?;
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let promoted = promote_waiting_in_tx(&tx, now_epoch_ms())?;
+        if promoted > 0 {
+            bump_studio_rev_in_tx(&tx)?;
+        }
         let next = if let Some(be) = backend {
             let sql = format!(
                 "SELECT {JOB_SELECT_COLS}
@@ -659,9 +825,33 @@ impl AtelierStore {
         Ok(next)
     }
 
-    pub fn mark_job_submitting(&self, job_id: &str) -> Result<()> {
+    pub fn fail_unknown_backend_jobs(&mut self) -> Result<usize> {
         let now = now_epoch_ms();
-        let updated = self.conn.execute(
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE jobs
+             SET status = 'failed',
+                 error_code = 'UNSUPPORTED_BACKEND',
+                 error_message = 'job backend is not handled by any active worker lane',
+                 updated_at = ?1
+             WHERE status = 'queued' AND backend NOT IN ('novelai', 'comfyui')",
+            params![now],
+        )?;
+        if updated > 0 {
+            bump_studio_rev_in_tx(&tx)?;
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn mark_job_submitting(&mut self, job_id: &str) -> Result<()> {
+        let now = now_epoch_ms();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
             "UPDATE jobs SET status = 'submitting', updated_at = ?1
              WHERE id = ?2 AND status = 'queued'",
             params![now, job_id],
@@ -671,16 +861,25 @@ impl AtelierStore {
                 "job '{job_id}' could not transition queued -> submitting"
             )));
         }
+        bump_studio_rev_in_tx(&tx)?;
+        tx.commit()?;
         Ok(())
     }
 
-    pub fn mark_job_running(&self, job_id: &str, remote_job_id: Option<&str>) -> Result<()> {
+    pub fn mark_job_running(&mut self, job_id: &str, remote_job_id: Option<&str>) -> Result<()> {
         let now = now_epoch_ms();
-        self.conn.execute(
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
             "UPDATE jobs SET status = 'running', remote_job_id = COALESCE(?1, remote_job_id), updated_at = ?2
              WHERE id = ?3 AND status IN ('submitting', 'running', 'uncertain')",
             params![remote_job_id, now, job_id],
         )?;
+        if updated > 0 {
+            bump_studio_rev_in_tx(&tx)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -730,7 +929,7 @@ impl AtelierStore {
         let now = now_epoch_ms();
         let tx = self
             .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let expected_sql = if from_uncertain {
             "UPDATE jobs
              SET status = 'completed', candidate_id = ?1, error_code = NULL, error_message = NULL, updated_at = ?2
@@ -741,28 +940,7 @@ impl AtelierStore {
              WHERE id = ?3 AND status IN ('submitting', 'running')"
         };
         for candidate in candidates {
-            let meta_json = serde_json::to_string(&candidate.meta)?;
-            tx.execute(
-                "INSERT INTO candidates (
-                    id, slot_id, job_id, backend, profile_path, file_rel_path,
-                    sha256, width, height, seed, rejected, meta_json, created_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-                params![
-                    candidate.id,
-                    candidate.slot_id,
-                    candidate.job_id,
-                    candidate.backend,
-                    candidate.profile_path,
-                    candidate.file_rel_path,
-                    candidate.sha256,
-                    candidate.width as i64,
-                    candidate.height as i64,
-                    candidate.seed as i64,
-                    if candidate.rejected { 1 } else { 0 },
-                    meta_json,
-                    candidate.created_at,
-                ],
-            )?;
+            insert_candidate_in_tx(&tx, candidate)?;
         }
         let updated = tx.execute(expected_sql, params![first.id, now, job_id])?;
         if updated == 0 {
@@ -770,38 +948,98 @@ impl AtelierStore {
                 "job '{job_id}' changed state before completion (cancelled or lease fenced)"
             )));
         }
+        bump_studio_rev_in_tx(&tx)?;
         tx.commit()?;
         Ok(())
     }
 
-    pub fn insert_candidate_standalone(&self, candidate: &CandidateRecord) -> Result<()> {
-        let meta_json = serde_json::to_string(&candidate.meta)?;
-        self.conn.execute(
-            "INSERT INTO candidates (
-                id, slot_id, job_id, backend, profile_path, file_rel_path,
-                sha256, width, height, seed, rejected, meta_json, created_at
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
-            params![
-                candidate.id,
-                candidate.slot_id,
-                candidate.job_id,
-                candidate.backend,
-                candidate.profile_path,
-                candidate.file_rel_path,
-                candidate.sha256,
-                candidate.width as i64,
-                candidate.height as i64,
-                candidate.seed as i64,
-                if candidate.rejected { 1 } else { 0 },
-                meta_json,
-                candidate.created_at,
-            ],
-        )?;
+    pub fn insert_candidate_standalone(&mut self, candidate: &CandidateRecord) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        insert_candidate_in_tx(&tx, candidate)?;
+        bump_studio_rev_in_tx(&tx)?;
+        tx.commit()?;
         Ok(())
+    }
+
+    pub fn insert_candidates_and_stage_batch(
+        &mut self,
+        items: &[(CandidateRecord, bool)],
+    ) -> Result<(Vec<(String, SelectionState)>, usize)> {
+        let now = now_epoch_ms();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        for (cand, auto_stage) in items {
+            if *auto_stage {
+                let current = get_selection_in_tx(&tx, &cand.slot_id)?;
+                if !current.state.can_agent_update() {
+                    return Err(UibeniError::SlotLocked(cand.slot_id.clone()));
+                }
+            }
+        }
+
+        let mut results = Vec::with_capacity(items.len());
+        let mut any_staged = false;
+        for (cand, auto_stage) in items {
+            insert_candidate_in_tx(&tx, cand)?;
+            if *auto_stage {
+                tx.execute(
+                    "INSERT INTO selections (slot_id, state, candidate_id, crop_json, updated_by, updated_at)
+                     VALUES (?1, 'staged', ?2, NULL, 'agent', ?3)
+                     ON CONFLICT(slot_id) DO UPDATE SET
+                       state = 'staged',
+                       candidate_id = excluded.candidate_id,
+                       updated_by = 'agent',
+                       updated_at = excluded.updated_at",
+                    params![cand.slot_id, cand.id, now],
+                )?;
+                any_staged = true;
+            }
+            let active_cands = list_active_candidates_in_tx(&tx, &cand.slot_id)?;
+            let badge_num = active_cands
+                .iter()
+                .position(|c| c.id == cand.id)
+                .map(|idx| idx + 1)
+                .unwrap_or(active_cands.len());
+            let sel = get_selection_in_tx(&tx, &cand.slot_id)?;
+            results.push((format!("#{badge_num}"), sel.state));
+        }
+
+        let promoted = if any_staged {
+            promote_waiting_in_tx(&tx, now)?
+        } else {
+            0
+        };
+        if !items.is_empty() {
+            bump_studio_rev_in_tx(&tx)?;
+        }
+        tx.commit()?;
+        Ok((results, promoted))
+    }
+
+    pub fn update_candidate_metrics(&mut self, updates: &[(String, u64, f32)]) -> Result<usize> {
+        if updates.is_empty() {
+            return Ok(0);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut changed = 0usize;
+        for (cid, dhash, sharpness) in updates {
+            changed += tx.execute(
+                "UPDATE candidates SET dhash = ?1, sharpness = ?2 WHERE id = ?3",
+                params![*dhash as i64, f64::from(*sharpness), cid],
+            )?;
+        }
+        tx.commit()?;
+        Ok(changed)
     }
 
     pub fn fail_job(
-        &self,
+        &mut self,
         job_id: &str,
         error_code: &str,
         error_message: &str,
@@ -809,17 +1047,51 @@ impl AtelierStore {
     ) -> Result<()> {
         let now = now_epoch_ms();
         let diag_str = diagnostic.map(serde_json::to_string).transpose()?;
-        self.conn.execute(
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
             "UPDATE jobs
              SET status = 'failed', error_code = ?1, error_message = ?2, diagnostic_json = COALESCE(?3, diagnostic_json), updated_at = ?4
-             WHERE id = ?5",
+             WHERE id = ?5
+               AND status IN ('queued', 'waiting_anchor', 'submitting', 'running', 'uncertain')",
             params![error_code, error_message, diag_str, now, job_id],
         )?;
+        if updated > 0 {
+            bump_studio_rev_in_tx(&tx)?;
+        }
+        tx.commit()?;
         Ok(())
+    }
+
+    pub fn fail_active_job(
+        &mut self,
+        job_id: &str,
+        error_code: &str,
+        error_message: &str,
+        diagnostic: Option<&Value>,
+    ) -> Result<bool> {
+        let now = now_epoch_ms();
+        let diag_str = diagnostic.map(serde_json::to_string).transpose()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE jobs
+             SET status = 'failed', error_code = ?1, error_message = ?2, diagnostic_json = COALESCE(?3, diagnostic_json), updated_at = ?4
+             WHERE id = ?5
+               AND status IN ('queued', 'submitting', 'running')",
+            params![error_code, error_message, diag_str, now, job_id],
+        )?;
+        if updated > 0 {
+            bump_studio_rev_in_tx(&tx)?;
+        }
+        tx.commit()?;
+        Ok(updated > 0)
     }
 
     pub fn mark_job_uncertain(
-        &self,
+        &mut self,
         job_id: &str,
         error_code: &str,
         error_message: &str,
@@ -827,22 +1099,40 @@ impl AtelierStore {
     ) -> Result<()> {
         let now = now_epoch_ms();
         let diag_str = diagnostic.map(serde_json::to_string).transpose()?;
-        self.conn.execute(
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
             "UPDATE jobs
              SET status = 'uncertain', error_code = ?1, error_message = ?2, diagnostic_json = COALESCE(?3, diagnostic_json), updated_at = ?4
-             WHERE id = ?5",
+             WHERE id = ?5
+               AND status IN ('submitting', 'running')",
             params![error_code, error_message, diag_str, now, job_id],
         )?;
+        if updated > 0 {
+            bump_studio_rev_in_tx(&tx)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
-    pub fn mark_job_cancelled(&self, job_id: &str) -> Result<()> {
+    pub fn mark_job_cancelled(&mut self, job_id: &str) -> Result<bool> {
         let now = now_epoch_ms();
-        self.conn.execute(
-            "UPDATE jobs SET status = 'cancelled', updated_at = ?1 WHERE id = ?2",
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE jobs
+             SET status = 'cancelled', updated_at = ?1
+             WHERE id = ?2
+               AND status IN ('queued', 'waiting_anchor', 'submitting', 'running')",
             params![now, job_id],
         )?;
-        Ok(())
+        if updated > 0 {
+            bump_studio_rev_in_tx(&tx)?;
+        }
+        tx.commit()?;
+        Ok(updated > 0)
     }
 
     pub fn cancel_pending_and_list_running(
@@ -853,8 +1143,11 @@ impl AtelierStore {
         let now = now_epoch_ms();
         let slot_filter: Option<BTreeSet<&str>> =
             slot_ids.map(|ids| ids.iter().map(String::as_str).collect());
-        let jobs = self.list_jobs(batch_id, None)?;
-        let tx = self.conn.transaction()?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let jobs = list_jobs_in_tx(&tx, batch_id)?;
         let mut cancelled = 0usize;
         let mut running_to_cancel = Vec::new();
 
@@ -872,11 +1165,14 @@ impl AtelierStore {
                     )?;
                     cancelled += 1;
                 }
-                JobStatus::Running => {
+                JobStatus::Running | JobStatus::Submitting => {
                     running_to_cancel.push(job);
                 }
                 _ => {}
             }
+        }
+        if cancelled > 0 {
+            bump_studio_rev_in_tx(&tx)?;
         }
         tx.commit()?;
         Ok((cancelled, running_to_cancel))
@@ -988,18 +1284,20 @@ impl AtelierStore {
         include_rejected: bool,
     ) -> Result<BTreeMap<String, Vec<CandidateRecord>>> {
         let sql = if include_rejected {
-            "SELECT id, slot_id, job_id, backend, profile_path, file_rel_path,
-                    sha256, width, height, seed, rejected, meta_json, created_at
-             FROM candidates
-             ORDER BY slot_id ASC, created_at ASC, id ASC"
+            format!(
+                "SELECT {CANDIDATE_SELECT_COLS}
+                 FROM candidates
+                 ORDER BY slot_id ASC, created_at ASC, id ASC"
+            )
         } else {
-            "SELECT id, slot_id, job_id, backend, profile_path, file_rel_path,
-                    sha256, width, height, seed, rejected, meta_json, created_at
-             FROM candidates
-             WHERE rejected = 0
-             ORDER BY slot_id ASC, created_at ASC, id ASC"
+            format!(
+                "SELECT {CANDIDATE_SELECT_COLS}
+                 FROM candidates
+                 WHERE rejected = 0
+                 ORDER BY slot_id ASC, created_at ASC, id ASC"
+            )
         };
-        let mut stmt = self.conn.prepare(sql)?;
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map([], row_to_candidate)?;
         let mut by_slot: BTreeMap<String, Vec<CandidateRecord>> = BTreeMap::new();
         for row in rows {
@@ -1009,71 +1307,114 @@ impl AtelierStore {
         Ok(by_slot)
     }
 
+    pub fn list_candidates_for_slots(
+        &self,
+        slot_ids: &[String],
+        include_rejected: bool,
+    ) -> Result<BTreeMap<String, Vec<CandidateRecord>>> {
+        if slot_ids.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut unique: Vec<&str> = Vec::new();
+        let mut seen: BTreeSet<&str> = BTreeSet::new();
+        for sid in slot_ids {
+            if seen.insert(sid.as_str()) {
+                unique.push(sid.as_str());
+            }
+        }
+        let placeholders = vec!["?"; unique.len()].join(", ");
+        let sql = if include_rejected {
+            format!(
+                "SELECT {CANDIDATE_SELECT_COLS}
+                 FROM candidates
+                 WHERE slot_id IN ({placeholders})
+                 ORDER BY slot_id ASC, created_at ASC, id ASC"
+            )
+        } else {
+            format!(
+                "SELECT {CANDIDATE_SELECT_COLS}
+                 FROM candidates
+                 WHERE slot_id IN ({placeholders}) AND rejected = 0
+                 ORDER BY slot_id ASC, created_at ASC, id ASC"
+            )
+        };
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(unique.iter()), row_to_candidate)?;
+        let mut by_slot: BTreeMap<String, Vec<CandidateRecord>> = BTreeMap::new();
+        for row in rows {
+            let cand = row?;
+            by_slot.entry(cand.slot_id.clone()).or_default().push(cand);
+        }
+        Ok(by_slot)
+    }
+
+    pub fn get_candidates_by_ids(
+        &self,
+        ids: &[String],
+    ) -> Result<BTreeMap<String, CandidateRecord>> {
+        if ids.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut map = BTreeMap::new();
+        for chunk in ids.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT {CANDIDATE_SELECT_COLS} FROM candidates WHERE id IN ({placeholders})"
+            );
+            let mut stmt = self.conn.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), row_to_candidate)?;
+            for row in rows {
+                let cand = row?;
+                map.insert(cand.id.clone(), cand);
+            }
+        }
+        Ok(map)
+    }
+
+    pub fn list_rejected_candidates(&self, slot_id: &str) -> Result<Vec<CandidateRecord>> {
+        let sql = format!(
+            "SELECT {CANDIDATE_SELECT_COLS}
+             FROM candidates
+             WHERE slot_id = ?1 AND rejected = 1
+             ORDER BY created_at DESC, id ASC"
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![slot_id], row_to_candidate)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    pub fn rejected_counts_by_slot(&self) -> Result<BTreeMap<String, usize>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT slot_id, COUNT(*) FROM candidates WHERE rejected = 1 GROUP BY slot_id")?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
+        })?;
+        let mut map = BTreeMap::new();
+        for row in rows {
+            let (slot_id, count) = row?;
+            map.insert(slot_id, count);
+        }
+        Ok(map)
+    }
+
+    /// O(1) studio state fingerprint backed by the monotonic `studio_rev` counter
+    /// and single-row lease status (deliberately ignoring heartbeat timestamp churn).
     pub fn studio_db_fingerprint(&self) -> Result<String> {
         let now = now_epoch_ms();
-        let (
-            job_count,
-            job_max_upd,
-            job_sig,
-            sel_count,
-            sel_max_upd,
-            sel_sig,
-            cand_total,
-            cand_active,
-            cand_max_created,
-            paused,
-            lease_sig,
-        ): (i64, i64, i64, i64, i64, i64, i64, i64, i64, String, String) = self.conn.query_row(
+        let (rev, paused, lease_sig): (i64, String, String) = self.conn.query_row(
             "SELECT
-                (SELECT COUNT(*) FROM jobs),
-                (SELECT COALESCE(MAX(updated_at), 0) FROM jobs),
-                (SELECT COALESCE(SUM(
-                    CASE status
-                        WHEN 'queued' THEN 1
-                        WHEN 'waiting_anchor' THEN 7
-                        WHEN 'submitting' THEN 31
-                        WHEN 'running' THEN 127
-                        WHEN 'completed' THEN 509
-                        WHEN 'failed' THEN 2039
-                        WHEN 'cancelled' THEN 8191
-                        WHEN 'uncertain' THEN 32749
-                        ELSE 0
-                    END
-                ), 0) FROM jobs),
-                (SELECT COUNT(*) FROM selections),
-                (SELECT COALESCE(MAX(updated_at), 0) FROM selections),
-                (SELECT COALESCE(SUM(
-                    CASE state
-                        WHEN 'staged' THEN 1
-                        WHEN 'locked' THEN 1009
-                        ELSE 0
-                    END + CASE WHEN crop_json IS NOT NULL THEN 100003 ELSE 0 END
-                ), 0) FROM selections),
-                (SELECT COUNT(*) FROM candidates),
-                (SELECT COUNT(*) FROM candidates WHERE rejected = 0),
-                (SELECT COALESCE(MAX(created_at), 0) FROM candidates),
+                COALESCE((SELECT CAST(value AS INTEGER) FROM schema_meta WHERE key = 'studio_rev'), 0),
                 COALESCE((SELECT value FROM schema_meta WHERE key = 'queue_paused'), '0'),
-                COALESCE((SELECT worker_id || ':' || CASE WHEN expires_at > ?1 THEN '1' ELSE '0' END FROM worker_lease WHERE id = 1), 'none')",
+                COALESCE((SELECT worker_id || ':' || CASE WHEN expires_at > ?1 THEN '1' ELSE '0' END || ':' || COALESCE(event_port, 0) FROM worker_lease WHERE id = 1), 'none')",
             params![now],
-            |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                    row.get(5)?,
-                    row.get(6)?,
-                    row.get(7)?,
-                    row.get(8)?,
-                    row.get(9)?,
-                    row.get(10)?,
-                ))
-            },
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-        Ok(format!(
-            "j:{job_count}:{job_max_upd}:{job_sig}|s:{sel_count}:{sel_max_upd}:{sel_sig}|c:{cand_total}:{cand_active}:{cand_max_created}|p:{paused}|l:{lease_sig}"
-        ))
+        Ok(format!("r:{rev}|p:{paused}|l:{lease_sig}"))
     }
 
     pub fn get_job(&self, job_id: &str) -> Result<Option<JobRecord>> {
@@ -1091,19 +1432,21 @@ impl AtelierStore {
         include_rejected: bool,
     ) -> Result<Vec<CandidateRecord>> {
         let sql = if include_rejected {
-            "SELECT id, slot_id, job_id, backend, profile_path, file_rel_path,
-                    sha256, width, height, seed, rejected, meta_json, created_at
-             FROM candidates
-             WHERE slot_id = ?1
-             ORDER BY created_at ASC, id ASC"
+            format!(
+                "SELECT {CANDIDATE_SELECT_COLS}
+                 FROM candidates
+                 WHERE slot_id = ?1
+                 ORDER BY created_at ASC, id ASC"
+            )
         } else {
-            "SELECT id, slot_id, job_id, backend, profile_path, file_rel_path,
-                    sha256, width, height, seed, rejected, meta_json, created_at
-             FROM candidates
-             WHERE slot_id = ?1 AND rejected = 0
-             ORDER BY created_at ASC, id ASC"
+            format!(
+                "SELECT {CANDIDATE_SELECT_COLS}
+                 FROM candidates
+                 WHERE slot_id = ?1 AND rejected = 0
+                 ORDER BY created_at ASC, id ASC"
+            )
         };
-        let mut stmt = self.conn.prepare(sql)?;
+        let mut stmt = self.conn.prepare(&sql)?;
         let rows = stmt.query_map(params![slot_id], row_to_candidate)?;
         let mut out = Vec::new();
         for row in rows {
@@ -1128,15 +1471,10 @@ impl AtelierStore {
     }
 
     pub fn get_candidate(&self, candidate_id: &str) -> Result<Option<CandidateRecord>> {
+        let sql = format!("SELECT {CANDIDATE_SELECT_COLS} FROM candidates WHERE id = ?1");
         let rec = self
             .conn
-            .query_row(
-                "SELECT id, slot_id, job_id, backend, profile_path, file_rel_path,
-                        sha256, width, height, seed, rejected, meta_json, created_at
-                 FROM candidates WHERE id = ?1",
-                params![candidate_id],
-                row_to_candidate,
-            )
+            .query_row(&sql, params![candidate_id], row_to_candidate)
             .optional()?;
         Ok(rec)
     }
@@ -1192,11 +1530,15 @@ impl AtelierStore {
     }
 
     pub fn stage_pick(&mut self, slot_id: &str, candidate_id: &str) -> Result<(SelectionRecord, usize)> {
-        let current = self.get_selection(slot_id)?;
+        let now = now_epoch_ms();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = get_selection_in_tx(&tx, slot_id)?;
         if !current.state.can_agent_update() {
             return Err(UibeniError::SlotLocked(slot_id.to_string()));
         }
-        let cand = self.get_candidate(candidate_id)?.ok_or_else(|| {
+        let cand = get_candidate_in_tx(&tx, candidate_id)?.ok_or_else(|| {
             UibeniError::NotFound(format!("candidate '{candidate_id}' not found"))
         })?;
         if cand.slot_id != slot_id {
@@ -1211,8 +1553,6 @@ impl AtelierStore {
             )));
         }
 
-        let now = now_epoch_ms();
-        let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT INTO selections (slot_id, state, candidate_id, crop_json, updated_by, updated_at)
              VALUES (?1, 'staged', ?2, NULL, 'agent', ?3)
@@ -1224,13 +1564,18 @@ impl AtelierStore {
             params![slot_id, candidate_id, now],
         )?;
         let promoted = promote_waiting_in_tx(&tx, now)?;
+        bump_studio_rev_in_tx(&tx)?;
+        let updated = get_selection_in_tx(&tx, slot_id)?;
         tx.commit()?;
-
-        Ok((self.get_selection(slot_id)?, promoted))
+        Ok((updated, promoted))
     }
 
     pub fn lock_pick(&mut self, slot_id: &str, candidate_id: &str) -> Result<(SelectionRecord, usize)> {
-        let cand = self.get_candidate(candidate_id)?.ok_or_else(|| {
+        let now = now_epoch_ms();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let cand = get_candidate_in_tx(&tx, candidate_id)?.ok_or_else(|| {
             UibeniError::NotFound(format!("candidate '{candidate_id}' not found"))
         })?;
         if cand.slot_id != slot_id {
@@ -1244,8 +1589,6 @@ impl AtelierStore {
                 "candidate '{candidate_id}' is rejected and cannot be locked"
             )));
         }
-        let now = now_epoch_ms();
-        let tx = self.conn.transaction()?;
         tx.execute(
             "INSERT INTO selections (slot_id, state, candidate_id, crop_json, updated_by, updated_at)
              VALUES (?1, 'locked', ?2, NULL, 'user', ?3)
@@ -1257,23 +1600,33 @@ impl AtelierStore {
             params![slot_id, candidate_id, now],
         )?;
         let promoted = promote_waiting_in_tx(&tx, now)?;
+        bump_studio_rev_in_tx(&tx)?;
+        let updated = get_selection_in_tx(&tx, slot_id)?;
         tx.commit()?;
-        Ok((self.get_selection(slot_id)?, promoted))
+        Ok((updated, promoted))
     }
 
     pub fn lock_all_staged(&mut self) -> Result<(Vec<SelectionRecord>, usize)> {
-        let selections = self.list_selections()?;
-        let staged_ids: Vec<String> = selections
-            .values()
-            .filter(|rec| matches!(rec.state, SelectionState::Staged { .. }))
-            .map(|rec| rec.slot_id.clone())
-            .collect();
+        let now = now_epoch_ms();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let staged_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT slot_id FROM selections WHERE state = 'staged' AND candidate_id IS NOT NULL ORDER BY slot_id ASC",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row?);
+            }
+            ids
+        };
         if staged_ids.is_empty() {
+            tx.commit()?;
             return Ok((Vec::new(), 0));
         }
 
-        let now = now_epoch_ms();
-        let tx = self.conn.transaction()?;
         tx.execute(
             "UPDATE selections
              SET state = 'locked', updated_by = 'user', updated_at = ?1
@@ -1281,44 +1634,56 @@ impl AtelierStore {
             params![now],
         )?;
         let promoted = promote_waiting_in_tx(&tx, now)?;
-        tx.commit()?;
+        bump_studio_rev_in_tx(&tx)?;
 
         let mut updated = Vec::with_capacity(staged_ids.len());
         for slot_id in staged_ids {
-            updated.push(self.get_selection(&slot_id)?);
+            updated.push(get_selection_in_tx(&tx, &slot_id)?);
         }
+        tx.commit()?;
         Ok((updated, promoted))
     }
 
     pub fn unlock_slot(&mut self, slot_id: &str) -> Result<SelectionRecord> {
-        let current = self.get_selection(slot_id)?;
         let now = now_epoch_ms();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = get_selection_in_tx(&tx, slot_id)?;
         match current.state {
             SelectionState::Locked { candidate_id } => {
-                self.conn.execute(
+                tx.execute(
                     "UPDATE selections SET state = 'staged', candidate_id = ?1, updated_by = 'user', updated_at = ?2
                      WHERE slot_id = ?3",
                     params![candidate_id, now, slot_id],
                 )?;
+                bump_studio_rev_in_tx(&tx)?;
             }
             SelectionState::Empty | SelectionState::Staged { .. } => {}
         }
-        self.get_selection(slot_id)
+        let updated = get_selection_in_tx(&tx, slot_id)?;
+        tx.commit()?;
+        Ok(updated)
     }
 
     pub fn clear_staged_for_reroll(&mut self, slot_id: &str) -> Result<()> {
-        let current = self.get_selection(slot_id)?;
+        let now = now_epoch_ms();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = get_selection_in_tx(&tx, slot_id)?;
         if !current.state.can_agent_update() {
             return Err(UibeniError::SlotLocked(slot_id.to_string()));
         }
         if matches!(current.state, SelectionState::Staged { .. }) {
-            let now = now_epoch_ms();
-            self.conn.execute(
+            tx.execute(
                 "UPDATE selections SET state = 'empty', candidate_id = NULL, updated_by = 'agent', updated_at = ?1
                  WHERE slot_id = ?2",
                 params![now, slot_id],
             )?;
+            bump_studio_rev_in_tx(&tx)?;
         }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1328,7 +1693,11 @@ impl AtelierStore {
         candidate_ids: &[String],
         by_agent: bool,
     ) -> Result<usize> {
-        let current = self.get_selection(slot_id)?;
+        let now = now_epoch_ms();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = get_selection_in_tx(&tx, slot_id)?;
         if by_agent && !current.state.can_agent_update() {
             return Err(UibeniError::SlotLocked(slot_id.to_string()));
         }
@@ -1345,8 +1714,7 @@ impl AtelierStore {
             if locked_id == Some(cid.as_str()) {
                 return Err(UibeniError::SlotLocked(slot_id.to_string()));
             }
-            let cand = self
-                .get_candidate(cid)?
+            let cand = get_candidate_in_tx(&tx, cid)?
                 .ok_or_else(|| UibeniError::NotFound(format!("candidate '{cid}' not found")))?;
             if cand.slot_id != slot_id {
                 return Err(UibeniError::Manifest(format!(
@@ -1356,8 +1724,6 @@ impl AtelierStore {
             }
         }
 
-        let now = now_epoch_ms();
-        let tx = self.conn.transaction()?;
         let mut rejected_count = 0usize;
         let mut reset_staged = false;
         for cid in candidate_ids {
@@ -1377,8 +1743,59 @@ impl AtelierStore {
                 params![if by_agent { "agent" } else { "user" }, now, slot_id],
             )?;
         }
+        if rejected_count > 0 || reset_staged {
+            bump_studio_rev_in_tx(&tx)?;
+        }
         tx.commit()?;
         Ok(rejected_count)
+    }
+
+    pub fn unreject_candidates(
+        &mut self,
+        slot_id: &str,
+        candidate_ids: &[String],
+        by_agent: bool,
+    ) -> Result<usize> {
+        let rt_dir = self.runtime_dir();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if by_agent {
+            let current = get_selection_in_tx(&tx, slot_id)?;
+            if !current.state.can_agent_update() {
+                return Err(UibeniError::SlotLocked(slot_id.to_string()));
+            }
+        }
+
+        for cid in candidate_ids {
+            let cand = get_candidate_in_tx(&tx, cid)?
+                .ok_or_else(|| UibeniError::NotFound(format!("candidate '{cid}' not found")))?;
+            if cand.slot_id != slot_id {
+                return Err(UibeniError::Manifest(format!(
+                    "candidate '{cid}' belongs to slot '{}', not '{slot_id}'",
+                    cand.slot_id
+                )));
+            }
+            if !rt_dir.join(&cand.file_rel_path).is_file() {
+                return Err(UibeniError::NotFound(format!(
+                    "candidate '{cid}' image file '{}' is missing on disk and cannot be restored",
+                    cand.file_rel_path
+                )));
+            }
+        }
+
+        let mut restored_count = 0usize;
+        for cid in candidate_ids {
+            restored_count += tx.execute(
+                "UPDATE candidates SET rejected = 0 WHERE id = ?1 AND slot_id = ?2 AND rejected = 1",
+                params![cid, slot_id],
+            )?;
+        }
+        if restored_count > 0 {
+            bump_studio_rev_in_tx(&tx)?;
+        }
+        tx.commit()?;
+        Ok(restored_count)
     }
 
     pub fn set_slot_crop(
@@ -1387,31 +1804,61 @@ impl AtelierStore {
         crop: Option<CropRect>,
         by_agent: bool,
     ) -> Result<SelectionRecord> {
-        let current = self.get_selection(slot_id)?;
-        if by_agent && !current.state.can_agent_update() {
-            return Err(UibeniError::SlotLocked(slot_id.to_string()));
-        }
+        let mut results =
+            self.set_slot_crop_batch(&[slot_id.to_string()], crop, by_agent)?;
+        Ok(results.remove(0))
+    }
+
+    pub fn set_slot_crop_batch(
+        &mut self,
+        slot_ids: &[String],
+        crop: Option<CropRect>,
+        by_agent: bool,
+    ) -> Result<Vec<SelectionRecord>> {
         if let Some(ref rect) = crop {
             rect.validate()?;
+        }
+        if slot_ids.is_empty() {
+            return Ok(Vec::new());
         }
         let crop_json = crop.as_ref().map(serde_json::to_string).transpose()?;
         let now = now_epoch_ms();
         let actor = if by_agent { "agent" } else { "user" };
-        let (state_str, cand_id) = match &current.state {
-            SelectionState::Empty => ("empty", None),
-            SelectionState::Staged { candidate_id } => ("staged", Some(candidate_id.as_str())),
-            SelectionState::Locked { candidate_id } => ("locked", Some(candidate_id.as_str())),
-        };
-        self.conn.execute(
-            "INSERT INTO selections (slot_id, state, candidate_id, crop_json, updated_by, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
-             ON CONFLICT(slot_id) DO UPDATE SET
-               crop_json = excluded.crop_json,
-               updated_by = excluded.updated_by,
-               updated_at = excluded.updated_at",
-            params![slot_id, state_str, cand_id, crop_json, actor, now],
-        )?;
-        self.get_selection(slot_id)
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+
+        let mut currents = Vec::with_capacity(slot_ids.len());
+        for slot_id in slot_ids {
+            let current = get_selection_in_tx(&tx, slot_id)?;
+            if by_agent && !current.state.can_agent_update() {
+                return Err(UibeniError::SlotLocked(slot_id.clone()));
+            }
+            currents.push((slot_id.as_str(), current));
+        }
+
+        let mut updated = Vec::with_capacity(slot_ids.len());
+        for (slot_id, current) in currents {
+            let (state_str, cand_id) = match &current.state {
+                SelectionState::Empty => ("empty", None),
+                SelectionState::Staged { candidate_id } => ("staged", Some(candidate_id.as_str())),
+                SelectionState::Locked { candidate_id } => ("locked", Some(candidate_id.as_str())),
+            };
+            tx.execute(
+                "INSERT INTO selections (slot_id, state, candidate_id, crop_json, updated_by, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT(slot_id) DO UPDATE SET
+                   crop_json = excluded.crop_json,
+                   updated_by = excluded.updated_by,
+                   updated_at = excluded.updated_at",
+                params![slot_id, state_str, cand_id, crop_json, actor, now],
+            )?;
+            updated.push(get_selection_in_tx(&tx, slot_id)?);
+        }
+
+        bump_studio_rev_in_tx(&tx)?;
+        tx.commit()?;
+        Ok(updated)
     }
 
     pub fn read_lease(&self) -> Result<Option<WorkerLeaseInfo>> {
@@ -1419,10 +1866,12 @@ impl AtelierStore {
         let row = self
             .conn
             .query_row(
-                "SELECT worker_id, pid, started_at, heartbeat_at, expires_at FROM worker_lease WHERE id = 1",
+                "SELECT worker_id, pid, started_at, heartbeat_at, expires_at, event_port
+                 FROM worker_lease WHERE id = 1",
                 [],
                 |row| {
                     let expires_at: i64 = row.get(4)?;
+                    let event_port: Option<i64> = row.get(5)?;
                     Ok(WorkerLeaseInfo {
                         worker_id: row.get(0)?,
                         pid: row.get::<_, i64>(1)? as u32,
@@ -1430,6 +1879,7 @@ impl AtelierStore {
                         heartbeat_at: row.get(3)?,
                         expires_at,
                         active: expires_at > now,
+                        event_port: event_port.and_then(|p| u16::try_from(p).ok()).filter(|&p| p > 0),
                     })
                 },
             )
@@ -1437,14 +1887,58 @@ impl AtelierStore {
         Ok(row)
     }
 
+    pub fn read_active_stream_endpoint(&self) -> Result<Option<WorkerStreamEndpoint>> {
+        let now = now_epoch_ms();
+        let row = self
+            .conn
+            .query_row(
+                "SELECT worker_id, expires_at, event_port, event_token
+                 FROM worker_lease WHERE id = 1",
+                [],
+                |row| {
+                    let worker_id: String = row.get(0)?;
+                    let expires_at: i64 = row.get(1)?;
+                    let port: Option<i64> = row.get(2)?;
+                    let token: Option<String> = row.get(3)?;
+                    Ok((worker_id, expires_at, port, token))
+                },
+            )
+            .optional()?;
+        Ok(row.and_then(|(worker_id, expires_at, port, token)| {
+            if expires_at <= now {
+                return None;
+            }
+            let port = port.and_then(|p| u16::try_from(p).ok()).filter(|&p| p > 0)?;
+            let token = token.filter(|t| !t.is_empty())?;
+            Some(WorkerStreamEndpoint {
+                worker_id,
+                port,
+                token,
+            })
+        }))
+    }
+
     pub fn has_active_lease(&self) -> Result<bool> {
         Ok(self.read_lease()?.map(|l| l.active).unwrap_or(false))
     }
 
     pub fn acquire_lease(&mut self, worker_id: &str, pid: u32, ttl_ms: i64) -> Result<(bool, usize)> {
+        self.acquire_lease_with_stream(worker_id, pid, ttl_ms, None, None)
+    }
+
+    pub fn acquire_lease_with_stream(
+        &mut self,
+        worker_id: &str,
+        pid: u32,
+        ttl_ms: i64,
+        event_port: Option<u16>,
+        event_token: Option<&str>,
+    ) -> Result<(bool, usize)> {
         let now = now_epoch_ms();
         let expires_at = now + ttl_ms.max(1_000);
-        let tx = self.conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let existing: Option<(String, i64)> = tx
             .query_row(
@@ -1472,19 +1966,49 @@ impl AtelierStore {
         )?;
 
         tx.execute(
-            "INSERT INTO worker_lease (id, worker_id, pid, started_at, heartbeat_at, expires_at)
-             VALUES (1, ?1, ?2, ?3, ?3, ?4)
+            "INSERT INTO worker_lease (id, worker_id, pid, started_at, heartbeat_at, expires_at, event_port, event_token)
+             VALUES (1, ?1, ?2, ?3, ?3, ?4, ?5, ?6)
              ON CONFLICT(id) DO UPDATE SET
                worker_id = excluded.worker_id,
                pid = excluded.pid,
                started_at = excluded.started_at,
                heartbeat_at = excluded.heartbeat_at,
-               expires_at = excluded.expires_at",
-            params![worker_id, pid as i64, now, expires_at],
+               expires_at = excluded.expires_at,
+               event_port = excluded.event_port,
+               event_token = excluded.event_token",
+            params![
+                worker_id,
+                pid as i64,
+                now,
+                expires_at,
+                event_port.map(i64::from),
+                event_token,
+            ],
         )?;
+        bump_studio_rev_in_tx(&tx)?;
 
         tx.commit()?;
         Ok((true, fenced))
+    }
+
+    pub fn set_lease_stream_endpoint(
+        &mut self,
+        worker_id: &str,
+        event_port: Option<u16>,
+        event_token: Option<&str>,
+    ) -> Result<bool> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE worker_lease SET event_port = ?1, event_token = ?2 WHERE id = 1 AND worker_id = ?3",
+            params![event_port.map(i64::from), event_token, worker_id],
+        )?;
+        if updated > 0 {
+            bump_studio_rev_in_tx(&tx)?;
+        }
+        tx.commit()?;
+        Ok(updated > 0)
     }
 
     pub fn refresh_lease(&self, worker_id: &str, ttl_ms: i64) -> Result<bool> {
@@ -1497,11 +2021,18 @@ impl AtelierStore {
         Ok(updated > 0)
     }
 
-    pub fn release_lease(&self, worker_id: &str) -> Result<()> {
-        self.conn.execute(
+    pub fn release_lease(&mut self, worker_id: &str) -> Result<()> {
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let deleted = tx.execute(
             "DELETE FROM worker_lease WHERE id = 1 AND worker_id = ?1",
             params![worker_id],
         )?;
+        if deleted > 0 {
+            bump_studio_rev_in_tx(&tx)?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -1509,7 +2040,7 @@ impl AtelierStore {
         let now = now_epoch_ms();
         let tx = self
             .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
 
         let owner: Option<String> = tx
             .query_row(
@@ -1534,10 +2065,25 @@ impl AtelierStore {
             == Some("1");
 
         if !paused {
-            let _ = promote_waiting_in_tx(&tx, now)?;
+            let promoted = promote_waiting_in_tx(&tx, now)?;
+            if promoted > 0 {
+                bump_studio_rev_in_tx(&tx)?;
+            }
+            let failed_unknown = tx.execute(
+                "UPDATE jobs
+                 SET status = 'failed',
+                     error_code = 'UNSUPPORTED_BACKEND',
+                     error_message = 'job backend is not handled by any active worker lane',
+                     updated_at = ?1
+                 WHERE status = 'queued' AND backend NOT IN ('novelai', 'comfyui')",
+                params![now],
+            )?;
+            if failed_unknown > 0 {
+                bump_studio_rev_in_tx(&tx)?;
+            }
             let has_queued: Option<i64> = tx
                 .query_row(
-                    "SELECT 1 FROM jobs WHERE status = 'queued' LIMIT 1",
+                    "SELECT 1 FROM jobs WHERE status = 'queued' AND backend IN ('novelai', 'comfyui') LIMIT 1",
                     [],
                     |row| row.get(0),
                 )
@@ -1552,6 +2098,7 @@ impl AtelierStore {
             "DELETE FROM worker_lease WHERE id = 1 AND worker_id = ?1",
             params![worker_id],
         )?;
+        bump_studio_rev_in_tx(&tx)?;
         tx.commit()?;
         Ok(true)
     }
@@ -1588,7 +2135,7 @@ impl AtelierStore {
         }
         let tx = self
             .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         for e in entries {
             tx.execute(
                 "INSERT INTO export_ledger (
@@ -1626,7 +2173,7 @@ impl AtelierStore {
         }
         let tx = self
             .conn
-            .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut deleted = 0usize;
         for p in paths {
             deleted += tx.execute(
@@ -1693,7 +2240,8 @@ impl AtelierStore {
     pub fn list_unreferenced_rejected_candidates(&self) -> Result<Vec<CandidateRecord>> {
         let mut stmt = self.conn.prepare(
             "SELECT c.id, c.slot_id, c.job_id, c.backend, c.profile_path, c.file_rel_path,
-                    c.sha256, c.width, c.height, c.seed, c.rejected, c.meta_json, c.created_at
+                    c.sha256, c.width, c.height, c.seed, c.rejected, c.meta_json, c.created_at,
+                    c.dhash, c.sharpness, c.stage, c.parent_candidate_id, c.generation_hop, c.recipe_json
              FROM candidates c
              WHERE c.rejected = 1
                AND NOT EXISTS (SELECT 1 FROM selections s WHERE s.candidate_id = c.id)",
@@ -1706,6 +2254,55 @@ impl AtelierStore {
         Ok(out)
     }
 
+    pub fn delete_unreferenced_rejected_candidates(
+        &mut self,
+        candidate_ids: &[String],
+    ) -> Result<usize> {
+        if candidate_ids.is_empty() {
+            return Ok(0);
+        }
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut deleted = 0usize;
+        for cid in candidate_ids {
+            deleted += tx.execute(
+                "DELETE FROM candidates
+                 WHERE id = ?1
+                   AND rejected = 1
+                   AND NOT EXISTS (SELECT 1 FROM selections s WHERE s.candidate_id = candidates.id)",
+                params![cid],
+            )?;
+        }
+        if deleted > 0 {
+            bump_studio_rev_in_tx(&tx)?;
+        }
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    pub fn read_snapshot_bundle(&self) -> Result<StudioSnapshotBundle> {
+        self.conn.execute_batch("BEGIN DEFERRED")?;
+        struct ReadTxGuard<'a>(&'a Connection);
+        impl Drop for ReadTxGuard<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.execute_batch("ROLLBACK");
+            }
+        }
+        let _guard = ReadTxGuard(&self.conn);
+        Ok(StudioSnapshotBundle {
+            studio_rev: self.studio_rev()?,
+            selections: self.list_selections()?,
+            active_and_uncertain: self.list_active_and_uncertain_jobs()?,
+            recent_jobs: self.list_recent_jobs(30)?,
+            queue_counts: self.queue_counts(None)?,
+            paused: self.is_paused()?,
+            lease: self.read_lease()?,
+            all_candidates: self.list_all_candidates(false)?,
+            rejected_counts: self.rejected_counts_by_slot()?,
+        })
+    }
+
     #[cfg(test)]
     pub fn force_expire_lease_for_test(&self) -> Result<()> {
         self.conn.execute(
@@ -1716,24 +2313,58 @@ impl AtelierStore {
     }
 }
 
-fn configure_connection(conn: &Connection) -> Result<()> {
+pub struct StudioSnapshotBundle {
+    pub studio_rev: i64,
+    pub selections: BTreeMap<String, SelectionRecord>,
+    pub active_and_uncertain: Vec<JobRecord>,
+    pub recent_jobs: Vec<JobRecord>,
+    pub queue_counts: QueueCounts,
+    pub paused: bool,
+    pub lease: Option<WorkerLeaseInfo>,
+    pub all_candidates: BTreeMap<String, Vec<CandidateRecord>>,
+    pub rejected_counts: BTreeMap<String, usize>,
+}
+
+fn configure_rw_connection(conn: &Connection) -> Result<()> {
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
-         PRAGMA busy_timeout = 5000;
          PRAGMA foreign_keys = ON;",
     )?;
     Ok(())
 }
 
-fn init_schema(conn: &Connection) -> Result<()> {
+fn configure_ro_connection(conn: &Connection) -> Result<()> {
     conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS schema_meta (
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA query_only = ON;",
+    )?;
+    Ok(())
+}
+
+fn read_user_version(conn: &Connection) -> Result<i32> {
+    let ver: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    Ok(ver)
+}
+
+fn ensure_schema_current(conn: &Connection) -> Result<()> {
+    if read_user_version(conn)? >= SCHEMA_VERSION {
+        return Ok(());
+    }
+    init_and_migrate_schema(conn)
+}
+
+fn init_and_migrate_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "BEGIN IMMEDIATE;
+         CREATE TABLE IF NOT EXISTS schema_meta (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
          );
-         INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('schema_version', '1');
+         INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('schema_version', '3');
          INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('queue_paused', '0');
+         INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('studio_rev', '1');
 
          CREATE TABLE IF NOT EXISTS jobs (
             id TEXT PRIMARY KEY,
@@ -1752,11 +2383,12 @@ fn init_schema(conn: &Connection) -> Result<()> {
             error_message TEXT,
             diagnostic_json TEXT,
             created_at INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
+            updated_at INTEGER NOT NULL,
+            batch_size INTEGER NOT NULL DEFAULT 1,
+            stage TEXT NOT NULL DEFAULT 'final',
+            parent_candidate_id TEXT,
+            params_override_json TEXT
          );
-         CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs (status, created_at);
-         CREATE INDEX IF NOT EXISTS idx_jobs_batch ON jobs (batch_id, created_at);
-         CREATE INDEX IF NOT EXISTS idx_jobs_slot ON jobs (slot_id, created_at);
 
          CREATE TABLE IF NOT EXISTS candidates (
             id TEXT PRIMARY KEY,
@@ -1771,9 +2403,14 @@ fn init_schema(conn: &Connection) -> Result<()> {
             seed INTEGER NOT NULL,
             rejected INTEGER NOT NULL DEFAULT 0,
             meta_json TEXT NOT NULL DEFAULT '{}',
-            created_at INTEGER NOT NULL
+            created_at INTEGER NOT NULL,
+            dhash INTEGER,
+            sharpness REAL,
+            stage TEXT NOT NULL DEFAULT 'final',
+            parent_candidate_id TEXT,
+            generation_hop INTEGER NOT NULL DEFAULT 0,
+            recipe_json TEXT
          );
-         CREATE INDEX IF NOT EXISTS idx_candidates_slot ON candidates (slot_id, created_at);
 
          CREATE TABLE IF NOT EXISTS selections (
             slot_id TEXT PRIMARY KEY,
@@ -1790,7 +2427,9 @@ fn init_schema(conn: &Connection) -> Result<()> {
             pid INTEGER NOT NULL,
             started_at INTEGER NOT NULL,
             heartbeat_at INTEGER NOT NULL,
-            expires_at INTEGER NOT NULL
+            expires_at INTEGER NOT NULL,
+            event_port INTEGER,
+            event_token TEXT
          );
 
          CREATE TABLE IF NOT EXISTS export_ledger (
@@ -1812,40 +2451,167 @@ fn init_schema(conn: &Connection) -> Result<()> {
             updated_at INTEGER NOT NULL
          );",
     )?;
-    ensure_jobs_v2_columns(conn)?;
-    conn.execute(
-        "INSERT INTO schema_meta (key, value) VALUES ('schema_version', '2')
-         ON CONFLICT(key) DO UPDATE SET value = '2'",
-        [],
-    )?;
-    Ok(())
+
+    let migrate_res = (|| -> Result<()> {
+        ensure_table_columns(
+            conn,
+            "jobs",
+            &[
+                ("batch_size", "INTEGER NOT NULL DEFAULT 1"),
+                ("stage", "TEXT NOT NULL DEFAULT 'final'"),
+                ("parent_candidate_id", "TEXT"),
+                ("params_override_json", "TEXT"),
+            ],
+        )?;
+        ensure_table_columns(
+            conn,
+            "candidates",
+            &[
+                ("dhash", "INTEGER"),
+                ("sharpness", "REAL"),
+                ("stage", "TEXT NOT NULL DEFAULT 'final'"),
+                ("parent_candidate_id", "TEXT"),
+                ("generation_hop", "INTEGER NOT NULL DEFAULT 0"),
+                ("recipe_json", "TEXT"),
+            ],
+        )?;
+        ensure_table_columns(
+            conn,
+            "worker_lease",
+            &[("event_port", "INTEGER"), ("event_token", "TEXT")],
+        )?;
+
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs (status, created_at);
+             CREATE INDEX IF NOT EXISTS idx_jobs_status_backend_created ON jobs (status, backend, created_at);
+             CREATE INDEX IF NOT EXISTS idx_jobs_batch ON jobs (batch_id, created_at);
+             CREATE INDEX IF NOT EXISTS idx_jobs_slot ON jobs (slot_id, created_at);
+             CREATE INDEX IF NOT EXISTS idx_jobs_updated ON jobs (updated_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_candidates_slot ON candidates (slot_id, created_at);
+             CREATE INDEX IF NOT EXISTS idx_candidates_slot_rejected ON candidates (slot_id, rejected, created_at);
+             CREATE INDEX IF NOT EXISTS idx_candidates_sha256 ON candidates (sha256);
+             CREATE INDEX IF NOT EXISTS idx_candidates_job ON candidates (job_id);
+             INSERT INTO schema_meta (key, value) VALUES ('schema_version', '3')
+               ON CONFLICT(key) DO UPDATE SET value = '3';
+             PRAGMA user_version = 3;",
+        )?;
+        Ok(())
+    })();
+
+    match migrate_res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;")?;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(err)
+        }
+    }
 }
 
-fn ensure_jobs_v2_columns(conn: &Connection) -> Result<()> {
+fn ensure_table_columns(conn: &Connection, table: &str, columns: &[(&str, &str)]) -> Result<()> {
     let mut existing = BTreeSet::new();
     {
-        let mut stmt = conn.prepare("PRAGMA table_info(jobs)")?;
+        let pragma_sql = format!("PRAGMA table_info({table})");
+        let mut stmt = conn.prepare(&pragma_sql)?;
         let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
         for row in rows {
             existing.insert(row?);
         }
     }
-    if !existing.contains("batch_size") {
-        conn.execute(
-            "ALTER TABLE jobs ADD COLUMN batch_size INTEGER NOT NULL DEFAULT 1",
-            [],
-        )?;
-    }
-    if !existing.contains("stage") {
-        conn.execute(
-            "ALTER TABLE jobs ADD COLUMN stage TEXT NOT NULL DEFAULT 'final'",
-            [],
-        )?;
-    }
-    if !existing.contains("parent_candidate_id") {
-        conn.execute("ALTER TABLE jobs ADD COLUMN parent_candidate_id TEXT", [])?;
+    for (col_name, col_def) in columns {
+        if !existing.contains(*col_name) {
+            let alter = format!("ALTER TABLE {table} ADD COLUMN {col_name} {col_def}");
+            conn.execute(&alter, [])?;
+        }
     }
     Ok(())
+}
+
+fn bump_studio_rev_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<i64> {
+    let current: i64 = tx.query_row(
+        "SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM schema_meta WHERE key = 'studio_rev'), 0)",
+        [],
+        |row| row.get(0),
+    )?;
+    let next = current.saturating_add(1);
+    tx.execute(
+        "INSERT INTO schema_meta (key, value) VALUES ('studio_rev', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![next.to_string()],
+    )?;
+    Ok(next)
+}
+
+fn insert_candidate_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    candidate: &CandidateRecord,
+) -> Result<()> {
+    let meta_json = serde_json::to_string(&candidate.meta)?;
+    let recipe_json = candidate.recipe.as_ref().map(serde_json::to_string).transpose()?;
+    let stage = if candidate.stage.trim().is_empty() {
+        "final"
+    } else {
+        candidate.stage.as_str()
+    };
+    tx.execute(
+        "INSERT INTO candidates (
+            id, slot_id, job_id, backend, profile_path, file_rel_path,
+            sha256, width, height, seed, rejected, meta_json, created_at,
+            dhash, sharpness, stage, parent_candidate_id, generation_hop, recipe_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+        params![
+            candidate.id,
+            candidate.slot_id,
+            candidate.job_id,
+            candidate.backend,
+            candidate.profile_path,
+            candidate.file_rel_path,
+            candidate.sha256,
+            candidate.width as i64,
+            candidate.height as i64,
+            candidate.seed as i64,
+            if candidate.rejected { 1 } else { 0 },
+            meta_json,
+            candidate.created_at,
+            candidate.dhash.map(|v| v as i64),
+            candidate.sharpness.map(f64::from),
+            stage,
+            candidate.parent_candidate_id,
+            candidate.generation_hop as i64,
+            recipe_json,
+        ],
+    )?;
+    Ok(())
+}
+
+fn list_jobs_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    batch_id: Option<&str>,
+) -> Result<Vec<JobRecord>> {
+    let (sql, binds): (String, Vec<String>) = if let Some(bid) = batch_id {
+        (
+            format!(
+                "SELECT {JOB_SELECT_COLS} FROM jobs WHERE batch_id = ?1 ORDER BY created_at ASC, sample_index ASC, id ASC"
+            ),
+            vec![bid.to_string()],
+        )
+    } else {
+        (
+            format!(
+                "SELECT {JOB_SELECT_COLS} FROM jobs ORDER BY created_at ASC, sample_index ASC, id ASC"
+            ),
+            Vec::new(),
+        )
+    };
+    let mut stmt = tx.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), row_to_job)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
 }
 
 fn enqueue_batch_in_tx(
@@ -1857,6 +2623,9 @@ fn enqueue_batch_in_tx(
     let mut inserted = Vec::with_capacity(jobs.len());
 
     for job in jobs {
+        if let Some(ref ov) = job.params_override {
+            ov.validate()?;
+        }
         let deps_ready = job.depends_on.iter().all(|dep| selected_slots.contains(dep));
         let status = if deps_ready {
             JobStatus::Queued
@@ -1870,12 +2639,17 @@ fn enqueue_batch_in_tx(
         } else {
             job.stage.clone()
         };
+        let params_override = job.params_override.clone().filter(|ov| !ov.is_empty());
+        let override_json = params_override
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         tx.execute(
             "INSERT INTO jobs (
                 id, batch_id, slot_id, profile_path, backend, sample_index, seed,
                 status, depends_on_json, estimated_anlas, created_at, updated_at,
-                batch_size, stage, parent_candidate_id
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                batch_size, stage, parent_candidate_id, params_override_json
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
             params![
                 job.id,
                 job.batch_id,
@@ -1892,6 +2666,7 @@ fn enqueue_batch_in_tx(
                 batch_size as i64,
                 stage,
                 job.parent_candidate_id,
+                override_json,
             ],
         )?;
         inserted.push(JobRecord {
@@ -1908,6 +2683,7 @@ fn enqueue_batch_in_tx(
             batch_size,
             stage,
             parent_candidate_id: job.parent_candidate_id.clone(),
+            params_override,
             remote_job_id: None,
             candidate_id: None,
             error_code: None,
@@ -1943,14 +2719,9 @@ fn get_candidate_in_tx(
     tx: &rusqlite::Transaction<'_>,
     candidate_id: &str,
 ) -> Result<Option<CandidateRecord>> {
+    let sql = format!("SELECT {CANDIDATE_SELECT_COLS} FROM candidates WHERE id = ?1");
     let rec = tx
-        .query_row(
-            "SELECT id, slot_id, job_id, backend, profile_path, file_rel_path,
-                    sha256, width, height, seed, rejected, meta_json, created_at
-             FROM candidates WHERE id = ?1",
-            params![candidate_id],
-            row_to_candidate,
-        )
+        .query_row(&sql, params![candidate_id], row_to_candidate)
         .optional()?;
     Ok(rec)
 }
@@ -1959,13 +2730,13 @@ fn list_active_candidates_in_tx(
     tx: &rusqlite::Transaction<'_>,
     slot_id: &str,
 ) -> Result<Vec<CandidateRecord>> {
-    let mut stmt = tx.prepare(
-        "SELECT id, slot_id, job_id, backend, profile_path, file_rel_path,
-                sha256, width, height, seed, rejected, meta_json, created_at
+    let sql = format!(
+        "SELECT {CANDIDATE_SELECT_COLS}
          FROM candidates
          WHERE slot_id = ?1 AND rejected = 0
-         ORDER BY created_at ASC, id ASC",
-    )?;
+         ORDER BY created_at ASC, id ASC"
+    );
+    let mut stmt = tx.prepare(&sql)?;
     let rows = stmt.query_map(params![slot_id], row_to_candidate)?;
     let mut out = Vec::new();
     for row in rows {
@@ -2043,6 +2814,8 @@ fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRecord> {
     let depends_on: Vec<String> = serde_json::from_str(&deps_raw).unwrap_or_default();
     let diag_raw: Option<String> = row.get(14)?;
     let diagnostic = diag_raw.and_then(|s| serde_json::from_str(&s).ok());
+    let override_raw: Option<String> = row.get(20)?;
+    let params_override = override_raw.and_then(|s| serde_json::from_str(&s).ok());
 
     Ok(JobRecord {
         id: row.get(0)?,
@@ -2065,12 +2838,42 @@ fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRecord> {
         batch_size: row.get::<_, i64>(17).unwrap_or(1).max(1) as u32,
         stage: row.get::<_, String>(18).unwrap_or_else(|_| "final".to_string()),
         parent_candidate_id: row.get(19)?,
+        params_override,
     })
 }
 
 fn row_to_candidate(row: &rusqlite::Row<'_>) -> rusqlite::Result<CandidateRecord> {
     let meta_raw: String = row.get(11)?;
-    let meta = serde_json::from_str(&meta_raw).unwrap_or(Value::Null);
+    let meta: Value = serde_json::from_str(&meta_raw).unwrap_or(Value::Null);
+    let dhash_raw: Option<i64> = row.get(13)?;
+    let sharpness_raw: Option<f64> = row.get(14)?;
+    let stage_col: String = row.get::<_, String>(15).unwrap_or_else(|_| "final".to_string());
+    let parent_col: Option<String> = row.get(16)?;
+    let hop_col: i64 = row.get::<_, i64>(17).unwrap_or(0);
+    let recipe_raw: Option<String> = row.get(18)?;
+    let recipe = recipe_raw.and_then(|s| serde_json::from_str(&s).ok());
+
+    let stage = if stage_col == "final" {
+        meta.get("stage")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or(stage_col)
+    } else {
+        stage_col
+    };
+    let parent_candidate_id = parent_col.or_else(|| {
+        meta.get("parent_candidate_id")
+            .and_then(Value::as_str)
+            .map(String::from)
+    });
+    let generation_hop = if hop_col > 0 {
+        hop_col as u32
+    } else {
+        meta.get("generation_hop")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32
+    };
+
     Ok(CandidateRecord {
         id: row.get(0)?,
         slot_id: row.get(1)?,
@@ -2085,6 +2888,12 @@ fn row_to_candidate(row: &rusqlite::Row<'_>) -> rusqlite::Result<CandidateRecord
         rejected: row.get::<_, i64>(10)? != 0,
         meta,
         created_at: row.get(12)?,
+        dhash: dhash_raw.map(|v| v as u64),
+        sharpness: sharpness_raw.map(|v| v as f32),
+        stage,
+        parent_candidate_id,
+        generation_hop,
+        recipe,
     })
 }
 
@@ -2129,6 +2938,30 @@ mod tests {
             rejected: false,
             meta: json!({}),
             created_at: now_epoch_ms(),
+            dhash: Some(0x1234_5678_9abc_def0),
+            sharpness: Some(42.5),
+            stage: "final".to_string(),
+            parent_candidate_id: None,
+            generation_hop: 0,
+            recipe: Some(json!({ "model": "nai-diffusion-4-5-full" })),
+        }
+    }
+
+    fn sample_job(id: &str, slot_id: &str, backend: &str, deps: Vec<&str>) -> NewJobInput {
+        NewJobInput {
+            id: id.to_string(),
+            batch_id: "batch-1".to_string(),
+            slot_id: slot_id.to_string(),
+            profile_path: "profiles/nai-v45-ref.yaml".to_string(),
+            backend: backend.to_string(),
+            sample_index: 1,
+            seed: 100,
+            depends_on: deps.into_iter().map(String::from).collect(),
+            estimated_anlas: 0,
+            batch_size: 1,
+            stage: "final".to_string(),
+            parent_candidate_id: None,
+            params_override: None,
         }
     }
 
@@ -2139,34 +2972,8 @@ mod tests {
 
         let jobs = store
             .enqueue_batch(&[
-                NewJobInput {
-                    id: "job-anchor".into(),
-                    batch_id: "batch-1".into(),
-                    slot_id: "Char_default".into(),
-                    profile_path: "profiles/nai-v45-ref.yaml".into(),
-                    backend: "novelai".into(),
-                    sample_index: 1,
-                    seed: 100,
-                    depends_on: vec![],
-                    estimated_anlas: 0,
-                    batch_size: 1,
-                    stage: "final".into(),
-                    parent_candidate_id: None,
-                },
-                NewJobInput {
-                    id: "job-derived".into(),
-                    batch_id: "batch-1".into(),
-                    slot_id: "Char_smile".into(),
-                    profile_path: "profiles/nai-v45-ref.yaml".into(),
-                    backend: "novelai".into(),
-                    sample_index: 1,
-                    seed: 101,
-                    depends_on: vec!["Char_default".into()],
-                    estimated_anlas: 5,
-                    batch_size: 1,
-                    stage: "final".into(),
-                    parent_candidate_id: None,
-                },
+                sample_job("job-anchor", "Char_default", "novelai", vec![]),
+                sample_job("job-derived", "Char_smile", "novelai", vec!["Char_default"]),
             ])
             .unwrap();
         assert_eq!(jobs[0].status, JobStatus::Queued);
@@ -2212,34 +3019,8 @@ mod tests {
 
         store
             .enqueue_batch(&[
-                NewJobInput {
-                    id: "job-sub".into(),
-                    batch_id: "b1".into(),
-                    slot_id: "S1".into(),
-                    profile_path: "p.yaml".into(),
-                    backend: "novelai".into(),
-                    sample_index: 1,
-                    seed: 1,
-                    depends_on: vec![],
-                    estimated_anlas: 0,
-                    batch_size: 1,
-                    stage: "final".into(),
-                    parent_candidate_id: None,
-                },
-                NewJobInput {
-                    id: "job-run".into(),
-                    batch_id: "b1".into(),
-                    slot_id: "S2".into(),
-                    profile_path: "p.yaml".into(),
-                    backend: "comfyui".into(),
-                    sample_index: 1,
-                    seed: 2,
-                    depends_on: vec![],
-                    estimated_anlas: 0,
-                    batch_size: 1,
-                    stage: "final".into(),
-                    parent_candidate_id: None,
-                },
+                sample_job("job-sub", "S1", "novelai", vec![]),
+                sample_job("job-run", "S2", "comfyui", vec![]),
             ])
             .unwrap();
         store.mark_job_submitting("job-sub").unwrap();
@@ -2323,20 +3104,7 @@ mod tests {
         assert_eq!(fp1, fp2);
 
         store
-            .enqueue_batch(&[NewJobInput {
-                id: "j1".into(),
-                batch_id: "b1".into(),
-                slot_id: "S1".into(),
-                profile_path: "p.yaml".into(),
-                backend: "comfyui".into(),
-                sample_index: 1,
-                seed: 1,
-                depends_on: vec![],
-                estimated_anlas: 0,
-                batch_size: 1,
-                stage: "final".into(),
-                parent_candidate_id: None,
-            }])
+            .enqueue_batch(&[sample_job("j1", "S1", "comfyui", vec![])])
             .unwrap();
         let fp3 = store.studio_db_fingerprint().unwrap();
         assert_ne!(fp2, fp3);
@@ -2353,5 +3121,138 @@ mod tests {
 
         assert!(store.release_lease_if_idle("w1").unwrap());
         assert!(!store.has_active_lease().unwrap());
+    }
+
+    #[test]
+    fn read_only_open_performs_zero_writes_and_unreject_and_unknown_backend_work() {
+        let dir = tempdir().unwrap();
+        let mut store = AtelierStore::open(dir.path()).unwrap();
+        let cand = sample_candidate("c1", "S1");
+        let cand_file = store.runtime_dir().join(&cand.file_rel_path);
+        fs::create_dir_all(cand_file.parent().unwrap()).unwrap();
+        fs::write(&cand_file, b"png").unwrap();
+        store.insert_candidate_standalone(&cand).unwrap();
+        store
+            .enqueue_batch(&[sample_job("j_bad", "S1", "unknown_backend", vec![])])
+            .unwrap();
+        let rev_before = store.studio_rev().unwrap();
+        drop(store);
+
+        let ro = AtelierStore::open_read_only(dir.path()).unwrap().unwrap();
+        assert_eq!(ro.studio_rev().unwrap(), rev_before);
+        let fetched = ro.get_candidate("c1").unwrap().unwrap();
+        assert_eq!(fetched.dhash, Some(0x1234_5678_9abc_def0));
+        assert_eq!(fetched.sharpness, Some(42.5));
+        assert!(fetched.recipe.is_some());
+        let bundle = ro.read_snapshot_bundle().unwrap();
+        assert_eq!(bundle.studio_rev, rev_before);
+        drop(ro);
+
+        let mut rw = AtelierStore::open(dir.path()).unwrap();
+        assert_eq!(rw.studio_rev().unwrap(), rev_before);
+
+        assert_eq!(rw.reject_candidates("S1", &["c1".into()], false).unwrap(), 1);
+        assert!(rw.list_candidates("S1", false).unwrap().is_empty());
+        assert_eq!(rw.list_rejected_candidates("S1").unwrap().len(), 1);
+
+        assert_eq!(rw.unreject_candidates("S1", &["c1".into()], false).unwrap(), 1);
+        assert_eq!(rw.list_candidates("S1", false).unwrap().len(), 1);
+
+        // Once GC removes the image file from disk, unreject must refuse to resurrect it.
+        assert_eq!(rw.reject_candidates("S1", &["c1".into()], false).unwrap(), 1);
+        fs::remove_file(&cand_file).unwrap();
+        assert!(matches!(
+            rw.unreject_candidates("S1", &["c1".into()], false),
+            Err(UibeniError::NotFound(_))
+        ));
+
+        // State guards prevent late worker errors/cancellations from clobbering terminal or fenced states.
+        rw.enqueue_batch(&[
+            sample_job("j_guard", "S1", "comfyui", vec![]),
+            sample_job("j_fenced", "S1", "novelai", vec![]),
+        ])
+        .unwrap();
+        rw.mark_job_submitting("j_guard").unwrap();
+        assert!(rw.mark_job_cancelled("j_guard").unwrap());
+        rw.fail_job("j_guard", "ERR", "late fail", None).unwrap();
+        assert!(!rw.fail_active_job("j_guard", "ERR", "late fail", None).unwrap());
+        rw.mark_job_uncertain("j_guard", "UNC", "late unc", None)
+            .unwrap();
+        assert_eq!(
+            rw.get_job("j_guard").unwrap().unwrap().status,
+            JobStatus::Cancelled
+        );
+
+        rw.mark_job_submitting("j_fenced").unwrap();
+        rw.mark_job_uncertain("j_fenced", "WORKER_LEASE_EXPIRED", "fenced", None)
+            .unwrap();
+        assert!(
+            !rw.fail_active_job("j_fenced", "NOVELAI_BUSY", "late backend err", None)
+                .unwrap()
+        );
+        assert_eq!(
+            rw.get_job("j_fenced").unwrap().unwrap().status,
+            JobStatus::Uncertain
+        );
+
+        let (acq, _) = rw.acquire_lease("w_clean", 99, 15_000).unwrap();
+        assert!(acq);
+        assert!(rw.release_lease_if_idle("w_clean").unwrap());
+        assert_eq!(rw.get_job("j_bad").unwrap().unwrap().status, JobStatus::Failed);
+    }
+
+    #[test]
+    fn concurrent_wal_readers_and_immediate_writers_never_busy_fail() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let dir = tempdir().unwrap();
+        let mut init = AtelierStore::open(dir.path()).unwrap();
+        for i in 0..8 {
+            init.insert_candidate_standalone(&sample_candidate(&format!("c{i}"), &format!("S{i}")))
+                .unwrap();
+        }
+        drop(init);
+
+        let ws = Arc::new(dir.path().to_path_buf());
+        let mut handles = Vec::new();
+
+        for t in 0..4 {
+            let ws_c = Arc::clone(&ws);
+            handles.push(thread::spawn(move || {
+                let mut st = AtelierStore::open(&ws_c).unwrap();
+                for iter in 0..20 {
+                    let slot = format!("S{}", (t + iter) % 8);
+                    let cid = format!("c{}", (t + iter) % 8);
+                    let _ = st.stage_pick(&slot, &cid).unwrap();
+                    let _ = st
+                        .set_slot_crop(
+                            &slot,
+                            Some(CropRect {
+                                x: 0.05,
+                                y: 0.05,
+                                w: 0.9,
+                                h: 0.9,
+                            }),
+                            false,
+                        )
+                        .unwrap();
+                }
+            }));
+        }
+        for _ in 0..4 {
+            let ws_c = Arc::clone(&ws);
+            handles.push(thread::spawn(move || {
+                let st = AtelierStore::open_read_only(&ws_c).unwrap().unwrap();
+                for _ in 0..40 {
+                    let _ = st.studio_db_fingerprint().unwrap();
+                    let _ = st.list_all_candidates(false).unwrap();
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
     }
 }

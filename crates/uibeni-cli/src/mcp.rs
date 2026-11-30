@@ -5,6 +5,7 @@ use std::{
     io::{self, BufRead, Write},
 };
 use uibeni_core::{
+    cache::RuntimeConfigCache,
     config::RuntimeConfig,
     service::{
         handle_batch, handle_danbooru, handle_env, handle_export, handle_plan_with_runtime,
@@ -36,6 +37,7 @@ pub fn run_stdio_server() -> io::Result<()> {
 }
 
 pub fn run_stdio_loop<R: BufRead, W: Write>(reader: R, out: &mut W) -> io::Result<()> {
+    let mut rt_cache = RuntimeConfigCache::default();
     for line in reader.lines() {
         let line = line?;
         let trimmed = line.trim();
@@ -62,14 +64,25 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(reader: R, out: &mut W) -> io::Resul
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
-        let response = handle_rpc_request(id, method, &params);
+        let response = handle_rpc_request_with_cache(id, method, &params, &mut rt_cache);
         writeln!(out, "{response}")?;
         out.flush()?;
     }
     Ok(())
 }
 
+#[allow(dead_code)]
 pub fn handle_rpc_request(id: Value, method: &str, params: &Value) -> Value {
+    let mut rt_cache = RuntimeConfigCache::default();
+    handle_rpc_request_with_cache(id, method, params, &mut rt_cache)
+}
+
+fn handle_rpc_request_with_cache(
+    id: Value,
+    method: &str,
+    params: &Value,
+    rt_cache: &mut RuntimeConfigCache,
+) -> Value {
     match method {
         "initialize" => json!({
             "jsonrpc": "2.0",
@@ -94,7 +107,7 @@ pub fn handle_rpc_request(id: Value, method: &str, params: &Value) -> Value {
             "id": id,
             "result": { "tools": tool_definitions() }
         }),
-        "tools/call" => handle_tool_call(id, params),
+        "tools/call" => handle_tool_call(id, params, rt_cache),
         _ => json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -103,7 +116,7 @@ pub fn handle_rpc_request(id: Value, method: &str, params: &Value) -> Value {
     }
 }
 
-fn handle_tool_call(id: Value, params: &Value) -> Value {
+fn handle_tool_call(id: Value, params: &Value, rt_cache: &mut RuntimeConfigCache) -> Value {
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
     let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
     let want_inline_image = name == "uibeni_review"
@@ -113,7 +126,13 @@ fn handle_tool_call(id: Value, params: &Value) -> Value {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-    let result = dispatch_tool(name, args, None, &WorkerLauncher::SpawnDetached);
+    let result = dispatch_tool_with_cache(
+        name,
+        args,
+        None,
+        Some(rt_cache),
+        &WorkerLauncher::SpawnDetached,
+    );
     match result {
         Ok(payload) => {
             let mut content = vec![json!({
@@ -167,9 +186,21 @@ pub fn dispatch_tool(
     runtime_override: Option<&RuntimeConfig>,
     launcher: &WorkerLauncher,
 ) -> Result<Value, String> {
-    let load_runtime = || -> Result<RuntimeConfig, String> {
+    dispatch_tool_with_cache(name, args, runtime_override, None, launcher)
+}
+
+fn dispatch_tool_with_cache(
+    name: &str,
+    args: Value,
+    runtime_override: Option<&RuntimeConfig>,
+    mut rt_cache: Option<&mut RuntimeConfigCache>,
+    launcher: &WorkerLauncher,
+) -> Result<Value, String> {
+    let mut load_runtime = || -> Result<RuntimeConfig, String> {
         if let Some(rt) = runtime_override {
             Ok(rt.clone())
+        } else if let Some(cache) = rt_cache.as_deref_mut() {
+            cache.load().map_err(|e| e.to_string())
         } else {
             RuntimeConfig::load().map_err(|e| e.to_string())
         }
@@ -183,7 +214,13 @@ pub fn dispatch_tool(
         }
         "uibeni_plan" => {
             let req: PlanRequest = serde_json::from_value(args).map_err(|e| e.to_string())?;
-            let plan = handle_plan_with_runtime(&req, runtime_override).map_err(|e| e.to_string())?;
+            let cached_rt = if req.preflight && runtime_override.is_none() {
+                load_runtime().ok()
+            } else {
+                None
+            };
+            let rt_ref = runtime_override.or(cached_rt.as_ref());
+            let plan = handle_plan_with_runtime(&req, rt_ref).map_err(|e| e.to_string())?;
             serde_json::to_value(plan).map_err(|e| e.to_string())
         }
         "uibeni_batch" => {
@@ -270,7 +307,18 @@ pub fn tool_definitions() -> Value {
                     "wait_ms": { "type": "integer", "minimum": 0, "maximum": 120000, "description": "소량 배치 완료를 동기 대기할 최대 밀리초 (생략 시 백그라운드 워커가 비동기 처리)" },
                     "batch_id": { "type": "string", "description": "status·cancel·recover 시 특정 배치 ID로 범위 제한" },
                     "acknowledge_discard": { "type": "boolean", "description": "recover 전용: 회수할 수 없는 uncertain 작업을 자동 재제출 없이 실패로 정리" },
-                    "stage": { "type": "string", "description": "생성 단계 라벨 (예: draft, refine, final)" }
+                    "stage": { "type": "string", "description": "생성 단계 라벨 (예: draft, refine, final)" },
+                    "seed": { "type": "integer", "minimum": 0, "description": "선택적 고정 시드 (지정 시 샘플마다 +1씩 증가)" },
+                    "params_override": {
+                        "type": "object",
+                        "properties": {
+                            "scale": { "type": "number", "description": "NovelAI prompt guidance scale (0..10)" },
+                            "cfg": { "type": "number", "description": "ComfyUI KSampler CFG (0..30)" },
+                            "denoise": { "type": "number", "description": "ComfyUI KSampler denoise (0.01..1.0)" },
+                            "strength": { "type": "number", "description": "NovelAI img2img strength (0.01..0.99)" }
+                        },
+                        "description": "선택적 샘플링 파라미터 오버라이드"
+                    }
                 },
                 "required": ["workspace_dir", "action"]
             }
@@ -284,8 +332,8 @@ pub fn tool_definitions() -> Value {
                     "workspace_dir": { "type": "string", "description": "에셋 공방 폴더 절대 경로" },
                     "action": {
                         "type": "string",
-                        "enum": ["summary", "contact_sheet", "stage_pick", "reject", "reroll", "decide", "prepare_edit", "ingest"],
-                        "description": "summary: 후보 현황, contact_sheet: 비교 시트 생성, decide: 일괄 가승인·크롭·폐기·리롤, prepare_edit/ingest: 외부 편집 준비·편입, stage_pick/reject/reroll: 단건 판정"
+                        "enum": ["summary", "contact_sheet", "stage_pick", "reject", "unreject", "reroll", "decide", "prepare_edit", "ingest"],
+                        "description": "summary: 후보 현황, contact_sheet: 비교 시트 생성, decide: 일괄 가승인·크롭·폐기·리롤, prepare_edit/ingest: 외부 편집 준비·편입, stage_pick/reject/unreject/reroll: 단건 판정·복원"
                     },
                     "slot_id": { "type": "string", "description": "단일 슬롯 ID (contact_sheet에서 생략 시 다중 슬롯 메가 시트 모드)" },
                     "slot_ids": { "type": "array", "items": { "type": "string" }, "description": "contact_sheet·prepare_edit 대상 슬롯 목록" },
@@ -397,6 +445,21 @@ pub fn tool_definitions() -> Value {
                     "inline_image": {
                         "type": "boolean",
                         "description": "contact_sheet 전용: true 시 생성된 시트를 MCP image 블록으로 바로 반환 (최대 2페이지)"
+                    },
+                    "seed": {
+                        "type": "integer",
+                        "minimum": 0,
+                        "description": "reroll·decide(reroll_slots) 시 선택적 고정 시드"
+                    },
+                    "params_override": {
+                        "type": "object",
+                        "properties": {
+                            "scale": { "type": "number" },
+                            "cfg": { "type": "number" },
+                            "denoise": { "type": "number" },
+                            "strength": { "type": "number" }
+                        },
+                        "description": "reroll·decide(reroll_slots) 시 선택적 샘플링 파라미터 오버라이드"
                     }
                 },
                 "required": ["workspace_dir", "action"]

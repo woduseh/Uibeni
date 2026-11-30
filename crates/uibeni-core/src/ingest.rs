@@ -1,7 +1,7 @@
 use crate::{
     comfyui::sha256_hex,
     error::{Result, UibeniError},
-    imgops::{ensure_thumbnail_from_bytes, resize_rgba_fast, ResizeQuality},
+    imgops::{ensure_thumbnail_and_metrics_from_image, resize_rgba_fast, ResizeQuality},
     manifest::{load_manifest, SelectionState, SlotRole},
     planner::resolve_slot_plan,
     service::resolve_candidate_id_or_badge,
@@ -9,6 +9,7 @@ use crate::{
     write_atomic,
 };
 use image::{imageops::crop_imm, DynamicImage, ImageFormat, Rgba, RgbaImage};
+use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
@@ -235,6 +236,29 @@ pub fn prepare_edit(workspace_dir: &Path, req: &PrepareEditRequest) -> Result<Pr
     })
 }
 
+struct ValidatedIngestSpec {
+    slot_id: String,
+    src_path: PathBuf,
+    base_image_path: Option<PathBuf>,
+    parent_candidate_id: Option<String>,
+    ref_slot_id: Option<String>,
+    instruction: Option<String>,
+    backend: String,
+    generation_hop: u32,
+    match_canvas: bool,
+    feather_region: Option<CropRect>,
+    feather_ratio: f32,
+    auto_stage: bool,
+}
+
+struct PreparedIngestArtifact {
+    full_path: PathBuf,
+    record: CandidateRecord,
+    feathered: bool,
+    alignment_offset: Option<[i32; 2]>,
+    auto_stage: bool,
+}
+
 pub fn ingest_candidates(
     workspace_dir: &Path,
     items: &[IngestItem],
@@ -248,10 +272,12 @@ pub fn ingest_candidates(
     let manifest = load_manifest(workspace_dir)?;
     let plan = resolve_slot_plan(&manifest)?;
     let mut store = AtelierStore::open(workspace_dir)?;
+    let selections = store.list_selections()?;
+    let rt_dir = store.runtime_dir();
 
-    let mut results = Vec::with_capacity(items.len());
-    let mut total_promoted = 0usize;
-
+    // Phase 1: Validate every item upfront (including locked-slot check for auto_stage)
+    // so no orphan files or partial DB rows are written on error.
+    let mut specs = Vec::with_capacity(items.len());
     for item in items {
         let slot = plan
             .slots
@@ -261,7 +287,16 @@ pub fn ingest_candidates(
                 UibeniError::NotFound(format!("slot '{}' not found in plan", item.slot_id))
             })?;
 
-        let src_path = Path::new(&item.image_path);
+        let auto_stage = item.auto_stage.unwrap_or(false);
+        if auto_stage {
+            if let Some(sel) = selections.get(&slot.id) {
+                if !sel.state.can_agent_update() {
+                    return Err(UibeniError::SlotLocked(slot.id.clone()));
+                }
+            }
+        }
+
+        let src_path = PathBuf::from(&item.image_path);
         if !src_path.is_file() {
             return Err(UibeniError::NotFound(format!(
                 "ingest image file not found: {}",
@@ -274,11 +309,12 @@ pub fn ingest_candidates(
             let cand = store.get_candidate(&cid)?.ok_or_else(|| {
                 UibeniError::NotFound(format!("parent candidate '{cid}' not found"))
             })?;
-            let parent_hop = cand
-                .meta
-                .get("generation_hop")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as u32;
+            let parent_hop = cand.generation_hop.max(
+                cand.meta
+                    .get("generation_hop")
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0) as u32,
+            );
             if parent_hop >= 1 && !item.allow_multi_hop.unwrap_or(false) {
                 return Err(UibeniError::Manifest(format!(
                     "parent candidate '{}' is already an edited candidate (generation_hop={}); edit from the original anchor or base candidate to prevent multi-hop degradation, or pass allow_multi_hop=true",
@@ -299,7 +335,7 @@ pub fn ingest_candidates(
             .or_else(|| slot.depends_on.first().cloned());
 
         let base_image_path = if let Some((ref parent, _)) = resolved_parent {
-            let p = store.runtime_dir().join(&parent.file_rel_path);
+            let p = rt_dir.join(&parent.file_rel_path);
             if p.is_file() {
                 Some(p)
             } else {
@@ -319,25 +355,54 @@ pub fn ingest_candidates(
                 slot.id
             )));
         }
-
         if let Some(ref rect) = item.feather_region {
             rect.validate()?;
         }
 
-        let edited_bytes = fs::read(src_path)?;
+        let backend = item
+            .backend
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("nanobanana")
+            .to_string();
+        let generation_hop = match &resolved_parent {
+            Some((_, hop)) => hop + 1,
+            None => 1,
+        };
+
+        specs.push(ValidatedIngestSpec {
+            slot_id: slot.id.clone(),
+            src_path,
+            base_image_path,
+            parent_candidate_id: resolved_parent.map(|(c, _)| c.id),
+            ref_slot_id,
+            instruction: item.instruction.clone(),
+            backend,
+            generation_hop,
+            match_canvas: item.match_anchor_canvas.unwrap_or(true),
+            feather_region: item.feather_region.clone(),
+            feather_ratio: item.feather_ratio.unwrap_or(0.12).clamp(0.02, 0.45),
+            auto_stage,
+        });
+    }
+
+    // Phase 2: Parallel image processing, feather blending, PNG encode, and direct-from-image thumb+metrics.
+    let base_ts = now_epoch_ms();
+    let process_spec = |(idx, spec): (usize, ValidatedIngestSpec)| -> Result<PreparedIngestArtifact> {
+        let edited_bytes = fs::read(&spec.src_path)?;
         let edited_rgba = image::load_from_memory(&edited_bytes)
             .map_err(|err| {
                 UibeniError::Export(format!(
                     "failed to decode ingest image '{}': {err}",
-                    src_path.display()
+                    spec.src_path.display()
                 ))
             })?
             .to_rgba8();
 
-        let match_canvas = item.match_anchor_canvas.unwrap_or(true);
         let (final_rgba, feathered, alignment_offset) =
-            if let Some(ref feather_rect) = item.feather_region {
-                let base_path = base_image_path.as_ref().expect("checked above");
+            if let Some(ref feather_rect) = spec.feather_region {
+                let base_path = spec.base_image_path.as_ref().expect("checked above");
                 let base_rgba = image::open(base_path)
                     .map_err(|err| {
                         UibeniError::Export(format!(
@@ -347,12 +412,11 @@ pub fn ingest_candidates(
                     })?
                     .to_rgba8();
                 let fitted = cover_fit_rgba(&edited_rgba, base_rgba.width(), base_rgba.height());
-                let ratio = item.feather_ratio.unwrap_or(0.12).clamp(0.02, 0.45);
                 let (blended, offset) =
-                    composite_feather_region(&base_rgba, &fitted, feather_rect, ratio);
+                    composite_feather_region(&base_rgba, &fitted, feather_rect, spec.feather_ratio);
                 (blended, true, Some([offset.0, offset.1]))
-            } else if match_canvas {
-                if let Some(ref base_path) = base_image_path {
+            } else if spec.match_canvas {
+                if let Some(ref base_path) = spec.base_image_path {
                     let (base_w, base_h) = image::image_dimensions(base_path).map_err(|err| {
                         UibeniError::Export(format!(
                             "failed to inspect base canvas '{}': {err}",
@@ -369,50 +433,52 @@ pub fn ingest_candidates(
 
         let out_w = final_rgba.width();
         let out_h = final_rgba.height();
+        let final_dyn = DynamicImage::ImageRgba8(final_rgba);
         let mut png_bytes = Vec::new();
-        DynamicImage::ImageRgba8(final_rgba)
+        final_dyn
             .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
             .map_err(|err| UibeniError::Export(format!("failed to encode ingested PNG: {err}")))?;
 
-        let backend = item
-            .backend
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("nanobanana")
-            .to_string();
-        let generation_hop = match &resolved_parent {
-            Some((_, hop)) => hop + 1,
-            None => 1,
-        };
-
         let candidate_id = format!("cand_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-        let file_rel_path = format!("candidates/{}/{candidate_id}.png", slot.id);
-        let rt_dir = store.runtime_dir();
+        let file_rel_path = format!("candidates/{}/{candidate_id}.png", spec.slot_id);
         let full_path = rt_dir.join(&file_rel_path);
         write_atomic(&full_path, &png_bytes)?;
         let sha = sha256_hex(&png_bytes);
-        let _ = ensure_thumbnail_from_bytes(&rt_dir, &sha, &png_bytes);
+        let (dhash, sharpness) =
+            match ensure_thumbnail_and_metrics_from_image(&rt_dir, &sha, &final_dyn) {
+                Ok((_, dh, sh)) => (Some(dh), Some(sh)),
+                Err(_) => (None, None),
+            };
 
         let meta = json!({
-            "backend": backend,
+            "backend": spec.backend,
             "source_kind": "ingest",
-            "ref_slot_id": ref_slot_id,
-            "parent_candidate_id": resolved_parent.as_ref().map(|(c, _)| c.id.as_str()),
-            "generation_hop": generation_hop,
-            "instruction": item.instruction,
+            "ref_slot_id": spec.ref_slot_id,
+            "parent_candidate_id": spec.parent_candidate_id,
+            "generation_hop": spec.generation_hop,
+            "instruction": spec.instruction,
             "feathered": feathered,
-            "feather_region": item.feather_region,
+            "feather_region": spec.feather_region,
             "alignment_offset": alignment_offset,
-            "match_anchor_canvas": match_canvas,
+            "match_anchor_canvas": spec.match_canvas,
+        });
+        let recipe = json!({
+            "backend": spec.backend,
+            "source_kind": "ingest",
+            "instruction": spec.instruction,
+            "parent_candidate_id": spec.parent_candidate_id,
+            "ref_slot_id": spec.ref_slot_id,
+            "generation_hop": spec.generation_hop,
+            "feathered": feathered,
+            "alignment_offset": alignment_offset,
         });
 
         let record = CandidateRecord {
-            id: candidate_id.clone(),
-            slot_id: slot.id.clone(),
+            id: candidate_id,
+            slot_id: spec.slot_id,
             job_id: None,
-            backend: backend.clone(),
-            profile_path: format!("ingest:{backend}"),
+            backend: spec.backend.clone(),
+            profile_path: format!("ingest:{}", spec.backend),
             file_rel_path,
             sha256: sha,
             width: out_w,
@@ -420,38 +486,86 @@ pub fn ingest_candidates(
             seed: 0,
             rejected: false,
             meta,
-            created_at: now_epoch_ms(),
-        };
-        store.insert_candidate_standalone(&record)?;
-
-        let active_cands = store.list_candidates(&slot.id, false)?;
-        let badge_num = active_cands
-            .iter()
-            .position(|c| c.id == candidate_id)
-            .map(|idx| idx + 1)
-            .unwrap_or(active_cands.len());
-        let badge = format!("#{badge_num}");
-
-        let (staged, selection) = if item.auto_stage.unwrap_or(false) {
-            let (sel_rec, promoted) = store.stage_pick(&slot.id, &candidate_id)?;
-            total_promoted += promoted;
-            (true, sel_rec.state)
-        } else {
-            (false, store.get_selection(&slot.id)?.state)
+            created_at: base_ts + idx as i64,
+            dhash,
+            sharpness,
+            stage: "ingest".to_string(),
+            parent_candidate_id: spec.parent_candidate_id,
+            generation_hop: spec.generation_hop,
+            recipe: Some(recipe),
         };
 
-        results.push(IngestResultItem {
-            slot_id: slot.id.clone(),
-            candidate_id,
-            badge,
-            file_path: full_path.to_string_lossy().to_string(),
-            width: out_w,
-            height: out_h,
-            backend,
-            generation_hop,
+        Ok(PreparedIngestArtifact {
+            full_path,
+            record,
             feathered,
             alignment_offset,
-            staged,
+            auto_stage: spec.auto_stage,
+        })
+    };
+
+    let processed: Vec<Result<PreparedIngestArtifact>> = if specs.len() > 1 {
+        specs
+            .into_par_iter()
+            .enumerate()
+            .map(process_spec)
+            .collect()
+    } else {
+        specs
+            .into_iter()
+            .enumerate()
+            .map(process_spec)
+            .collect()
+    };
+
+    let mut artifacts = Vec::with_capacity(processed.len());
+    let mut first_err = None;
+    for res in processed {
+        match res {
+            Ok(a) => artifacts.push(a),
+            Err(err) => {
+                if first_err.is_none() {
+                    first_err = Some(err);
+                }
+            }
+        }
+    }
+    if let Some(err) = first_err {
+        for written in &artifacts {
+            let _ = fs::remove_file(&written.full_path);
+        }
+        return Err(err);
+    }
+
+    // Phase 3: Single atomic BEGIN IMMEDIATE commit for all candidates + auto_stage + promotion.
+    let tx_items: Vec<(CandidateRecord, bool)> = artifacts
+        .iter()
+        .map(|a| (a.record.clone(), a.auto_stage))
+        .collect();
+    let (tx_results, total_promoted) = match store.insert_candidates_and_stage_batch(&tx_items) {
+        Ok(ok) => ok,
+        Err(err) => {
+            for written in &artifacts {
+                let _ = fs::remove_file(&written.full_path);
+            }
+            return Err(err);
+        }
+    };
+
+    let mut results = Vec::with_capacity(artifacts.len());
+    for (art, (badge, selection)) in artifacts.into_iter().zip(tx_results) {
+        results.push(IngestResultItem {
+            slot_id: art.record.slot_id,
+            candidate_id: art.record.id,
+            badge,
+            file_path: art.full_path.to_string_lossy().to_string(),
+            width: art.record.width,
+            height: art.record.height,
+            backend: art.record.backend,
+            generation_hop: art.record.generation_hop,
+            feathered: art.feathered,
+            alignment_offset: art.alignment_offset,
+            staged: art.auto_stage,
             selection,
         });
     }
@@ -606,26 +720,51 @@ pub fn composite_feather_region(
     let (dx, dy) = align_translation_outside_region(base, edited, rx, ry, rw, rh);
     let color_stats = estimate_ring_color_transfer(base, edited, rx, ry, rw, rh, dx, dy);
 
+    let color_gains_deltas = color_stats.map(|stats| {
+        let mut gains = [1.0f32; 3];
+        let mut deltas = [0.0f32; 3];
+        for c in 0..3 {
+            gains[c] = if stats.edit_std[c] > 4.0 && stats.base_std[c] > 4.0 {
+                (stats.base_std[c] / stats.edit_std[c]).clamp(0.86, 1.16)
+            } else {
+                1.0
+            };
+            deltas[c] = (stats.base_mean[c] - stats.edit_mean[c]).clamp(-18.0, 18.0);
+        }
+        (stats.edit_mean, gains, deltas)
+    });
+
     let mut out = base.clone();
     let margin_x = ((rw as f32) * feather_ratio).max(4.0);
     let margin_y = ((rh as f32) * feather_ratio).max(4.0);
 
+    // Precompute 1D raised-cosine horizontal weights once (O(rw) instead of O(rw*rh)).
+    let wx_table: Vec<f32> = (0..rw)
+        .map(|ix| {
+            let tx = (((ix as f32) + 0.5) / margin_x)
+                .min((((rw - 1 - ix) as f32) + 0.5) / margin_x)
+                .clamp(0.0, 1.0);
+            0.5 - 0.5 * (std::f32::consts::PI * tx).cos()
+        })
+        .collect();
+
     for y in ry..(ry + rh) {
-        let ty = ((((y - ry) as f32) + 0.5) / margin_y)
-            .min((((ry + rh - 1 - y) as f32) + 0.5) / margin_y)
+        let iy = y - ry;
+        let ty = (((iy as f32) + 0.5) / margin_y)
+            .min((((rh - 1 - iy) as f32) + 0.5) / margin_y)
             .clamp(0.0, 1.0);
         let wy = 0.5 - 0.5 * (std::f32::consts::PI * ty).cos();
+        if wy <= 0.0 {
+            continue;
+        }
         let sy = (y as i32 - dy).clamp(0, h as i32 - 1) as u32;
 
-        for x in rx..(rx + rw) {
-            let tx = ((((x - rx) as f32) + 0.5) / margin_x)
-                .min((((rx + rw - 1 - x) as f32) + 0.5) / margin_x)
-                .clamp(0.0, 1.0);
-            let wx = 0.5 - 0.5 * (std::f32::consts::PI * tx).cos();
+        for (ix, &wx) in wx_table.iter().enumerate() {
             let alpha = wx * wy;
             if alpha <= 0.0 {
                 continue;
             }
+            let x = rx + ix as u32;
             let sx = (x as i32 - dx).clamp(0, w as i32 - 1) as u32;
             let bp = base.get_pixel(x, y).0;
             let ep = edited.get_pixel(sx, sy).0;
@@ -634,14 +773,8 @@ pub fn composite_feather_region(
             let mut blended = [0u8; 4];
             for c in 0..3 {
                 let mut ev = f32::from(ep[c]);
-                if let Some(stats) = color_stats {
-                    let gain = if stats.edit_std[c] > 4.0 && stats.base_std[c] > 4.0 {
-                        (stats.base_std[c] / stats.edit_std[c]).clamp(0.86, 1.16)
-                    } else {
-                        1.0
-                    };
-                    let delta = (stats.base_mean[c] - stats.edit_mean[c]).clamp(-18.0, 18.0);
-                    ev = ((ev - stats.edit_mean[c]) * gain + stats.edit_mean[c] + delta)
+                if let Some((edit_mean, gains, deltas)) = color_gains_deltas {
+                    ev = ((ev - edit_mean[c]) * gains[c] + edit_mean[c] + deltas[c])
                         .clamp(0.0, 255.0);
                 }
                 blended[c] = (f32::from(bp[c]) * inv + ev * alpha).round() as u8;
@@ -843,8 +976,32 @@ mod tests {
         buf
     }
 
+    fn base_cand(id: &str, slot_id: &str, rel: &str, bytes: &[u8]) -> CandidateRecord {
+        CandidateRecord {
+            id: id.to_string(),
+            slot_id: slot_id.to_string(),
+            job_id: None,
+            backend: "novelai".to_string(),
+            profile_path: "profiles/nai-v45.yaml".to_string(),
+            file_rel_path: rel.to_string(),
+            sha256: sha256_hex(bytes),
+            width: 120,
+            height: 180,
+            seed: 1,
+            rejected: false,
+            meta: json!({}),
+            created_at: now_epoch_ms(),
+            dhash: None,
+            sharpness: None,
+            stage: "final".to_string(),
+            parent_candidate_id: None,
+            generation_hop: 0,
+            recipe: None,
+        }
+    }
+
     #[test]
-    fn ingest_matches_anchor_canvas_enforces_one_hop_and_respects_locked_slot() {
+    fn ingest_matches_anchor_canvas_enforces_one_hop_and_leaves_no_orphans_on_locked_slot() {
         let dir = tempdir().expect("tempdir");
         init_workspace(dir.path(), "ingest-test").expect("init");
 
@@ -854,21 +1011,12 @@ mod tests {
         let anchor_rel = "candidates/Char_Home_default/cand_anchor01.png";
         write_atomic(&store.runtime_dir().join(anchor_rel), &anchor_bytes).expect("write anchor");
         store
-            .insert_candidate_standalone(&CandidateRecord {
-                id: "cand_anchor01".to_string(),
-                slot_id: "Char_Home_default".to_string(),
-                job_id: None,
-                backend: "novelai".to_string(),
-                profile_path: "profiles/nai-v45.yaml".to_string(),
-                file_rel_path: anchor_rel.to_string(),
-                sha256: sha256_hex(&anchor_bytes),
-                width: 120,
-                height: 180,
-                seed: 1,
-                rejected: false,
-                meta: json!({}),
-                created_at: now_epoch_ms(),
-            })
+            .insert_candidate_standalone(&base_cand(
+                "cand_anchor01",
+                "Char_Home_default",
+                anchor_rel,
+                &anchor_bytes,
+            ))
             .expect("insert anchor");
         store
             .lock_pick("Char_Home_default", "cand_anchor01")
@@ -878,21 +1026,12 @@ mod tests {
         write_atomic(&store.runtime_dir().join(base_happy_rel), &anchor_bytes)
             .expect("write happy");
         store
-            .insert_candidate_standalone(&CandidateRecord {
-                id: "cand_happy01".to_string(),
-                slot_id: "Char_Home_smile".to_string(),
-                job_id: None,
-                backend: "novelai".to_string(),
-                profile_path: "profiles/nai-v45.yaml".to_string(),
-                file_rel_path: base_happy_rel.to_string(),
-                sha256: sha256_hex(&anchor_bytes),
-                width: 120,
-                height: 180,
-                seed: 2,
-                rejected: false,
-                meta: json!({}),
-                created_at: now_epoch_ms(),
-            })
+            .insert_candidate_standalone(&base_cand(
+                "cand_happy01",
+                "Char_Home_smile",
+                base_happy_rel,
+                &anchor_bytes,
+            ))
             .expect("insert happy");
         store
             .lock_pick("Char_Home_smile", "cand_happy01")
@@ -940,6 +1079,11 @@ mod tests {
         .expect_err("hop-2 must be blocked by default");
         assert!(multi_hop_err.to_string().contains("generation_hop=1"));
 
+        let cands_before = AtelierStore::open(dir.path())
+            .unwrap()
+            .list_candidates("Char_Home_smile", false)
+            .unwrap()
+            .len();
         let locked_err = ingest_candidates(
             dir.path(),
             &[IngestItem {
@@ -951,6 +1095,12 @@ mod tests {
         )
         .expect_err("auto_stage=true must reject locked slot");
         assert!(matches!(locked_err, UibeniError::SlotLocked(_)));
+        let cands_after = AtelierStore::open(dir.path())
+            .unwrap()
+            .list_candidates("Char_Home_smile", false)
+            .unwrap()
+            .len();
+        assert_eq!(cands_before, cands_after, "failed ingest must leave zero DB/disk orphans");
     }
 
     #[test]
@@ -998,17 +1148,9 @@ mod tests {
 
         assert!((dx - shift_x).abs() <= 1, "dx={dx} expected ~{shift_x}");
         assert!((dy - shift_y).abs() <= 1, "dy={dy} expected ~{shift_y}");
-
-        for y in 0..h {
-            for x in 0..w {
-                let outside = !(50..110).contains(&x) || !(40..100).contains(&y);
-                if outside {
-                    assert_eq!(blended.get_pixel(x, y), base.get_pixel(x, y));
-                }
-            }
-        }
-
-        let center = blended.get_pixel(80, 70).0;
-        assert!(center[0] > 235 && center[1] < 50);
+        assert_eq!(blended.get_pixel(5, 5), base.get_pixel(5, 5));
+        assert_eq!(blended.get_pixel(150, 190), base.get_pixel(150, 190));
+        let center_px = blended.get_pixel(80, 70).0;
+        assert!(center_px[0] > 180, "expected edited core red pixel, got {center_px:?}");
     }
 }

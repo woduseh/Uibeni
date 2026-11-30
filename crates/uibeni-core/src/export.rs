@@ -1,7 +1,7 @@
 use crate::{
     comfyui::sha256_hex,
     error::{Result, UibeniError},
-    imgops::{fit_dimensions, resize_rgba_fast, ResizeQuality},
+    imgops::{fit_dimensions, resize_rgb_fast, resize_rgba_fast, ResizeQuality},
     manifest::{
         load_manifest, sanitize_workspace_rel_path, ExportFormat, SelectionState, SlotRole,
     },
@@ -34,6 +34,8 @@ pub struct ExportOptions {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
 pub struct ExportedAssetItem {
     pub slot_id: String,
     pub role: SlotRole,
@@ -50,6 +52,8 @@ pub struct ExportedAssetItem {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
 pub struct CatalogInlineAsset {
     pub slot_id: String,
     pub asset_stem: String,
@@ -61,6 +65,8 @@ pub struct CatalogInlineAsset {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
 pub struct SlotCatalog {
     pub workspace_name: String,
     pub inline_assets: Vec<CatalogInlineAsset>,
@@ -73,6 +79,8 @@ pub struct SlotCatalog {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
 pub struct ExportReport {
     pub dry_run: bool,
     pub include_staged: bool,
@@ -98,6 +106,7 @@ struct ExportJobSpec {
     crop: Option<CropRect>,
     src_path: PathBuf,
     dest_path: PathBuf,
+    dest_existed_before: bool,
     input_hash: String,
     effective_format: ExportFormat,
     effective_max_dimension: Option<u32>,
@@ -149,8 +158,9 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
     let mut skipped_empty_count = 0usize;
     let mut skipped_staged_count = 0usize;
     let mut planned_outputs: BTreeSet<String> = BTreeSet::new();
-    let mut jobs: Vec<ExportJobSpec> = Vec::new();
-    let rt_dir = store.runtime_dir();
+    let mut pending_slots: Vec<(&ResolvedSlot, String, &'static str, String, Option<CropRect>)> =
+        Vec::new();
+    let mut needed_cand_ids: Vec<String> = Vec::new();
 
     for slot in &plan.slots {
         let norm_output = validate_export_output_path(&slot.output_rel_path)?;
@@ -186,7 +196,16 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
             }
         };
 
-        let cand = store.get_candidate(&candidate_id)?.ok_or_else(|| {
+        needed_cand_ids.push(candidate_id.clone());
+        pending_slots.push((slot, norm_output, sel_label, candidate_id, crop));
+    }
+
+    let mut candidates_map = store.get_candidates_by_ids(&needed_cand_ids)?;
+    let rt_dir = store.runtime_dir();
+    let mut jobs: Vec<ExportJobSpec> = Vec::with_capacity(pending_slots.len());
+
+    for (slot, norm_output, sel_label, candidate_id, crop) in pending_slots {
+        let cand = candidates_map.remove(&candidate_id).ok_or_else(|| {
             UibeniError::NotFound(format!(
                 "selected candidate '{candidate_id}' for slot '{}' not found",
                 slot.id
@@ -194,6 +213,7 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
         })?;
         let src_path = rt_dir.join(&cand.file_rel_path);
         let dest_path = target_bot_dir.join(norm_output.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let dest_existed_before = dest_path.is_file();
         let effective_format = slot
             .export_format
             .clone()
@@ -207,7 +227,7 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
             &effective_format,
         )?;
         let prev_entry = ledger.get(&norm_output);
-        let ledger_hit = if !options.force && dest_path.is_file() {
+        let ledger_hit = if !options.force && dest_existed_before {
             prev_entry
                 .filter(|e| e.input_hash == input_hash)
                 .cloned()
@@ -223,6 +243,7 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
             crop,
             src_path,
             dest_path,
+            dest_existed_before,
             input_hash,
             effective_format,
             effective_max_dimension,
@@ -270,7 +291,7 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
                     if !dry_run {
                         write_atomic(&spec.dest_path, &encoded_bytes)?;
                     }
-                    let status = if spec.existed_in_ledger || spec.dest_path.is_file() {
+                    let status = if spec.existed_in_ledger || spec.dest_existed_before {
                         "updated"
                     } else {
                         "added"
@@ -514,6 +535,34 @@ pub fn process_and_encode_image(
         img = img.crop_imm(x, y, cw, ch);
     }
 
+    let lower = output_rel_path.to_ascii_lowercase();
+    let is_png_out = lower.ends_with(".png");
+
+    // Fast path for opaque RGB8 sources: skip RGBA8 round-trip completely.
+    if let DynamicImage::ImageRgb8(mut rgb) = img {
+        if let Some(max_dim) = max_dimension {
+            let (w, h) = rgb.dimensions();
+            if max_dim > 0 && (w > max_dim || h > max_dim) {
+                let (dw, dh) = fit_dimensions(w, h, max_dim);
+                rgb = resize_rgb_fast(&rgb, dw, dh, ResizeQuality::High)?;
+            }
+        }
+        let (out_w, out_h) = rgb.dimensions();
+        if is_png_out {
+            let mut buf = Cursor::new(Vec::new());
+            DynamicImage::ImageRgb8(rgb)
+                .write_to(&mut buf, ImageFormat::Png)
+                .map_err(|err| UibeniError::Codec(format!("PNG encode failed: {err}")))?;
+            return Ok((buf.into_inner(), out_w, out_h, "png".to_string()));
+        }
+        let (lossless, quality, label) = webp_encode_params(default_format);
+        let encoder = webp::Encoder::from_rgb(rgb.as_raw(), out_w, out_h);
+        let encoded = encoder
+            .encode_simple(lossless, quality)
+            .map_err(|err| UibeniError::Codec(format!("WebP encode failed: {err:?}")))?;
+        return Ok((encoded.to_vec(), out_w, out_h, label));
+    }
+
     let mut rgba = img.to_rgba8();
     if let Some(max_dim) = max_dimension {
         let (w, h) = rgba.dimensions();
@@ -524,10 +573,9 @@ pub fn process_and_encode_image(
     }
 
     let (out_w, out_h) = rgba.dimensions();
-    let has_alpha = rgba.pixels().any(|p| p.0[3] < 255);
+    let has_alpha = rgba.as_raw().as_chunks::<4>().0.iter().any(|px| px[3] < 255);
 
-    let lower = output_rel_path.to_ascii_lowercase();
-    if lower.ends_with(".png") {
+    if is_png_out {
         let clean_img = if has_alpha {
             DynamicImage::ImageRgba8(rgba)
         } else {
@@ -540,16 +588,7 @@ pub fn process_and_encode_image(
         return Ok((buf.into_inner(), out_w, out_h, "png".to_string()));
     }
 
-    let (lossless, quality, label) = match default_format {
-        ExportFormat::WebpLossless => (true, 75.0f32, "webp_lossless".to_string()),
-        ExportFormat::WebpLossy { quality } => (
-            false,
-            f32::from(*quality),
-            format!("webp_lossy(q={quality})"),
-        ),
-        ExportFormat::Png => (false, 88.0f32, "webp_lossy(q=88)".to_string()),
-    };
-
+    let (lossless, quality, label) = webp_encode_params(default_format);
     let encoded = if has_alpha || lossless {
         let encoder = webp::Encoder::from_rgba(rgba.as_raw(), out_w, out_h);
         encoder
@@ -564,6 +603,18 @@ pub fn process_and_encode_image(
     };
 
     Ok((encoded.to_vec(), out_w, out_h, label))
+}
+
+fn webp_encode_params(default_format: &ExportFormat) -> (bool, f32, String) {
+    match default_format {
+        ExportFormat::WebpLossless => (true, 75.0f32, "webp_lossless".to_string()),
+        ExportFormat::WebpLossy { quality } => (
+            false,
+            f32::from(*quality),
+            format!("webp_lossy(q={quality})"),
+        ),
+        ExportFormat::Png => (false, 88.0f32, "webp_lossy(q=88)".to_string()),
+    }
 }
 
 #[cfg(test)]
@@ -620,8 +671,32 @@ mod tests {
         !crc
     }
 
+    fn make_cand(id: &str, slot_id: &str, rel: &str, raw_png: &[u8], w: u32, h: u32) -> CandidateRecord {
+        CandidateRecord {
+            id: id.into(),
+            slot_id: slot_id.into(),
+            job_id: None,
+            backend: "novelai".into(),
+            profile_path: "profiles/nai.yaml".into(),
+            file_rel_path: rel.into(),
+            sha256: sha256_hex(raw_png),
+            width: w,
+            height: h,
+            seed: 1,
+            rejected: false,
+            meta: json!({}),
+            created_at: now_epoch_ms(),
+            dhash: None,
+            sharpness: None,
+            stage: "final".into(),
+            parent_candidate_id: None,
+            generation_hop: 0,
+            recipe: None,
+        }
+    }
+
     #[test]
-    fn export_crops_resizes_strips_metadata_and_preserves_alpha() {
+    fn export_crops_resizes_strips_metadata_preserves_alpha_and_reports_added() {
         let dir = tempdir().unwrap();
         let ws = dir.path().join("atelier");
         let bot = dir.path().join("bot");
@@ -663,38 +738,10 @@ rules:
         write_atomic(&store.runtime_dir().join(icon_rel), &raw_png).unwrap();
 
         store
-            .insert_candidate_standalone(&CandidateRecord {
-                id: "cand_1".into(),
-                slot_id: "Hero_smile".into(),
-                job_id: None,
-                backend: "novelai".into(),
-                profile_path: "profiles/nai.yaml".into(),
-                file_rel_path: inline_rel.into(),
-                sha256: sha256_hex(&raw_png),
-                width: 200,
-                height: 100,
-                seed: 1,
-                rejected: false,
-                meta: json!({}),
-                created_at: now_epoch_ms(),
-            })
+            .insert_candidate_standalone(&make_cand("cand_1", "Hero_smile", inline_rel, &raw_png, 200, 100))
             .unwrap();
         store
-            .insert_candidate_standalone(&CandidateRecord {
-                id: "cand_2".into(),
-                slot_id: "Hero_icon".into(),
-                job_id: None,
-                backend: "novelai".into(),
-                profile_path: "profiles/nai.yaml".into(),
-                file_rel_path: icon_rel.into(),
-                sha256: sha256_hex(&raw_png),
-                width: 200,
-                height: 100,
-                seed: 2,
-                rejected: false,
-                meta: json!({}),
-                created_at: now_epoch_ms(),
-            })
+            .insert_candidate_standalone(&make_cand("cand_2", "Hero_icon", icon_rel, &raw_png, 200, 100))
             .unwrap();
 
         store.lock_pick("Hero_smile", "cand_1").unwrap();
@@ -715,6 +762,7 @@ rules:
         let locked_only = export_workspace(&ws, &ExportOptions::default()).unwrap();
         assert_eq!(locked_only.exported_count, 1);
         assert_eq!(locked_only.skipped_staged_count, 1);
+        assert_eq!(locked_only.items[0].status, "added");
 
         let all_report = export_workspace(
             &ws,
@@ -728,6 +776,12 @@ rules:
         .unwrap();
         assert_eq!(all_report.exported_count, 2);
         assert_eq!(all_report.unchanged_count, 1);
+        let icon_item = all_report
+            .items
+            .iter()
+            .find(|i| i.slot_id == "Hero_icon")
+            .unwrap();
+        assert_eq!(icon_item.status, "added");
 
         let repeat_report = export_workspace(
             &ws,
@@ -823,21 +877,14 @@ rules:
         let rel = "candidates/Char_school_uniform_very_happy/cand_u1.png";
         write_atomic(&store.runtime_dir().join(rel), &raw_png).unwrap();
         store
-            .insert_candidate_standalone(&CandidateRecord {
-                id: "cand_u1".into(),
-                slot_id: "Char_school_uniform_very_happy".into(),
-                job_id: None,
-                backend: "comfyui".into(),
-                profile_path: "profiles/c.yaml".into(),
-                file_rel_path: rel.into(),
-                sha256: sha256_hex(&raw_png),
-                width: 32,
-                height: 32,
-                seed: 1,
-                rejected: false,
-                meta: json!({}),
-                created_at: now_epoch_ms(),
-            })
+            .insert_candidate_standalone(&make_cand(
+                "cand_u1",
+                "Char_school_uniform_very_happy",
+                rel,
+                &raw_png,
+                32,
+                32,
+            ))
             .unwrap();
         store
             .lock_pick("Char_school_uniform_very_happy", "cand_u1")

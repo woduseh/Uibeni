@@ -4,7 +4,7 @@ use crate::{
     profile::{ResolvedNovelAiCharacter, ResolvedNovelAiSpec},
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use image::{DynamicImage, GenericImageView, ImageFormat, Rgb, RgbImage};
+use image::{DynamicImage, GenericImageView, ImageFormat, ImageReader, Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -53,16 +53,27 @@ pub struct NovelAiImageOutput {
     pub ext: String,
     pub width: u32,
     pub height: u32,
+    pub decoded: DynamicImage,
 }
 
 pub struct NovelAiClient {
     agent: Agent,
     base_url: String,
     token: String,
+    default_timeout_ms: u64,
 }
 
 impl NovelAiClient {
     pub fn new(base_url: String, token: String, timeout_ms: u64) -> Self {
+        Self::new_with_connect_timeout(base_url, token, 10_000, timeout_ms)
+    }
+
+    pub fn new_with_connect_timeout(
+        base_url: String,
+        token: String,
+        connect_timeout_ms: u64,
+        timeout_ms: u64,
+    ) -> Self {
         let tls_config = TlsConfig::builder()
             .provider(TlsProvider::NativeTls)
             .root_certs(RootCerts::PlatformVerifier)
@@ -71,13 +82,14 @@ impl NovelAiClient {
             .tls_config(tls_config)
             .http_status_as_error(false)
             .max_redirects(0)
-            .timeout_connect(Some(Duration::from_secs(10)))
+            .timeout_connect(Some(Duration::from_millis(connect_timeout_ms.max(500))))
             .timeout_global(Some(Duration::from_millis(timeout_ms.max(1_000))))
             .build();
         Self {
             agent: config.into(),
             base_url: base_url.trim_end_matches('/').to_string(),
             token,
+            default_timeout_ms: timeout_ms.max(1_000),
         }
     }
 
@@ -125,6 +137,18 @@ impl NovelAiClient {
     where
         F: FnOnce() -> Result<()>,
     {
+        self.generate_image_with_timeout(payload, self.default_timeout_ms, before_send)
+    }
+
+    pub fn generate_image_with_timeout<F>(
+        &self,
+        payload: &Value,
+        timeout_ms: u64,
+        before_send: F,
+    ) -> Result<NovelAiImageOutput>
+    where
+        F: FnOnce() -> Result<()>,
+    {
         let url = format!("{}/ai/generate-image", self.base_url);
         let json_bytes = serde_json::to_vec(payload)?;
 
@@ -133,6 +157,9 @@ impl NovelAiClient {
         let resp = self
             .agent
             .post(&url)
+            .config()
+            .timeout_global(Some(Duration::from_millis(timeout_ms.max(1_000))))
+            .build()
             .header("Authorization", &format!("Bearer {}", self.token))
             .header("Content-Type", "application/json")
             .send(&json_bytes)
@@ -297,17 +324,29 @@ pub fn normalize_nai_reference_canvas(bytes: &[u8]) -> Result<Vec<u8>> {
     let resized = resize_rgba_fast(&img.to_rgba8(), target_w, target_h, ResizeQuality::High)?;
 
     let mut canvas = RgbImage::from_pixel(canvas_w, canvas_h, Rgb([0, 0, 0]));
-    let offset_x = (canvas_w - target_w) / 2;
-    let offset_y = (canvas_h - target_h) / 2;
+    let offset_x = ((canvas_w - target_w) / 2) as usize;
+    let offset_y = ((canvas_h - target_h) / 2) as usize;
+    let dst_stride = (canvas_w as usize) * 3;
+    let src_stride = (target_w as usize) * 4;
+    let dst_raw = canvas.as_mut();
+    let src_raw = resized.as_raw();
 
-    for y in 0..target_h {
-        for x in 0..target_w {
-            let px = resized.get_pixel(x, y).0;
+    for y in 0..(target_h as usize) {
+        let s_row = &src_raw[y * src_stride..(y + 1) * src_stride];
+        let d_start = (offset_y + y) * dst_stride + offset_x * 3;
+        let d_row = &mut dst_raw[d_start..d_start + (target_w as usize) * 3];
+        for (x, px) in s_row.as_chunks::<4>().0.iter().enumerate() {
             let a = u16::from(px[3]);
-            let r = ((u16::from(px[0]) * a) / 255) as u8;
-            let g = ((u16::from(px[1]) * a) / 255) as u8;
-            let b = ((u16::from(px[2]) * a) / 255) as u8;
-            canvas.put_pixel(offset_x + x, offset_y + y, Rgb([r, g, b]));
+            let d = x * 3;
+            if a == 255 {
+                d_row[d] = px[0];
+                d_row[d + 1] = px[1];
+                d_row[d + 2] = px[2];
+            } else {
+                d_row[d] = ((u16::from(px[0]) * a) / 255) as u8;
+                d_row[d + 1] = ((u16::from(px[1]) * a) / 255) as u8;
+                d_row[d + 2] = ((u16::from(px[2]) * a) / 255) as u8;
+            }
         }
     }
 
@@ -319,6 +358,13 @@ pub fn normalize_nai_reference_canvas(bytes: &[u8]) -> Result<Vec<u8>> {
 }
 
 pub fn encode_image_as_png(bytes: &[u8]) -> Result<Vec<u8>> {
+    if detect_image_ext(bytes) == Some("png")
+        && ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png)
+            .into_dimensions()
+            .is_ok()
+    {
+        return Ok(bytes.to_vec());
+    }
     let img = image::load_from_memory(bytes)
         .map_err(|err| UibeniError::Codec(format!("failed to decode img2img source: {err}")))?;
     let mut out = Cursor::new(Vec::new());
@@ -472,6 +518,7 @@ pub fn unpack_novelai_image_response(bytes: &[u8]) -> Result<NovelAiImageOutput>
             ext: ext.to_string(),
             width,
             height,
+            decoded: img,
         });
     }
 
@@ -512,6 +559,7 @@ pub fn unpack_novelai_image_response(bytes: &[u8]) -> Result<NovelAiImageOutput>
                     ext: ext.to_string(),
                     width,
                     height,
+                    decoded: img,
                 });
             }
         }
@@ -549,6 +597,10 @@ mod tests {
 
         let square = normalize_nai_reference_canvas(&make_png(512, 512)).unwrap();
         assert_eq!(image::load_from_memory(&square).unwrap().dimensions(), (1472, 1472));
+
+        let png = make_png(32, 32);
+        let passthrough = encode_image_as_png(&png).unwrap();
+        assert_eq!(passthrough, png);
     }
 
     #[test]

@@ -1,14 +1,17 @@
 import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { type UnlistenFn, listen } from '@tauri-apps/api/event';
-import type { CropRect, ExportReport, StudioCandidateView, StudioSnapshot } from './types';
-
-export interface GcReport {
-  dry_run: boolean;
-  removed_rejected_files: number;
-  removed_orphan_thumbs: number;
-  removed_temp_sheets: number;
-  freed_bytes: number;
-}
+import type {
+  CropRect,
+  ExportReport,
+  GcReport,
+  LivePreviewEvent,
+  LiveProgressInfo,
+  PreflightSummary,
+  RerollOptions,
+  StudioCandidateView,
+  StudioSnapshot,
+  ThumbsReadyItem,
+} from './types';
 
 export function isTauriRuntime(): boolean {
   return typeof window !== 'undefined' && '__TAURI_INTERNALS__' in window;
@@ -53,6 +56,48 @@ export async function subscribeAtelierChanges(
   });
 }
 
+export async function subscribeAtelierProgress(
+  onProgress: (payload: { workspaceDir: string; progress: LiveProgressInfo | null }) => void,
+): Promise<UnlistenFn | null> {
+  if (!isTauriRuntime()) return null;
+  return listen<{ workspaceDir: string; progress: LiveProgressInfo | null }>(
+    'atelier:progress',
+    (event) => {
+      onProgress(event.payload);
+    },
+  );
+}
+
+export async function subscribeAtelierPreview(
+  onPreview: (payload: { workspaceDir: string; preview: LivePreviewEvent }) => void,
+): Promise<UnlistenFn | null> {
+  if (!isTauriRuntime()) return null;
+  return listen<{ workspaceDir: string; preview: LivePreviewEvent }>('atelier:preview', (event) => {
+    onPreview(event.payload);
+  });
+}
+
+export async function subscribeAtelierThumbsReady(
+  onReady: (payload: { workspaceDir: string; thumbs: ThumbsReadyItem[] }) => void,
+): Promise<UnlistenFn | null> {
+  if (!isTauriRuntime()) return null;
+  return listen<{ workspaceDir: string; thumbs: ThumbsReadyItem[] }>(
+    'atelier:thumbs-ready',
+    (event) => {
+      onReady(event.payload);
+    },
+  );
+}
+
+export async function subscribeAtelierJob(
+  onJob: (payload: { workspaceDir: string; job: Record<string, unknown> }) => void,
+): Promise<UnlistenFn | null> {
+  if (!isTauriRuntime()) return null;
+  return listen<{ workspaceDir: string; job: Record<string, unknown> }>('atelier:job', (event) => {
+    onJob(event.payload);
+  });
+}
+
 async function rpc<T>(method: string, params?: Record<string, unknown>): Promise<T> {
   const request = params ? { method, params } : { method };
   return invoke<T>('rpc_dispatch', { request });
@@ -60,6 +105,13 @@ async function rpc<T>(method: string, params?: Record<string, unknown>): Promise
 
 export async function loadStudioSnapshot(workspaceDir: string): Promise<StudioSnapshot> {
   return rpc<StudioSnapshot>('load_studio_snapshot', { workspace_dir: workspaceDir });
+}
+
+export async function loadPlanPreflight(workspaceDir: string): Promise<PreflightSummary> {
+  return rpc<PreflightSummary>('load_plan', {
+    workspace_dir: workspaceDir,
+    preflight: true,
+  });
 }
 
 export async function initWorkspace(
@@ -152,30 +204,82 @@ export async function rejectCandidate(
   });
 }
 
+export async function unrejectCandidate(
+  workspaceDir: string,
+  slotId: string,
+  candidateId: string,
+): Promise<{ restored_count: number }> {
+  return rpc<{ restored_count: number }>('unreject_candidate', {
+    workspace_dir: workspaceDir,
+    slot_id: slotId,
+    candidate_id: candidateId,
+  });
+}
+
+export async function listRejected(
+  workspaceDir: string,
+  slotId: string,
+): Promise<StudioCandidateView[]> {
+  return rpc<StudioCandidateView[]>('list_rejected', {
+    workspace_dir: workspaceDir,
+    slot_id: slotId,
+  });
+}
+
 export async function rerollSlot(
   workspaceDir: string,
   slotId: string,
-  samplesPerSlot: number,
-  maxAnlas: number,
+  options: RerollOptions,
 ): Promise<void> {
   await rpc('review', {
     workspace_dir: workspaceDir,
     action: 'reroll',
     slot_id: slotId,
-    samples_per_slot: samplesPerSlot,
-    max_anlas: maxAnlas,
+    samples_per_slot: options.samplesPerSlot ?? 1,
+    max_anlas: options.maxAnlas,
+    ...(options.seed !== undefined && options.seed !== null ? { seed: options.seed } : {}),
+    ...(options.paramsOverride ? { params_override: options.paramsOverride } : {}),
+  });
+}
+
+export async function enqueueBatch(
+  workspaceDir: string,
+  options: { slotIds?: string[]; samplesPerSlot?: number; maxAnlas: number },
+): Promise<{ enqueued: number; message?: string }> {
+  return rpc<{ enqueued: number; message?: string }>('batch', {
+    workspace_dir: workspaceDir,
+    action: 'enqueue',
+    ...(options.slotIds ? { slot_ids: options.slotIds } : {}),
+    samples_per_slot: options.samplesPerSlot ?? 1,
+    max_anlas: options.maxAnlas,
+  });
+}
+
+export async function refineBatch(
+  workspaceDir: string,
+  options: { slotIds?: string[]; samplesPerSlot?: number; maxAnlas: number },
+): Promise<{ enqueued: number; message?: string }> {
+  return rpc<{ enqueued: number; message?: string }>('batch', {
+    workspace_dir: workspaceDir,
+    action: 'refine',
+    ...(options.slotIds ? { slot_ids: options.slotIds } : {}),
+    samples_per_slot: options.samplesPerSlot ?? 1,
+    max_anlas: options.maxAnlas,
   });
 }
 
 export async function controlBatch(
   workspaceDir: string,
   action: 'pause' | 'resume' | 'cancel' | 'recover',
-  acknowledgeDiscard?: boolean,
+  opts?: { acknowledgeDiscard?: boolean; slotIds?: string[] },
 ): Promise<Record<string, unknown>> {
   return rpc<Record<string, unknown>>('batch', {
     workspace_dir: workspaceDir,
     action,
-    ...(acknowledgeDiscard !== undefined ? { acknowledge_discard: acknowledgeDiscard } : {}),
+    ...(opts?.acknowledgeDiscard !== undefined
+      ? { acknowledge_discard: opts.acknowledgeDiscard }
+      : {}),
+    ...(opts?.slotIds && opts.slotIds.length > 0 ? { slot_ids: opts.slotIds } : {}),
   });
 }
 

@@ -1,10 +1,13 @@
 use crate::{
+    cache::AtelierCache,
     comfyui::{extract_comfy_input_choices, ComfyHistoryPoll, ComfyUiClient},
     config::{validate_http_base_url, RuntimeConfig, TokenSource},
     danbooru::{search_tags, validate_tags},
     error::{Result, UibeniError},
     export::{export_workspace, ExportOptions, ExportReport},
-    imgops::{ensure_thumbnail_from_file, thumb_abs_path, thumb_rel_path, THUMB_DIR_NAME},
+    imgops::{
+        dhash_distance, ensure_thumbnail_from_file, thumb_abs_path, thumb_rel_path, THUMB_DIR_NAME,
+    },
     ingest::{ingest_candidates, prepare_edit, IngestItem, PrepareEditRequest},
     manifest::{load_manifest, SelectionState, SlotRole},
     novelai::NovelAiClient,
@@ -20,8 +23,8 @@ use crate::{
         ContactSheetOptions,
     },
     store::{
-        AtelierStore, CropRect, JobRecord, JobStatus, NewJobInput, QueueCounts,
-        ReviewDecisionTxInput, WorkerLeaseInfo,
+        AtelierStore, CandidateRecord, CropRect, JobParamsOverride, JobRecord, JobStatus,
+        NewJobInput, QueueCounts, ReviewDecisionTxInput, WorkerLeaseInfo,
     },
     worker::{
         ensure_worker_spawned, random_seed_u64, read_live_progress, run_worker_until_idle,
@@ -32,7 +35,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
     thread,
     time::{Duration, Instant},
 };
@@ -67,7 +70,7 @@ pub struct PlanRequest {
     pub preflight: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BatchRequest {
     pub workspace_dir: String,
     pub action: String,
@@ -89,6 +92,10 @@ pub struct BatchRequest {
     pub acknowledge_discard: Option<bool>,
     #[serde(default)]
     pub stage: Option<String>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub params_override: Option<JobParamsOverride>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -153,6 +160,10 @@ pub struct ReviewRequest {
     pub inspect_roi: Option<CropRect>,
     #[serde(default)]
     pub inline_image: Option<bool>,
+    #[serde(default)]
+    pub seed: Option<u64>,
+    #[serde(default)]
+    pub params_override: Option<JobParamsOverride>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,53 +202,84 @@ pub fn handle_env(req: &EnvRequest, runtime: &RuntimeConfig) -> Result<Value> {
 
     match req.action.as_str() {
         "status" => {
-            let nai_json = if let Some(ref token) = runtime.novelai_token {
-                let client = NovelAiClient::new(runtime.novelai_url.clone(), token.clone(), 15_000);
-                match client.fetch_subscription() {
-                    Ok(account) => json!({
-                        "configured": true,
-                        "source": runtime.novelai_token_source,
-                        "reachable": true,
-                        "account": account,
-                        "error": Value::Null,
-                    }),
-                    Err(err) => json!({
-                        "configured": true,
+            let (nai_json, comfy_json) = thread::scope(|scope| {
+                let nai_handle = scope.spawn(|| {
+                    if let Some(ref token) = runtime.novelai_token {
+                        let client = NovelAiClient::new_with_connect_timeout(
+                            runtime.novelai_url.clone(),
+                            token.clone(),
+                            2_500,
+                            15_000,
+                        );
+                        match client.fetch_subscription() {
+                            Ok(account) => json!({
+                                "configured": true,
+                                "source": runtime.novelai_token_source,
+                                "reachable": true,
+                                "account": account,
+                                "error": Value::Null,
+                            }),
+                            Err(err) => json!({
+                                "configured": true,
+                                "source": runtime.novelai_token_source,
+                                "reachable": false,
+                                "account": Value::Null,
+                                "error": err.to_string(),
+                            }),
+                        }
+                    } else {
+                        json!({
+                            "configured": false,
+                            "source": TokenSource::None,
+                            "reachable": false,
+                            "account": Value::Null,
+                            "error": Value::Null,
+                        })
+                    }
+                });
+
+                let comfy_handle = scope.spawn(|| {
+                    let comfy_client = ComfyUiClient::new_with_connect_timeout(
+                        comfy_url.clone(),
+                        runtime.comfyui_auth_header.clone(),
+                        2_500,
+                        10_000,
+                    );
+                    match comfy_client.system_stats() {
+                        Ok(stats) => json!({
+                            "url": comfy_url,
+                            "reachable": true,
+                            "system": stats,
+                            "error": Value::Null,
+                        }),
+                        Err(err) => json!({
+                            "url": comfy_url,
+                            "reachable": false,
+                            "system": Value::Null,
+                            "error": err.to_string(),
+                        }),
+                    }
+                });
+
+                let nai = nai_handle.join().unwrap_or_else(|_| {
+                    json!({
+                        "configured": runtime.novelai_token.is_some(),
                         "source": runtime.novelai_token_source,
                         "reachable": false,
                         "account": Value::Null,
-                        "error": err.to_string(),
-                    }),
-                }
-            } else {
-                json!({
-                    "configured": false,
-                    "source": TokenSource::None,
-                    "reachable": false,
-                    "account": Value::Null,
-                    "error": Value::Null,
-                })
-            };
-
-            let comfy_client = ComfyUiClient::new(
-                comfy_url.clone(),
-                runtime.comfyui_auth_header.clone(),
-                10_000,
-            );
-            let comfy_json = match comfy_client.system_stats() {
-                Ok(stats) => json!({
-                    "url": comfy_url,
-                    "reachable": true,
-                    "system": stats,
-                    "error": Value::Null,
-                }),
-                Err(err) => json!({
-                    "url": comfy_url,
-                    "reachable": false,
-                    "system": Value::Null,
-                    "error": err.to_string(),
-                }),
-            };
+                        "error": "novelai probe thread panicked",
+                    })
+                });
+                let comfy = comfy_handle.join().unwrap_or_else(|_| {
+                    json!({
+                        "url": comfy_url,
+                        "reachable": false,
+                        "system": Value::Null,
+                        "error": "comfyui probe thread panicked",
+                    })
+                });
+                (nai, comfy)
+            });
 
             Ok(json!({
                 "novelai": nai_json,
@@ -271,7 +313,7 @@ pub fn handle_plan_with_runtime(
     let manifest = load_manifest(ws)?;
     let mut plan = resolve_slot_plan(&manifest)?;
 
-    let store_opt = AtelierStore::open_if_exists(ws)?;
+    let store_opt = AtelierStore::open_read_only(ws)?;
     let selections = match &store_opt {
         Some(store) => store.list_selections()?,
         None => BTreeMap::new(),
@@ -361,79 +403,94 @@ pub fn handle_plan_with_runtime(
     }
 
     if req.preflight && !comfy_workflows_to_check.is_empty() {
-        let loaded_rt = if let Some(rt) = runtime_override {
-            Ok(rt.clone())
-        } else {
-            RuntimeConfig::load()
-        };
-        if let Ok(rt) = loaded_rt {
-            let client = ComfyUiClient::new(
-                rt.comfyui_url.clone(),
-                rt.comfyui_auth_header.clone(),
-                15_000,
-            );
-            match client.fetch_object_info_map() {
-                Ok(object_info) => {
-                    for wf_path in &comfy_workflows_to_check {
-                        match load_comfy_workflow(ws, wf_path) {
-                            Ok(workflow) => {
-                                let checks = extract_comfy_workflow_preflight_checks(&workflow);
-                                for check in checks {
-                                    if !object_info.contains_key(&check.class_type) {
-                                        preflight_issues.push(PreflightIssue {
-                                            severity: "error".to_string(),
-                                            code: "COMFYUI_NODE_MISSING".to_string(),
-                                            target: format!("{wf_path}#{}", check.node_id),
-                                            message: format!(
-                                                "ComfyUI node class '{}' (node {}) is not installed on {}",
-                                                check.class_type, check.node_id, rt.comfyui_url
-                                            ),
-                                        });
-                                        continue;
-                                    }
-                                    for (field, value) in check.combo_inputs {
-                                        let choices = extract_comfy_input_choices(
-                                            &object_info,
-                                            &check.class_type,
-                                            &field,
-                                        );
-                                        if !choices.is_empty()
-                                            && !comfy_choice_matches(&choices, &value)
-                                        {
-                                            preflight_issues.push(PreflightIssue {
-                                                severity: "error".to_string(),
-                                                code: "COMFYUI_ASSET_MISSING".to_string(),
-                                                target: format!(
-                                                    "{wf_path}#{}.inputs.{field}",
-                                                    check.node_id
-                                                ),
-                                                message: format!(
-                                                    "{}.{} = '{}' is not available on ComfyUI server ({})",
-                                                    check.class_type, field, value, rt.comfyui_url
-                                                ),
-                                            });
-                                        }
-                                    }
-                                }
-                            }
-                            Err(err) => {
-                                preflight_issues.push(PreflightIssue {
-                                    severity: "error".to_string(),
-                                    code: "COMFYUI_WORKFLOW_INVALID".to_string(),
-                                    target: wf_path.clone(),
-                                    message: err.to_string(),
-                                });
-                            }
-                        }
+        let mut parsed_workflows = Vec::new();
+        let mut needed_classes: BTreeSet<String> = BTreeSet::new();
+        for wf_path in &comfy_workflows_to_check {
+            match load_comfy_workflow(ws, wf_path) {
+                Ok(workflow) => {
+                    let checks = extract_comfy_workflow_preflight_checks(&workflow);
+                    for check in &checks {
+                        needed_classes.insert(check.class_type.clone());
                     }
+                    parsed_workflows.push((wf_path.clone(), checks));
                 }
                 Err(err) => {
                     preflight_issues.push(PreflightIssue {
                         severity: "error".to_string(),
-                        code: "COMFYUI_UNREACHABLE".to_string(),
-                        target: rt.comfyui_url,
-                        message: format!("preflight could not reach ComfyUI /object_info: {err}"),
+                        code: "COMFYUI_WORKFLOW_INVALID".to_string(),
+                        target: wf_path.clone(),
+                        message: err.to_string(),
                     });
+                }
+            }
+        }
+
+        if !parsed_workflows.is_empty() {
+            let loaded_rt = if let Some(rt) = runtime_override {
+                Ok(rt.clone())
+            } else {
+                RuntimeConfig::load()
+            };
+            if let Ok(rt) = loaded_rt {
+                let client = ComfyUiClient::new_with_connect_timeout(
+                    rt.comfyui_url.clone(),
+                    rt.comfyui_auth_header.clone(),
+                    3_000,
+                    15_000,
+                );
+                let class_list: Vec<String> = needed_classes.into_iter().collect();
+                match client.fetch_object_info_for_classes(&class_list) {
+                    Ok(object_info) => {
+                        for (wf_path, checks) in parsed_workflows {
+                            for check in checks {
+                                if !object_info.contains_key(&check.class_type) {
+                                    preflight_issues.push(PreflightIssue {
+                                        severity: "error".to_string(),
+                                        code: "COMFYUI_NODE_MISSING".to_string(),
+                                        target: format!("{wf_path}#{}", check.node_id),
+                                        message: format!(
+                                            "ComfyUI node class '{}' (node {}) is not installed on {}",
+                                            check.class_type, check.node_id, rt.comfyui_url
+                                        ),
+                                    });
+                                    continue;
+                                }
+                                for (field, value) in check.combo_inputs {
+                                    let choices = extract_comfy_input_choices(
+                                        &object_info,
+                                        &check.class_type,
+                                        &field,
+                                    );
+                                    if !choices.is_empty()
+                                        && !comfy_choice_matches(&choices, &value)
+                                    {
+                                        preflight_issues.push(PreflightIssue {
+                                            severity: "error".to_string(),
+                                            code: "COMFYUI_ASSET_MISSING".to_string(),
+                                            target: format!(
+                                                "{wf_path}#{}.inputs.{field}",
+                                                check.node_id
+                                            ),
+                                            message: format!(
+                                                "{}.{} = '{}' is not available on ComfyUI server ({})",
+                                                check.class_type, field, value, rt.comfyui_url
+                                            ),
+                                        });
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        preflight_issues.push(PreflightIssue {
+                            severity: "error".to_string(),
+                            code: "COMFYUI_UNREACHABLE".to_string(),
+                            target: rt.comfyui_url,
+                            message: format!(
+                                "preflight could not reach ComfyUI /object_info: {err}"
+                            ),
+                        });
+                    }
                 }
             }
         }
@@ -468,19 +525,28 @@ pub fn handle_batch(
         "enqueue" => batch_enqueue(ws, req, runtime, launcher),
         "refine" => batch_refine(ws, req, runtime, launcher),
         "status" => {
-            let store = AtelierStore::open(ws)?;
-            let counts = store.queue_counts(req.batch_id.as_deref())?;
-            let jobs = store.list_jobs(req.batch_id.as_deref(), None)?;
-            Ok(json!({
-                "paused": store.is_paused()?,
-                "lease": store.read_lease()?,
-                "live_progress": read_live_progress(ws),
-                "counts": counts,
-                "jobs": jobs,
-            }))
+            if let Some(store) = AtelierStore::open_read_only(ws)? {
+                let counts = store.queue_counts(req.batch_id.as_deref())?;
+                let jobs = store.list_jobs(req.batch_id.as_deref(), None)?;
+                Ok(json!({
+                    "paused": store.is_paused()?,
+                    "lease": store.read_lease()?,
+                    "live_progress": read_live_progress(ws),
+                    "counts": counts,
+                    "jobs": jobs,
+                }))
+            } else {
+                Ok(json!({
+                    "paused": false,
+                    "lease": Value::Null,
+                    "live_progress": read_live_progress(ws),
+                    "counts": QueueCounts::default(),
+                    "jobs": [],
+                }))
+            }
         }
         "pause" => {
-            let store = AtelierStore::open(ws)?;
+            let mut store = AtelierStore::open(ws)?;
             store.set_paused(true)?;
             Ok(json!({
                 "paused": true,
@@ -523,8 +589,9 @@ pub fn handle_batch(
                             let _ = comfy.cancel_prompt(pid);
                         }
                     }
-                    store.mark_job_cancelled(&job.id)?;
-                    remote_cancelled += 1;
+                    if store.mark_job_cancelled(&job.id)? {
+                        remote_cancelled += 1;
+                    }
                 }
             }
             Ok(json!({
@@ -538,6 +605,19 @@ pub fn handle_batch(
             "unsupported uibeni_batch action '{other}' (expected enqueue|refine|status|pause|resume|cancel|recover)"
         ))),
     }
+}
+
+fn normalize_params_override(
+    raw: Option<&JobParamsOverride>,
+) -> Result<Option<JobParamsOverride>> {
+    let Some(ov) = raw else {
+        return Ok(None);
+    };
+    if ov.is_empty() {
+        return Ok(None);
+    }
+    ov.validate()?;
+    Ok(Some(ov.clone()))
 }
 
 struct PreparedBatch {
@@ -609,6 +689,7 @@ fn prepare_batch_jobs(
         });
     }
 
+    let params_override = normalize_params_override(req.params_override.as_ref())?;
     let batch_id = format!("batch_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
     let mut profile_cache: BTreeMap<String, RenderProfile> = BTreeMap::new();
     let mut new_jobs = Vec::with_capacity(total_images);
@@ -653,6 +734,10 @@ fn prepare_batch_jobs(
         let mut next_sample_idx = 1usize;
         while remaining > 0 {
             let chunk = remaining.min(native_chunk);
+            let job_seed = match req.seed {
+                Some(base) => base.saturating_add((next_sample_idx - 1) as u64),
+                None => random_seed_u64(),
+            };
             new_jobs.push(NewJobInput {
                 id: format!("job_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
                 batch_id: batch_id.clone(),
@@ -660,12 +745,13 @@ fn prepare_batch_jobs(
                 profile_path: profile_path.clone(),
                 backend: backend.clone(),
                 sample_index: next_sample_idx as u32,
-                seed: random_seed_u64(),
+                seed: job_seed,
                 depends_on: deps.clone(),
                 estimated_anlas: slot_anlas.saturating_mul(chunk as u32),
                 batch_size: chunk as u32,
                 stage: stage.clone(),
                 parent_candidate_id: None,
+                params_override: params_override.clone(),
             });
             remaining -= chunk;
             next_sample_idx += chunk;
@@ -842,6 +928,7 @@ fn batch_refine(
         });
     }
 
+    let params_override = normalize_params_override(req.params_override.as_ref())?;
     let batch_id = format!("batch_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
     let mut profile_cache: BTreeMap<String, RenderProfile> = BTreeMap::new();
     let mut new_jobs = Vec::with_capacity(total_images);
@@ -881,6 +968,7 @@ fn batch_refine(
                 ));
             }
         }
+        let deps = collect_effective_dependencies(ws, profile, slot)?;
         let backend = profile.backend_name().to_string();
         let native_chunk = match profile {
             RenderProfile::Comfyui(comfy) if comfy.batch_size_binding.is_some() => {
@@ -892,6 +980,10 @@ fn batch_refine(
         let mut next_sample_idx = 1usize;
         while remaining > 0 {
             let chunk = remaining.min(native_chunk);
+            let job_seed = match req.seed {
+                Some(base) => base.saturating_add((next_sample_idx - 1) as u64),
+                None => random_seed_u64(),
+            };
             new_jobs.push(NewJobInput {
                 id: format!("job_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
                 batch_id: batch_id.clone(),
@@ -899,12 +991,13 @@ fn batch_refine(
                 profile_path: refine_path.clone(),
                 backend: backend.clone(),
                 sample_index: next_sample_idx as u32,
-                seed: random_seed_u64(),
-                depends_on: Vec::new(),
+                seed: job_seed,
+                depends_on: deps.clone(),
                 estimated_anlas: slot_anlas.saturating_mul(chunk as u32),
                 batch_size: chunk as u32,
                 stage: "refine".to_string(),
                 parent_candidate_id: Some(parent_cand_id.clone()),
+                params_override: params_override.clone(),
             });
             remaining -= chunk;
             next_sample_idx += chunk;
@@ -978,6 +1071,7 @@ fn batch_recover(ws: &Path, req: &BatchRequest, runtime: &RuntimeConfig) -> Resu
                                 &images,
                                 None,
                                 prompt_id,
+                                None,
                                 true,
                             )?;
                             recovered_completed.push(job.id.clone());
@@ -1056,12 +1150,21 @@ pub fn handle_review(
         "summary" => {
             let manifest = load_manifest(ws)?;
             let plan = resolve_slot_plan(&manifest)?;
-            let store = AtelierStore::open(ws)?;
-            let selections = store.list_selections()?;
-            let counts = store.queue_counts(None)?;
+            let store_opt = AtelierStore::open_read_only(ws)?;
+            let selections = match &store_opt {
+                Some(s) => s.list_selections()?,
+                None => BTreeMap::new(),
+            };
+            let counts = match &store_opt {
+                Some(s) => s.queue_counts(None)?,
+                None => QueueCounts::default(),
+            };
             let include_rejected = req.include_rejected.unwrap_or(false);
             let mut all_cands = if req.slot_id.is_none() {
-                Some(store.list_all_candidates(include_rejected)?)
+                match &store_opt {
+                    Some(s) => Some(s.list_all_candidates(include_rejected)?),
+                    None => Some(BTreeMap::new()),
+                }
             } else {
                 None
             };
@@ -1080,7 +1183,10 @@ pub fn handle_review(
                 let cands = if let Some(ref mut map) = all_cands {
                     map.remove(&slot.id).unwrap_or_default()
                 } else {
-                    store.list_candidates(&slot.id, include_rejected)?
+                    match &store_opt {
+                        Some(s) => s.list_candidates(&slot.id, include_rejected)?,
+                        None => Vec::new(),
+                    }
                 };
                 slots_json.push(json!({
                     "slot_id": slot.id,
@@ -1127,9 +1233,15 @@ pub fn handle_review(
             } else {
                 let manifest = load_manifest(ws)?;
                 let plan = resolve_slot_plan(&manifest)?;
-                let store = AtelierStore::open(ws)?;
-                let selections = store.list_selections()?;
-                let counts = store.candidate_counts_by_slot()?;
+                let store_opt = AtelierStore::open_read_only(ws)?;
+                let selections = match &store_opt {
+                    Some(s) => s.list_selections()?,
+                    None => BTreeMap::new(),
+                };
+                let counts = match &store_opt {
+                    Some(s) => s.candidate_counts_by_slot()?,
+                    None => BTreeMap::new(),
+                };
                 let needle = req
                     .slot_filter
                     .as_deref()
@@ -1253,14 +1365,43 @@ pub fn handle_review(
                 ));
             }
             let mut store = AtelierStore::open(ws)?;
+            let prev_studio_rev = store.studio_rev()?;
             let mut resolved = Vec::with_capacity(ids.len());
             for raw in &ids {
                 resolved.push(resolve_candidate_id_or_badge(&store, slot_id, raw)?);
             }
             let rejected = store.reject_candidates(slot_id, &resolved, true)?;
+            let studio_rev = store.studio_rev()?;
             Ok(json!({
                 "slot_id": slot_id,
                 "rejected_count": rejected,
+                "selection": store.get_selection(slot_id)?,
+                "prev_studio_rev": prev_studio_rev,
+                "studio_rev": studio_rev,
+            }))
+        }
+        "unreject" => {
+            let slot_id = req
+                .slot_id
+                .as_deref()
+                .ok_or_else(|| UibeniError::Manifest("unreject requires 'slot_id'".to_string()))?;
+            let mut ids = Vec::new();
+            if let Some(ref single) = req.candidate_id {
+                ids.push(single.clone());
+            }
+            if let Some(ref list) = req.candidate_ids {
+                ids.extend(list.iter().cloned());
+            }
+            if ids.is_empty() {
+                return Err(UibeniError::Manifest(
+                    "unreject requires 'candidate_id' or 'candidate_ids'".to_string(),
+                ));
+            }
+            let mut store = AtelierStore::open(ws)?;
+            let restored = store.unreject_candidates(slot_id, &ids, true)?;
+            Ok(json!({
+                "slot_id": slot_id,
+                "restored_count": restored,
                 "selection": store.get_selection(slot_id)?,
             }))
         }
@@ -1281,6 +1422,8 @@ pub fn handle_review(
                 batch_id: None,
                 acknowledge_discard: None,
                 stage: None,
+                seed: req.seed,
+                params_override: req.params_override.clone(),
             };
             let mut store = AtelierStore::open(ws)?;
             let selections = store.list_selections()?;
@@ -1308,7 +1451,7 @@ pub fn handle_review(
             )
         }
         other => Err(UibeniError::Manifest(format!(
-            "unsupported uibeni_review action '{other}' (expected summary|contact_sheet|stage_pick|reject|reroll|decide|prepare_edit|ingest)"
+            "unsupported uibeni_review action '{other}' (expected summary|contact_sheet|stage_pick|reject|unreject|reroll|decide|prepare_edit|ingest)"
         ))),
     }
 }
@@ -1343,6 +1486,8 @@ fn handle_review_decide(
             batch_id: None,
             acknowledge_discard: None,
             stage: None,
+            seed: req.seed,
+            params_override: req.params_override.clone(),
         };
         prepare_batch_jobs(ws, &batch_req, &current_selections)?
     } else {
@@ -1425,16 +1570,19 @@ pub fn handle_export(req: &ExportRequest) -> Result<ExportReport> {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
 pub struct GcReport {
     pub dry_run: bool,
     pub removed_rejected_files: usize,
     pub removed_orphan_thumbs: usize,
     pub removed_temp_sheets: usize,
+    #[cfg_attr(test, ts(type = "number"))]
     pub freed_bytes: u64,
 }
 
 pub fn gc_workspace(workspace_dir: &Path, dry_run: bool) -> Result<GcReport> {
-    let Some(store) = AtelierStore::open_if_exists(workspace_dir)? else {
+    let Some(store) = AtelierStore::open_read_only(workspace_dir)? else {
         return Ok(GcReport {
             dry_run,
             removed_rejected_files: 0,
@@ -1446,21 +1594,63 @@ pub fn gc_workspace(workspace_dir: &Path, dry_run: bool) -> Result<GcReport> {
 
     let rt_dir = store.runtime_dir();
     let mut removed_rejected_files = 0usize;
-    let mut removed_orphan_thumbs = 0usize;
-    let mut removed_temp_sheets = 0usize;
     let mut freed_bytes = 0u64;
 
+    let mut gc_deleted_cand_ids = Vec::new();
     for cand in store.list_unreferenced_rejected_candidates()? {
         let full = rt_dir.join(&cand.file_rel_path);
         if full.is_file() {
             let size = std::fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
-            if !dry_run {
-                let _ = std::fs::remove_file(&full);
+            if !dry_run && std::fs::remove_file(&full).is_ok() {
+                gc_deleted_cand_ids.push(cand.id.clone());
             }
             removed_rejected_files += 1;
             freed_bytes = freed_bytes.saturating_add(size);
+        } else if !dry_run {
+            gc_deleted_cand_ids.push(cand.id.clone());
         }
     }
+    if !dry_run && !gc_deleted_cand_ids.is_empty() {
+        drop(store);
+        if let Some(mut rw_store) = AtelierStore::open_if_exists(workspace_dir)? {
+            let _ = rw_store.delete_unreferenced_rejected_candidates(&gc_deleted_cand_ids);
+        }
+        let Some(reopened) = AtelierStore::open_read_only(workspace_dir)? else {
+            return Ok(GcReport {
+                dry_run,
+                removed_rejected_files,
+                removed_orphan_thumbs: 0,
+                removed_temp_sheets: 0,
+                freed_bytes,
+            });
+        };
+        return finish_gc_thumbs_and_sheets(
+            &reopened,
+            &rt_dir,
+            dry_run,
+            removed_rejected_files,
+            freed_bytes,
+        );
+    }
+
+    finish_gc_thumbs_and_sheets(
+        &store,
+        &rt_dir,
+        dry_run,
+        removed_rejected_files,
+        freed_bytes,
+    )
+}
+
+fn finish_gc_thumbs_and_sheets(
+    store: &AtelierStore,
+    rt_dir: &Path,
+    dry_run: bool,
+    removed_rejected_files: usize,
+    mut freed_bytes: u64,
+) -> Result<GcReport> {
+    let mut removed_orphan_thumbs = 0usize;
+    let mut removed_temp_sheets = 0usize;
 
     let active_thumb_names: BTreeSet<String> = store
         .list_active_candidate_sha256s()?
@@ -1583,20 +1773,37 @@ fn launch_worker(
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
 pub struct StudioCandidateView {
     pub id: String,
     pub badge: String,
+    pub sha256: String,
     pub abs_path: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub thumb_path: Option<String>,
     pub width: u32,
     pub height: u32,
+    #[cfg_attr(test, ts(type = "number"))]
     pub seed: u64,
     pub backend: String,
+    pub rejected: bool,
+    pub stage: String,
+    pub generation_hop: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_candidate_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub quality_hints: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[cfg_attr(test, ts(type = "Record<string, unknown> | null"))]
+    pub recipe: Option<Value>,
+    #[cfg_attr(test, ts(type = "number"))]
     pub created_at: i64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
 pub struct StudioSlotView {
     pub id: String,
     pub role: SlotRole,
@@ -1614,10 +1821,13 @@ pub struct StudioSlotView {
     pub active_job_status: Option<JobStatus>,
     pub ref_image_path: Option<String>,
     pub ref_label: Option<String>,
+    pub rejected_count: usize,
     pub candidates: Vec<StudioCandidateView>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
 pub struct StudioQueueSummary {
     pub paused: bool,
     pub lease: Option<WorkerLeaseInfo>,
@@ -1628,11 +1838,15 @@ pub struct StudioQueueSummary {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
 pub struct StudioSnapshot {
     pub workspace_dir: String,
     pub workspace_name: String,
     pub default_profile: Option<String>,
     pub target_bot_dir: Option<String>,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub studio_rev: i64,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub axes: BTreeMap<String, Vec<String>>,
     pub total_slots: usize,
@@ -1666,74 +1880,176 @@ fn join_clean_path(base: &Path, rel: &str) -> String {
     strip_win_verbatim(joined.to_string_lossy().to_string())
 }
 
+fn compute_candidate_quality_hints(
+    cand: &CandidateRecord,
+    ref_dhash: Option<u64>,
+    is_anchor: bool,
+) -> Vec<String> {
+    let mut hints = Vec::new();
+    if !is_anchor {
+        if let (Some(rdh), Some(cdh)) = (ref_dhash, cand.dhash) {
+            if dhash_distance(rdh, cdh) <= 2 {
+                hints.push("SAME?".to_string());
+            }
+        }
+    }
+    if cand.width >= 128 && cand.height >= 128 {
+        if let Some(sharp) = cand.sharpness {
+            if sharp < 8.0 {
+                hints.push("BLUR?".to_string());
+            }
+        }
+    }
+    hints
+}
+
+fn build_candidate_view(
+    rt_clean_path: &Path,
+    cand: &CandidateRecord,
+    badge: String,
+    ref_dhash: Option<u64>,
+    is_anchor: bool,
+    missing_thumbs: &mut Vec<(String, PathBuf)>,
+    seen_missing: &mut BTreeSet<String>,
+) -> StudioCandidateView {
+    let tpath = thumb_abs_path(rt_clean_path, &cand.sha256);
+    let abs_path = join_clean_path(rt_clean_path, &cand.file_rel_path);
+    let thumb_path = if tpath.is_file() {
+        Some(strip_win_verbatim(tpath.to_string_lossy().to_string()))
+    } else {
+        if seen_missing.insert(cand.sha256.clone()) {
+            let src = rt_clean_path.join(
+                cand.file_rel_path
+                    .replace('/', std::path::MAIN_SEPARATOR_STR),
+            );
+            if src.is_file() {
+                missing_thumbs.push((cand.sha256.clone(), src));
+            }
+        }
+        None
+    };
+
+    StudioCandidateView {
+        id: cand.id.clone(),
+        badge,
+        sha256: cand.sha256.clone(),
+        abs_path,
+        thumb_path,
+        width: cand.width,
+        height: cand.height,
+        seed: cand.seed,
+        backend: cand.backend.clone(),
+        rejected: cand.rejected,
+        stage: cand.stage.clone(),
+        generation_hop: cand.generation_hop,
+        parent_candidate_id: cand.parent_candidate_id.clone(),
+        quality_hints: compute_candidate_quality_hints(cand, ref_dhash, is_anchor),
+        recipe: cand.recipe.clone(),
+        created_at: cand.created_at,
+    }
+}
+
 pub fn studio_db_fingerprint(workspace_dir: &Path) -> Result<Option<String>> {
-    let Some(store) = AtelierStore::open_existing_lightweight(workspace_dir)? else {
+    let Some(store) = AtelierStore::open_read_only(workspace_dir)? else {
         return Ok(None);
     };
     Ok(Some(store.studio_db_fingerprint()?))
 }
 
-pub fn handle_studio_snapshot(workspace_dir: &Path) -> Result<StudioSnapshot> {
+pub fn studio_db_rev(workspace_dir: &Path) -> Result<Option<i64>> {
+    let Some(store) = AtelierStore::open_read_only(workspace_dir)? else {
+        return Ok(None);
+    };
+    Ok(Some(store.studio_rev()?))
+}
+
+pub fn handle_list_rejected(workspace_dir: &Path, slot_id: &str) -> Result<Vec<StudioCandidateView>> {
     let ws_display = clean_display_path(workspace_dir);
-    let ws_clean_path = std::path::PathBuf::from(&ws_display);
-    let rt_clean_path = ws_clean_path.join(crate::store::UIBENI_RUNTIME_DIR);
-
-    let manifest = load_manifest(workspace_dir)?;
-    let plan = resolve_slot_plan(&manifest)?;
-    let store_opt = AtelierStore::open_if_exists(workspace_dir)?;
-
-    let selections = match &store_opt {
-        Some(store) => store.list_selections()?,
-        None => BTreeMap::new(),
+    let rt_clean_path = PathBuf::from(&ws_display).join(crate::store::UIBENI_RUNTIME_DIR);
+    let Some(store) = AtelierStore::open_read_only(workspace_dir)? else {
+        return Ok(Vec::new());
     };
-    let active_and_uncertain = match &store_opt {
-        Some(store) => store.list_active_and_uncertain_jobs()?,
-        None => Vec::new(),
-    };
-    let recent_jobs = match &store_opt {
-        Some(store) => store.list_recent_jobs(30)?,
-        None => Vec::new(),
-    };
-    let queue_counts = match &store_opt {
-        Some(store) => store.queue_counts(None)?,
-        None => QueueCounts::default(),
-    };
-    let paused = match &store_opt {
-        Some(store) => store.is_paused()?,
-        None => false,
-    };
-    let lease = match &store_opt {
-        Some(store) => store.read_lease()?,
-        None => None,
-    };
-    let all_candidates = match &store_opt {
-        Some(store) => store.list_all_candidates(false)?,
-        None => BTreeMap::new(),
-    };
-
-    if store_opt.is_some() && !all_candidates.is_empty() {
-        use rayon::prelude::*;
-        let missing_thumbs: Vec<(String, std::path::PathBuf)> = all_candidates
-            .values()
-            .flat_map(|list| list.iter())
-            .filter_map(|cand| {
-                let tpath = thumb_abs_path(&rt_clean_path, &cand.sha256);
-                if tpath.is_file() {
-                    return None;
-                }
-                let src = rt_clean_path.join(
+    let rejected = store.list_rejected_candidates(slot_id)?;
+    let mut missing = Vec::new();
+    let mut seen = BTreeSet::new();
+    Ok(rejected
+        .iter()
+        .filter(|cand| {
+            rt_clean_path
+                .join(
                     cand.file_rel_path
                         .replace('/', std::path::MAIN_SEPARATOR_STR),
-                );
-                src.is_file().then(|| (cand.sha256.clone(), src))
-            })
-            .collect();
-        if !missing_thumbs.is_empty() {
-            missing_thumbs.par_iter().for_each(|(sha, src)| {
-                let _ = ensure_thumbnail_from_file(&rt_clean_path, sha, src);
-            });
+                )
+                .is_file()
+        })
+        .enumerate()
+        .map(|(idx, cand)| {
+            build_candidate_view(
+                &rt_clean_path,
+                cand,
+                format!("X{}", idx + 1),
+                None,
+                true,
+                &mut missing,
+                &mut seen,
+            )
+        })
+        .collect())
+}
+
+pub fn handle_studio_snapshot_cached(
+    workspace_dir: &Path,
+    cache: &mut AtelierCache,
+) -> Result<(StudioSnapshot, Vec<(String, PathBuf)>)> {
+    let ws_display = clean_display_path(workspace_dir);
+    let ws_clean_path = PathBuf::from(&ws_display);
+    let rt_clean_path = ws_clean_path.join(crate::store::UIBENI_RUNTIME_DIR);
+
+    let entry = cache.entry_mut(workspace_dir);
+    let (manifest_ref, plan_ref) = entry.get_or_load_manifest_and_plan(workspace_dir)?;
+    let manifest = manifest_ref.clone();
+    let plan = plan_ref.clone();
+
+    let (
+        studio_rev,
+        selections,
+        active_and_uncertain,
+        recent_jobs,
+        queue_counts,
+        paused,
+        lease,
+        all_candidates,
+        rejected_counts,
+    ) = {
+        let store_opt = entry.get_or_open_ro_store(workspace_dir)?;
+        match store_opt {
+            Some(store) => {
+                let b = store.read_snapshot_bundle()?;
+                (
+                    b.studio_rev,
+                    b.selections,
+                    b.active_and_uncertain,
+                    b.recent_jobs,
+                    b.queue_counts,
+                    b.paused,
+                    b.lease,
+                    b.all_candidates,
+                    b.rejected_counts,
+                )
+            }
+            None => (
+                0,
+                BTreeMap::new(),
+                Vec::new(),
+                Vec::new(),
+                QueueCounts::default(),
+                false,
+                None,
+                BTreeMap::new(),
+                BTreeMap::new(),
+            ),
         }
-    }
+    };
 
     let mut uncertain_by_slot: BTreeSet<String> = BTreeSet::new();
     let mut active_job_by_slot: BTreeMap<String, JobStatus> = BTreeMap::new();
@@ -1751,7 +2067,7 @@ pub fn handle_studio_snapshot(workspace_dir: &Path) -> Result<StudioSnapshot> {
         }
     }
 
-    let mut winner_path_by_slot: BTreeMap<&str, String> = BTreeMap::new();
+    let mut winner_info_by_slot: BTreeMap<&str, (String, Option<u64>)> = BTreeMap::new();
     for (slot_id, sel) in &selections {
         if let Some(cid) = sel.state.candidate_id() {
             if let Some(cand) = all_candidates
@@ -1763,17 +2079,21 @@ pub fn handle_studio_snapshot(workspace_dir: &Path) -> Result<StudioSnapshot> {
                         .replace('/', std::path::MAIN_SEPARATOR_STR),
                 );
                 if full.is_file() {
-                    winner_path_by_slot.insert(
+                    winner_info_by_slot.insert(
                         slot_id.as_str(),
-                        strip_win_verbatim(full.to_string_lossy().to_string()),
+                        (
+                            strip_win_verbatim(full.to_string_lossy().to_string()),
+                            cand.dhash,
+                        ),
                     );
                 }
             }
         }
     }
 
-    let mut profile_cache: BTreeMap<String, Option<RenderProfile>> = BTreeMap::new();
     let mut slots = Vec::with_capacity(plan.slots.len());
+    let mut missing_thumbs: Vec<(String, PathBuf)> = Vec::new();
+    let mut seen_missing_thumbs: BTreeSet<String> = BTreeSet::new();
     let mut empty_slots = 0usize;
     let mut staged_slots = 0usize;
     let mut locked_slots = 0usize;
@@ -1800,38 +2120,35 @@ pub fn handle_studio_snapshot(workspace_dir: &Path) -> Result<StudioSnapshot> {
 
         let mut profile_path_opt = slot.profile.clone();
         let mut estimated_anlas = 0u32;
-        let mut loaded_profile: Option<&RenderProfile> = None;
+        let mut loaded_profile: Option<RenderProfile> = None;
 
         if let Ok(p_path) = resolve_slot_profile_path(&manifest, slot, None) {
             profile_path_opt = Some(p_path.clone());
-            if !profile_cache.contains_key(&p_path) {
-                let maybe = if workspace_dir.join(&p_path).is_file() {
-                    Some(load_profile(workspace_dir, &p_path)?)
-                } else {
-                    None
-                };
-                profile_cache.insert(p_path.clone(), maybe);
-            }
-            loaded_profile = profile_cache.get(&p_path).and_then(Option::as_ref);
-            if let Some(prof) = loaded_profile {
-                estimated_anlas = estimate_slot_anlas(prof, slot)?;
-                if matches!(selection, SelectionState::Empty) {
-                    estimated_anlas_total = estimated_anlas_total.saturating_add(estimated_anlas);
+            if workspace_dir.join(&p_path).is_file() {
+                if let Ok(prof) = entry.get_or_load_profile(workspace_dir, &p_path) {
+                    estimated_anlas = estimate_slot_anlas(&prof, slot)?;
+                    if matches!(selection, SelectionState::Empty) {
+                        estimated_anlas_total =
+                            estimated_anlas_total.saturating_add(estimated_anlas);
+                    }
+                    loaded_profile = Some(prof);
                 }
             }
         }
 
         let mut ref_image_path = None;
         let mut ref_label = None;
+        let mut ref_dhash = None;
         for dep in &slot.depends_on {
-            if let Some(path) = winner_path_by_slot.get(dep.as_str()) {
+            if let Some((path, dhash)) = winner_info_by_slot.get(dep.as_str()) {
                 ref_image_path = Some(path.clone());
                 ref_label = Some(dep.clone());
+                ref_dhash = *dhash;
                 break;
             }
         }
         if ref_image_path.is_none() {
-            if let Some(prof) = loaded_profile {
+            if let Some(ref prof) = loaded_profile {
                 if let Some(static_ref) = first_profile_static_ref_image(&ws_clean_path, prof, slot)
                 {
                     ref_label = static_ref
@@ -1851,21 +2168,15 @@ pub fn handle_studio_snapshot(workspace_dir: &Path) -> Result<StudioSnapshot> {
                 list.iter()
                     .enumerate()
                     .map(|(idx, cand)| {
-                        let tpath = thumb_abs_path(&rt_clean_path, &cand.sha256);
-                        let thumb_path = tpath
-                            .is_file()
-                            .then(|| strip_win_verbatim(tpath.to_string_lossy().to_string()));
-                        StudioCandidateView {
-                            id: cand.id.clone(),
-                            badge: format!("#{}", idx + 1),
-                            abs_path: join_clean_path(&rt_clean_path, &cand.file_rel_path),
-                            thumb_path,
-                            width: cand.width,
-                            height: cand.height,
-                            seed: cand.seed,
-                            backend: cand.backend.clone(),
-                            created_at: cand.created_at,
-                        }
+                        build_candidate_view(
+                            &rt_clean_path,
+                            cand,
+                            format!("#{}", idx + 1),
+                            ref_dhash,
+                            slot.is_anchor,
+                            &mut missing_thumbs,
+                            &mut seen_missing_thumbs,
+                        )
                     })
                     .collect()
             })
@@ -1887,6 +2198,7 @@ pub fn handle_studio_snapshot(workspace_dir: &Path) -> Result<StudioSnapshot> {
             active_job_status: active_job_by_slot.get(&slot.id).copied(),
             ref_image_path,
             ref_label,
+            rejected_count: rejected_counts.get(&slot.id).copied().unwrap_or(0),
             candidates,
         });
     }
@@ -1897,11 +2209,12 @@ pub fn handle_studio_snapshot(workspace_dir: &Path) -> Result<StudioSnapshot> {
         .map(|(k, items)| (k.clone(), items.iter().map(|i| i.id.clone()).collect()))
         .collect();
 
-    Ok(StudioSnapshot {
+    let snapshot = StudioSnapshot {
         workspace_dir: ws_display,
         workspace_name: manifest.name,
         default_profile: manifest.default_profile,
         target_bot_dir: manifest.target.map(|t| t.uifumi_bot_dir),
+        studio_rev,
         axes,
         total_slots: slots.len(),
         anchor_slots: plan.anchor_slots,
@@ -1918,5 +2231,37 @@ pub fn handle_studio_snapshot(workspace_dir: &Path) -> Result<StudioSnapshot> {
             recent_jobs,
         },
         slots,
-    })
+    };
+
+    Ok((snapshot, missing_thumbs))
+}
+
+pub fn handle_studio_snapshot(workspace_dir: &Path) -> Result<StudioSnapshot> {
+    let mut cache = AtelierCache::default();
+    let (mut snapshot, missing_thumbs) = handle_studio_snapshot_cached(workspace_dir, &mut cache)?;
+    if !missing_thumbs.is_empty() {
+        use rayon::prelude::*;
+        let rt_clean_path =
+            PathBuf::from(&snapshot.workspace_dir).join(crate::store::UIBENI_RUNTIME_DIR);
+        let built: BTreeMap<String, String> = missing_thumbs
+            .par_iter()
+            .filter_map(|(sha, src)| {
+                ensure_thumbnail_from_file(&rt_clean_path, sha, src)
+                    .ok()
+                    .map(|p| (sha.clone(), strip_win_verbatim(p.to_string_lossy().to_string())))
+            })
+            .collect();
+        if !built.is_empty() {
+            for slot in &mut snapshot.slots {
+                for cand in &mut slot.candidates {
+                    if cand.thumb_path.is_none() {
+                        if let Some(tp) = built.get(&cand.sha256) {
+                            cand.thumb_path = Some(tp.clone());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(snapshot)
 }

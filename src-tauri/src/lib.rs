@@ -1,32 +1,68 @@
 use notify::{Event, EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use serde_json::{json, Value};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     path::{Path, PathBuf},
     sync::{
+        atomic::{AtomicBool, Ordering},
         mpsc::{self, RecvTimeoutError},
-        Mutex,
+        Arc, Condvar, Mutex,
     },
     thread,
     time::{Duration, Instant},
 };
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use uibeni_core::{
+    cache::AtelierCache,
+    imgops::ensure_thumbnails_batch,
+    live_stream::subscribe_sse_stream,
     rpc::{dispatch_rpc, RpcRequest},
-    service::studio_db_fingerprint,
+    service::{handle_studio_snapshot_cached, studio_db_fingerprint, studio_db_rev},
+    store::{AtelierStore, UIBENI_RUNTIME_DIR},
+    worker::read_live_progress,
 };
 
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(150);
 const DEBOUNCE_MAX_WAIT: Duration = Duration::from_millis(1000);
+const PROGRESS_REL_PATH: &str = ".uibeni/progress.json";
+const MAX_SELF_TRANSITIONS: usize = 64;
 
 struct ActiveWatcher {
     root_canon: PathBuf,
     _watcher: RecommendedWatcher,
 }
 
+struct ActiveStreamBridge {
+    root_canon: PathBuf,
+    stop: Arc<AtomicBool>,
+    wake: Arc<(Mutex<u64>, Condvar)>,
+}
+
+impl ActiveStreamBridge {
+    fn wake(&self) {
+        let (lock, cvar) = &*self.wake;
+        let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
+        *seq = seq.wrapping_add(1);
+        cvar.notify_all();
+    }
+}
+
+impl Drop for ActiveStreamBridge {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.wake();
+    }
+}
+
+type SelfTransitionsMap = HashMap<PathBuf, BTreeMap<i64, i64>>;
+
 struct StudioState {
     watcher: Mutex<Option<ActiveWatcher>>,
+    stream_bridge: Mutex<Option<ActiveStreamBridge>>,
+    cache: Arc<Mutex<AtelierCache>>,
+    self_transitions: Arc<Mutex<SelfTransitionsMap>>,
+    thumbs_in_flight: Arc<Mutex<BTreeSet<String>>>,
     initial_workspace: Mutex<Option<String>>,
 }
 
@@ -34,13 +70,57 @@ impl StudioState {
     fn new(initial_workspace: Option<String>) -> Self {
         Self {
             watcher: Mutex::new(None),
+            stream_bridge: Mutex::new(None),
+            cache: Arc::new(Mutex::new(AtelierCache::default())),
+            self_transitions: Arc::new(Mutex::new(HashMap::new())),
+            thumbs_in_flight: Arc::new(Mutex::new(BTreeSet::new())),
             initial_workspace: Mutex::new(initial_workspace),
+        }
+    }
+
+    fn record_self_transition(&self, root_canon: &Path, prev_rev: i64, new_rev: i64) {
+        if new_rev != prev_rev + 1 {
+            return;
+        }
+        let mut guard = self
+            .self_transitions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let map = guard.entry(root_canon.to_path_buf()).or_default();
+        map.insert(prev_rev, new_rev);
+        while map.len() > MAX_SELF_TRANSITIONS {
+            let Some(&oldest) = map.keys().next() else {
+                break;
+            };
+            map.remove(&oldest);
+        }
+    }
+
+    fn wake_stream_bridge(&self) {
+        if let Ok(guard) = self.stream_bridge.lock() {
+            if let Some(ref bridge) = *guard {
+                bridge.wake();
+            }
         }
     }
 }
 
 fn canonical_or_raw(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn strip_win_verbatim(raw: String) -> String {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw
+    }
+}
+
+fn clean_display_root(root_canon: &Path) -> String {
+    strip_win_verbatim(root_canon.to_string_lossy().to_string())
 }
 
 fn normalize_path_for_prefix(path: &Path) -> String {
@@ -93,6 +173,7 @@ pub(crate) fn normalize_watched_rel(root_canon: &Path, path: &Path) -> Option<St
         || rel.starts_with("refs/")
         || rel == ".uibeni/queue.db"
         || rel == ".uibeni/queue.db-wal"
+        || rel == PROGRESS_REL_PATH
         || rel.starts_with(".uibeni/candidates/")
         || rel.starts_with(".uibeni/sheets/");
 
@@ -155,30 +236,55 @@ fn run_debouncer_loop<F>(
                 }
             }
             Err(RecvTimeoutError::Disconnected) => {
-                if !pending.is_empty() {
-                    emit(pending.into_iter().collect());
-                }
                 break;
             }
         }
     }
 }
 
-fn is_db_wal_only(changed: &[String]) -> bool {
+fn is_progress_only(changed: &[String]) -> bool {
+    !changed.is_empty() && changed.iter().all(|p| p == PROGRESS_REL_PATH)
+}
+
+fn is_db_wal_or_progress_only(changed: &[String]) -> bool {
     !changed.is_empty()
-        && changed
-            .iter()
-            .all(|p| p == ".uibeni/queue.db" || p == ".uibeni/queue.db-wal")
+        && changed.iter().all(|p| {
+            p == ".uibeni/queue.db" || p == ".uibeni/queue.db-wal" || p == PROGRESS_REL_PATH
+        })
+}
+
+fn is_pure_self_chain(prev_rev: i64, target_rev: i64, transitions: &BTreeMap<i64, i64>) -> bool {
+    if target_rev <= prev_rev {
+        return false;
+    }
+    let mut cursor = prev_rev;
+    for _ in 0..MAX_SELF_TRANSITIONS {
+        match transitions.get(&cursor).copied() {
+            Some(next) if next == target_rev => return true,
+            Some(next) if next > cursor && next < target_rev => cursor = next,
+            _ => return false,
+        }
+    }
+    false
 }
 
 pub(crate) fn should_emit_change(
     changed: &[String],
     last_db_fp: &mut Option<String>,
     current_db_fp: Option<String>,
+    last_seen_rev: &mut Option<i64>,
+    current_rev: Option<i64>,
+    self_transitions: &BTreeMap<i64, i64>,
 ) -> bool {
-    if !is_db_wal_only(changed) {
+    if is_progress_only(changed) {
+        return false;
+    }
+    if !is_db_wal_or_progress_only(changed) {
         if current_db_fp.is_some() {
             *last_db_fp = current_db_fp;
+        }
+        if current_rev.is_some() {
+            *last_seen_rev = current_rev;
         }
         return !changed.is_empty();
     }
@@ -186,7 +292,106 @@ pub(crate) fn should_emit_change(
         return false;
     }
     *last_db_fp = current_db_fp;
+    let prev_rev = *last_seen_rev;
+    if current_rev.is_some() {
+        *last_seen_rev = current_rev;
+    }
+    if let (Some(prev), Some(curr)) = (prev_rev, current_rev) {
+        if is_pure_self_chain(prev, curr, self_transitions) {
+            return false;
+        }
+    }
     true
+}
+
+fn ensure_stream_bridge(app: &AppHandle, state: &StudioState, root_canon: &Path) {
+    if !root_canon.is_dir() {
+        return;
+    }
+    let mut guard = match state.stream_bridge.lock() {
+        Ok(g) => g,
+        Err(_) => return,
+    };
+    if let Some(ref active) = *guard {
+        if active.root_canon == root_canon {
+            active.wake();
+            return;
+        }
+    }
+
+    let stop = Arc::new(AtomicBool::new(false));
+    let wake = Arc::new((Mutex::new(0u64), Condvar::new()));
+    let stop_bg = Arc::clone(&stop);
+    let wake_bg = Arc::clone(&wake);
+    let root_bg = root_canon.to_path_buf();
+    let dir_owned = clean_display_root(root_canon);
+    let app_handle = app.clone();
+
+    thread::spawn(move || {
+        let mut last_seq = 0u64;
+        while !stop_bg.load(Ordering::SeqCst) {
+            let endpoint = AtelierStore::open_read_only(&root_bg)
+                .ok()
+                .flatten()
+                .and_then(|store| store.read_active_stream_endpoint().ok().flatten());
+
+            if let Some(ep) = endpoint {
+                let dir_emit = dir_owned.clone();
+                let app_emit = app_handle.clone();
+                let _ = subscribe_sse_stream(ep.port, &ep.token, &stop_bg, move |event, payload| {
+                    match event {
+                        "progress" => {
+                            let _ = app_emit.emit(
+                                "atelier:progress",
+                                json!({ "workspaceDir": dir_emit, "progress": payload }),
+                            );
+                        }
+                        "preview" => {
+                            let _ = app_emit.emit(
+                                "atelier:preview",
+                                json!({ "workspaceDir": dir_emit, "preview": payload }),
+                            );
+                        }
+                        "clear_progress" => {
+                            let _ = app_emit.emit(
+                                "atelier:progress",
+                                json!({ "workspaceDir": dir_emit, "progress": Value::Null }),
+                            );
+                        }
+                        "job" => {
+                            let _ = app_emit.emit(
+                                "atelier:job",
+                                json!({ "workspaceDir": dir_emit, "job": payload }),
+                            );
+                        }
+                        _ => {}
+                    }
+                });
+                if stop_bg.load(Ordering::SeqCst) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(200));
+                continue;
+            }
+
+            let (lock, cvar) = &*wake_bg;
+            let guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+            if *guard == last_seq && !stop_bg.load(Ordering::SeqCst) {
+                let (next_g, _) = cvar
+                    .wait_timeout(guard, Duration::from_secs(3))
+                    .unwrap_or_else(|e| e.into_inner());
+                last_seq = *next_g;
+            } else {
+                last_seq = *guard;
+            }
+        }
+    });
+
+    *guard = Some(ActiveStreamBridge {
+        root_canon: root_canon.to_path_buf(),
+        stop,
+        wake,
+    });
 }
 
 fn ensure_watching(app: &AppHandle, state: &StudioState, workspace_dir: &str) {
@@ -195,31 +400,93 @@ fn ensure_watching(app: &AppHandle, state: &StudioState, workspace_dir: &str) {
         return;
     }
     let root_canon = canonical_or_raw(ws_path);
-    let mut guard = match state.watcher.lock() {
-        Ok(g) => g,
-        Err(_) => return,
+    ensure_stream_bridge(app, state, &root_canon);
+
+    let prev_root = {
+        let guard = match state.watcher.lock() {
+            Ok(g) => g,
+            Err(_) => return,
+        };
+        if guard
+            .as_ref()
+            .is_some_and(|active| active.root_canon == root_canon)
+        {
+            return;
+        }
+        guard.as_ref().map(|a| a.root_canon.clone())
     };
 
-    if guard
-        .as_ref()
-        .is_some_and(|active| active.root_canon == root_canon)
-    {
-        return;
+    if let Some(old_root) = prev_root {
+        state
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_workspace(&old_root);
+        state
+            .self_transitions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&old_root);
     }
 
     let _ = app.asset_protocol_scope().allow_directory(ws_path, true);
     let _ = app.asset_protocol_scope().allow_directory(&root_canon, true);
 
     let (tx, rx) = mpsc::channel::<Vec<String>>();
-    let dir_owned = workspace_dir.to_string();
+    let dir_owned = clean_display_root(&root_canon);
     let fp_root = root_canon.clone();
     let app_handle = app.clone();
+    let self_transitions = Arc::clone(&state.self_transitions);
+    let wake_pair = state
+        .stream_bridge
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|b| Arc::clone(&b.wake)));
 
     thread::spawn(move || {
         let mut last_db_fp = studio_db_fingerprint(&fp_root).ok().flatten();
+        let mut last_seen_rev = studio_db_rev(&fp_root).ok().flatten();
         run_debouncer_loop(rx, DEBOUNCE_WINDOW, DEBOUNCE_MAX_WAIT, move |changed| {
+            let has_progress = changed.iter().any(|p| p == PROGRESS_REL_PATH);
+            if has_progress {
+                let live = read_live_progress(&fp_root);
+                let _ = app_handle.emit(
+                    "atelier:progress",
+                    json!({
+                        "workspaceDir": dir_owned,
+                        "progress": live
+                    }),
+                );
+            }
+
+            if changed
+                .iter()
+                .any(|p| p == ".uibeni/queue.db" || p == ".uibeni/queue.db-wal")
+            {
+                if let Some((lock, cvar)) = wake_pair.as_deref() {
+                    let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    *seq = seq.wrapping_add(1);
+                    cvar.notify_all();
+                }
+            }
+
             let current_db_fp = studio_db_fingerprint(&fp_root).ok().flatten();
-            if !should_emit_change(&changed, &mut last_db_fp, current_db_fp) {
+            let current_rev = studio_db_rev(&fp_root).ok().flatten();
+            let transitions_snapshot = self_transitions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&fp_root)
+                .cloned()
+                .unwrap_or_default();
+
+            if !should_emit_change(
+                &changed,
+                &mut last_db_fp,
+                current_db_fp,
+                &mut last_seen_rev,
+                current_rev,
+                &transitions_snapshot,
+            ) {
                 return;
             }
             let _ = app_handle.emit(
@@ -256,12 +523,102 @@ fn ensure_watching(app: &AppHandle, state: &StudioState, workspace_dir: &str) {
             .watch(&root_canon, RecursiveMode::Recursive)
             .is_ok()
         {
-            *guard = Some(ActiveWatcher {
-                root_canon,
-                _watcher: watcher,
-            });
+            if let Ok(mut guard) = state.watcher.lock() {
+                *guard = Some(ActiveWatcher {
+                    root_canon,
+                    _watcher: watcher,
+                });
+            }
         }
     }
+}
+
+fn spawn_missing_thumbnails(
+    app: AppHandle,
+    in_flight: Arc<Mutex<BTreeSet<String>>>,
+    workspace_dir: String,
+    missing: Vec<(String, PathBuf)>,
+) {
+    if missing.is_empty() {
+        return;
+    }
+    let todo: Vec<(String, PathBuf)> = {
+        let mut guard = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        let mut filtered = Vec::new();
+        for (sha, src) in missing {
+            if guard.insert(sha.clone()) {
+                filtered.push((sha, src));
+            }
+        }
+        filtered
+    };
+    if todo.is_empty() {
+        return;
+    }
+
+    let rt_dir = PathBuf::from(&workspace_dir).join(UIBENI_RUNTIME_DIR);
+    thread::spawn(move || {
+        struct CleanupGuard {
+            in_flight: Arc<Mutex<BTreeSet<String>>>,
+            shas: Vec<String>,
+        }
+        impl Drop for CleanupGuard {
+            fn drop(&mut self) {
+                let mut guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+                for sha in &self.shas {
+                    guard.remove(sha);
+                }
+            }
+        }
+
+        let shas: Vec<String> = todo.iter().map(|(s, _)| s.clone()).collect();
+        let _cleanup = CleanupGuard { in_flight, shas };
+
+        let built = ensure_thumbnails_batch(&rt_dir, &todo);
+        if built.is_empty() {
+            return;
+        }
+        let thumbs_json: Vec<Value> = built
+            .into_iter()
+            .map(|(sha, path)| {
+                json!({
+                    "sha256": sha,
+                    "thumbPath": strip_win_verbatim(path.to_string_lossy().to_string()),
+                })
+            })
+            .collect();
+        let _ = app.emit(
+            "atelier:thumbs-ready",
+            json!({
+                "workspaceDir": workspace_dir,
+                "thumbs": thumbs_json,
+            }),
+        );
+    });
+}
+
+fn is_optimistic_self_rpc(req: &RpcRequest) -> bool {
+    match req {
+        RpcRequest::StagePick { .. }
+        | RpcRequest::LockPick { .. }
+        | RpcRequest::LockAllStaged { .. }
+        | RpcRequest::UnlockSlot { .. }
+        | RpcRequest::SetCrop { .. }
+        | RpcRequest::SetCropBatch { .. } => true,
+        RpcRequest::Review(r) if r.action == "reject" => true,
+        _ => false,
+    }
+}
+
+fn may_launch_worker(req: &RpcRequest) -> bool {
+    matches!(
+        req,
+        RpcRequest::Batch(_)
+            | RpcRequest::Review(_)
+            | RpcRequest::StagePick { .. }
+            | RpcRequest::LockPick { .. }
+            | RpcRequest::LockAllStaged { .. }
+    )
 }
 
 #[tauri::command]
@@ -271,13 +628,64 @@ async fn rpc_dispatch(
     request: RpcRequest,
 ) -> Result<Value, String> {
     let watch_dir = request.workspace_dir().map(String::from);
-    let value = tauri::async_runtime::spawn_blocking(move || dispatch_rpc(request))
-        .await
-        .map_err(|err| format!("worker thread error: {err}"))?
-        .map_err(|err| err.to_string())?;
+    let optimistic_self = is_optimistic_self_rpc(&request);
+    let launches_worker = may_launch_worker(&request);
 
-    if let Some(dir) = watch_dir {
-        ensure_watching(&app, &state, &dir);
+    let (value, missing_thumbs) = match request {
+        RpcRequest::LoadStudioSnapshot { workspace_dir } => {
+            let cache = Arc::clone(&state.cache);
+            let dir_for_worker = workspace_dir.clone();
+            tauri::async_runtime::spawn_blocking(move || {
+                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                let (snapshot, missing) =
+                    handle_studio_snapshot_cached(Path::new(&dir_for_worker), &mut guard)?;
+                let val = serde_json::to_value(snapshot)?;
+                Ok::<(Value, Vec<(String, PathBuf)>), uibeni_core::error::UibeniError>((
+                    val, missing,
+                ))
+            })
+            .await
+            .map_err(|err| format!("worker thread error: {err}"))?
+            .map_err(|err| err.to_string())?
+        }
+        other => {
+            let val = tauri::async_runtime::spawn_blocking(move || dispatch_rpc(other))
+                .await
+                .map_err(|err| format!("worker thread error: {err}"))?
+                .map_err(|err| err.to_string())?;
+            (val, Vec::new())
+        }
+    };
+
+    if let Some(ref dir) = watch_dir {
+        let root_canon = canonical_or_raw(Path::new(dir));
+        let clean_dir = clean_display_root(&root_canon);
+        if optimistic_self {
+            let promoted = value
+                .get("promoted_waiting_jobs")
+                .and_then(Value::as_u64)
+                .unwrap_or(0);
+            if promoted == 0 {
+                if let (Some(prev), Some(curr)) = (
+                    value.get("prev_studio_rev").and_then(Value::as_i64),
+                    value.get("studio_rev").and_then(Value::as_i64),
+                ) {
+                    state.record_self_transition(&root_canon, prev, curr);
+                }
+            }
+        }
+        ensure_watching(&app, &state, dir);
+        if launches_worker {
+            state.wake_stream_bridge();
+        }
+        if !missing_thumbs.is_empty() {
+            spawn_missing_thumbnails(
+                app.clone(),
+                Arc::clone(&state.thumbs_in_flight),
+                clean_dir,
+                missing_thumbs,
+            );
+        }
     }
 
     Ok(value)
@@ -322,7 +730,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn watched_rel_tracks_atelier_and_queue_wal_while_ignoring_tmp_and_shm() {
+    fn watched_rel_tracks_atelier_queue_wal_and_progress_while_ignoring_tmp_and_shm() {
         let root = Path::new(r"\\?\C:\Work\HinanoAtelier");
         assert_eq!(
             normalize_watched_rel(root, Path::new(r"C:\Work\HinanoAtelier\uibeni.yaml")).as_deref(),
@@ -343,13 +751,24 @@ mod tests {
         assert_eq!(
             normalize_watched_rel(
                 root,
+                Path::new(r"C:\Work\HinanoAtelier\.uibeni\progress.json")
+            )
+            .as_deref(),
+            Some(".uibeni/progress.json")
+        );
+        assert_eq!(
+            normalize_watched_rel(
+                root,
                 Path::new(r"C:\Work\HinanoAtelier\.uibeni\candidates\S1\cand_1.png")
             )
             .as_deref(),
             Some(".uibeni/candidates/S1/cand_1.png")
         );
         assert_eq!(
-            normalize_watched_rel(root, Path::new(r"C:\Work\HinanoAtelier\.uibeni\queue.db-shm")),
+            normalize_watched_rel(
+                root,
+                Path::new(r"C:\Work\HinanoAtelier\.uibeni\queue.db-shm")
+            ),
             None
         );
         assert_eq!(
@@ -384,9 +803,9 @@ mod tests {
         tx.send(vec![".uibeni/queue.db-wal".into()]).unwrap();
         tx.send(vec![".uibeni/candidates/S1/c1.png".into()])
             .unwrap();
-        drop(tx);
 
         let batch = out_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        drop(tx);
         assert_eq!(
             batch,
             vec![
@@ -398,23 +817,63 @@ mod tests {
     }
 
     #[test]
-    fn should_emit_change_suppresses_heartbeat_only_wal_churn() {
+    fn should_emit_change_suppresses_pure_self_chain_but_never_swallows_external_rev() {
         let mut last_fp = Some("fp-v1".to_string());
+        let mut last_rev = Some(5);
+        let mut transitions = BTreeMap::new();
+        transitions.insert(5, 6);
+        transitions.insert(6, 7);
+
+        // Progress-only and heartbeat-only WAL churn are suppressed.
+        assert!(!should_emit_change(
+            &[".uibeni/progress.json".to_string()],
+            &mut last_fp,
+            Some("fp-v1".to_string()),
+            &mut last_rev,
+            Some(5),
+            &transitions,
+        ));
         assert!(!should_emit_change(
             &[".uibeni/queue.db-wal".to_string()],
             &mut last_fp,
-            Some("fp-v1".to_string())
+            Some("fp-v1".to_string()),
+            &mut last_rev,
+            Some(5),
+            &transitions,
         ));
+
+        // Pure studio self-chain 5 -> 6 -> 7 is suppressed.
+        assert!(!should_emit_change(
+            &[".uibeni/queue.db-wal".to_string()],
+            &mut last_fp,
+            Some("fp-v3".to_string()),
+            &mut last_rev,
+            Some(7),
+            &transitions,
+        ));
+        assert_eq!(last_rev, Some(7));
+
+        // External commit 7 -> 8 followed by studio commit 8 -> 9 during debounce:
+        // chain from 7 is broken, so external change MUST NOT be swallowed!
+        transitions.insert(8, 9);
         assert!(should_emit_change(
             &[".uibeni/queue.db-wal".to_string()],
             &mut last_fp,
-            Some("fp-v2".to_string())
+            Some("fp-v5".to_string()),
+            &mut last_rev,
+            Some(9),
+            &transitions,
         ));
-        assert_eq!(last_fp.as_deref(), Some("fp-v2"));
+        assert_eq!(last_rev, Some(9));
+
+        // Non-WAL manifest edit always emits.
         assert!(should_emit_change(
             &["uibeni.yaml".to_string()],
             &mut last_fp,
-            Some("fp-v2".to_string())
+            Some("fp-v5".to_string()),
+            &mut last_rev,
+            Some(9),
+            &transitions,
         ));
     }
 }

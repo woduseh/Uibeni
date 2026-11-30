@@ -1,3 +1,4 @@
+pub mod cache;
 pub mod comfyui;
 pub mod config;
 pub mod danbooru;
@@ -5,6 +6,7 @@ pub mod error;
 pub mod export;
 pub mod imgops;
 pub mod ingest;
+pub mod live_stream;
 pub mod manifest;
 pub mod novelai;
 pub mod planner;
@@ -14,6 +16,9 @@ pub mod service;
 pub mod sheet;
 pub mod store;
 pub mod worker;
+
+#[cfg(test)]
+mod ts_bindings;
 
 use crate::{
     error::{Result, UibeniError},
@@ -765,11 +770,28 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     );
     let tmp_path = path.with_file_name(tmp_name);
     fs::write(&tmp_path, bytes)?;
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(err.into());
+
+    // Windows MoveFileExW can transiently fail with ERROR_ACCESS_DENIED (5) or
+    // ERROR_SHARING_VIOLATION (32) when WebView2 or Defender briefly holds a read handle.
+    let retry_delays_ms = [10u64, 25, 50, 100, 150];
+    let mut attempt = 0usize;
+    loop {
+        match fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                let is_transient_win_lock = cfg!(windows)
+                    && (err.kind() == std::io::ErrorKind::PermissionDenied
+                        || matches!(err.raw_os_error(), Some(5 | 32 | 33)));
+                if is_transient_win_lock && attempt < retry_delays_ms.len() {
+                    std::thread::sleep(std::time::Duration::from_millis(retry_delays_ms[attempt]));
+                    attempt += 1;
+                    continue;
+                }
+                let _ = fs::remove_file(&tmp_path);
+                return Err(err.into());
+            }
+        }
     }
-    Ok(())
 }
 
 pub fn init_workspace(dir: &Path, name: &str) -> Result<PathBuf> {
