@@ -1,5 +1,8 @@
 use crate::{
-    export::{CatalogInlineAsset, ExportReport, ExportedAssetItem, SlotCatalog},
+    export::{
+        CatalogInlineAsset, ExportReport, ExportedAssetItem, SlotCatalog, UimoriAppearanceProfile,
+        UimoriOutfitParts, UimoriOutfitSlot,
+    },
     live_stream::LivePreviewEvent,
     manifest::{SelectionState, SlotRole},
     planner::PreflightIssue,
@@ -31,6 +34,9 @@ fn render_generated_ts() -> String {
         StudioSnapshot::decl(&cfg),
         ExportedAssetItem::decl(&cfg),
         CatalogInlineAsset::decl(&cfg),
+        UimoriOutfitParts::decl(&cfg),
+        UimoriOutfitSlot::decl(&cfg),
+        UimoriAppearanceProfile::decl(&cfg),
         SlotCatalog::decl(&cfg),
         ExportReport::decl(&cfg),
         GcReport::decl(&cfg),

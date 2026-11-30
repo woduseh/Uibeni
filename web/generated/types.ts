@@ -32,9 +32,15 @@ export type ExportedAssetItem = { slot_id: string, role: SlotRole, selection_sta
 
 export type CatalogInlineAsset = { slot_id: string, asset_stem: string, output_rel_path: string, img_tag: string, when_to_use?: string | null, axis_values?: { [key in string]: string }, vars: { [key in string]: string }, };
 
-export type SlotCatalog = { workspace_name: string, inline_assets: Array<CatalogInlineAsset>, icon_asset: string | null, missing_slots: Array<string>, axes_summary: { [key in string]: Array<string> }, uifumi_lorebook_block: string, };
+export type UimoriOutfitParts = { head?: string | null, top?: string | null, bottom?: string | null, legs?: string | null, feet?: string | null, };
 
-export type ExportReport = { dry_run: boolean, include_staged: boolean, target_bot_dir: string, exported_count: number, unchanged_count: number, skipped_empty_count: number, skipped_staged_count: number, orphaned_outputs?: Array<string>, pruned_orphans?: Array<string>, items: Array<ExportedAssetItem>, catalog: SlotCatalog, };
+export type UimoriOutfitSlot = { id: string, label: string, prompt: string, parts?: UimoriOutfitParts | null, };
+
+export type UimoriAppearanceProfile = { id: string, name: string, gender?: string | null, appearance: string, referenceImageId?: string | null, outfits?: Array<UimoriOutfitSlot>, activeOutfitId?: string | null, };
+
+export type SlotCatalog = { workspace_name: string, inline_assets: Array<CatalogInlineAsset>, icon_asset: string | null, missing_slots: Array<string>, axes_summary: { [key in string]: Array<string> }, illustration_profiles?: Array<UimoriAppearanceProfile>, uifumi_lorebook_block: string, };
+
+export type ExportReport = { dry_run: boolean, include_staged: boolean, target_bot_dir: string, exported_count: number, unchanged_count: number, skipped_empty_count: number, skipped_staged_count: number, illustration_profiles_path?: string | null, orphaned_outputs?: Array<string>, pruned_orphans?: Array<string>, items: Array<ExportedAssetItem>, catalog: SlotCatalog, };
 
 export type GcReport = { dry_run: boolean, removed_rejected_files: number, removed_orphan_thumbs: number, removed_temp_sheets: number, freed_bytes: number, };
 

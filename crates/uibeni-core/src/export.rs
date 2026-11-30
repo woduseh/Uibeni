@@ -3,7 +3,8 @@ use crate::{
     error::{Result, UibeniError},
     imgops::{fit_dimensions, resize_rgb_fast, resize_rgba_fast, ResizeQuality},
     manifest::{
-        load_manifest, sanitize_workspace_rel_path, ExportFormat, SelectionState, SlotRole,
+        load_manifest, sanitize_workspace_rel_path, AxisItem, ExportFormat, OutfitManifestSpec,
+        SelectionState, SlotRole, StudioManifest,
     },
     planner::{resolve_slot_plan, ResolvedSlot},
     store::{now_epoch_ms, AtelierStore, CandidateRecord, CropRect, ExportLedgerEntry},
@@ -66,6 +67,52 @@ pub struct CatalogInlineAsset {
     pub vars: BTreeMap<String, String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
+pub struct UimoriOutfitParts {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub head: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bottom: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legs: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub feet: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
+pub struct UimoriOutfitSlot {
+    pub id: String,
+    pub label: String,
+    pub prompt: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parts: Option<UimoriOutfitParts>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
+pub struct UimoriAppearanceProfile {
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gender: Option<String>,
+    pub appearance: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_image_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outfits: Vec<UimoriOutfitSlot>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_outfit_id: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export_to = "generated/types.ts"))]
@@ -76,6 +123,8 @@ pub struct SlotCatalog {
     pub missing_slots: Vec<String>,
     #[serde(default)]
     pub axes_summary: BTreeMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub illustration_profiles: Vec<UimoriAppearanceProfile>,
     #[serde(default)]
     pub uifumi_lorebook_block: String,
 }
@@ -92,6 +141,8 @@ pub struct ExportReport {
     pub unchanged_count: usize,
     pub skipped_empty_count: usize,
     pub skipped_staged_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub illustration_profiles_path: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub orphaned_outputs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -412,6 +463,17 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
     }
 
     let axes_summary = build_axes_summary(&manifest.axes, &inline_assets);
+    let illustration_profiles = compile_uimori_appearance_profiles(&manifest);
+    let illustration_profiles_path =
+        (!illustration_profiles.is_empty()).then(|| "illustration-profiles.json".to_string());
+    if !options.dry_run && !illustration_profiles.is_empty() {
+        let mut profiles_json = serde_json::to_string_pretty(&illustration_profiles)?;
+        profiles_json.push('\n');
+        write_atomic(
+            &target_bot_dir.join("illustration-profiles.json"),
+            profiles_json.as_bytes(),
+        )?;
+    }
     let uifumi_lorebook_block = build_uifumi_lorebook_block(&inline_assets, &axes_summary);
 
     Ok(ExportReport {
@@ -422,6 +484,7 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
         unchanged_count,
         skipped_empty_count,
         skipped_staged_count,
+        illustration_profiles_path,
         orphaned_outputs,
         pruned_orphans,
         items,
@@ -431,9 +494,190 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
             icon_asset,
             missing_slots,
             axes_summary,
+            illustration_profiles,
             uifumi_lorebook_block,
         },
     })
+}
+
+fn non_empty_trimmed(val: Option<&str>, max_chars: usize) -> Option<String> {
+    let trimmed = val?.trim().trim_matches(',').trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.chars().take(max_chars).collect())
+    }
+}
+
+fn fold_outer_and_top(outer: Option<&str>, top: Option<&str>) -> Option<String> {
+    let joined: Vec<&str> = [outer, top]
+        .into_iter()
+        .flatten()
+        .map(|s| s.trim().trim_matches(',').trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    if joined.is_empty() {
+        None
+    } else {
+        Some(joined.join(", ").chars().take(500).collect())
+    }
+}
+
+fn build_uimori_parts(
+    head: Option<&str>,
+    outer: Option<&str>,
+    top: Option<&str>,
+    bottom: Option<&str>,
+    legs: Option<&str>,
+    feet: Option<&str>,
+) -> (Option<UimoriOutfitParts>, String) {
+    let parts = UimoriOutfitParts {
+        head: non_empty_trimmed(head, 500),
+        top: fold_outer_and_top(outer, top),
+        bottom: non_empty_trimmed(bottom, 500),
+        legs: non_empty_trimmed(legs, 500),
+        feet: non_empty_trimmed(feet, 500),
+    };
+    let summary: Vec<&str> = [
+        parts.head.as_deref(),
+        parts.top.as_deref(),
+        parts.bottom.as_deref(),
+        parts.legs.as_deref(),
+        parts.feet.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    if summary.is_empty() {
+        (None, String::new())
+    } else {
+        let joined = summary.join(", ");
+        (Some(parts), joined)
+    }
+}
+
+fn axis_item_to_uimori_outfit(item: &AxisItem) -> UimoriOutfitSlot {
+    let f = &item.fields;
+    let (parts, summary) = build_uimori_parts(
+        f.get("head").map(String::as_str),
+        f.get("outer").map(String::as_str),
+        f.get("top").map(String::as_str),
+        f.get("bottom").map(String::as_str),
+        f.get("legs").map(String::as_str),
+        f.get("feet").map(String::as_str),
+    );
+    let label = non_empty_trimmed(f.get("label").map(String::as_str), 100)
+        .unwrap_or_else(|| item.id.chars().take(100).collect());
+    let prompt = non_empty_trimmed(f.get("prompt").map(String::as_str), 1000)
+        .or_else(|| {
+            (!summary.is_empty()).then(|| summary.chars().take(1000).collect())
+        })
+        .or_else(|| non_empty_trimmed(f.get("full").map(String::as_str), 1000))
+        .or_else(|| non_empty_trimmed(f.get("tags").map(String::as_str), 1000))
+        .or_else(|| non_empty_trimmed(f.get("char").map(String::as_str), 1000))
+        .unwrap_or_else(|| item.id.clone());
+    UimoriOutfitSlot {
+        id: item.id.chars().take(100).collect(),
+        label,
+        prompt,
+        parts,
+    }
+}
+
+fn manifest_spec_to_uimori_outfit(spec: &OutfitManifestSpec) -> UimoriOutfitSlot {
+    let (parts, summary) = build_uimori_parts(
+        spec.head.as_deref(),
+        spec.outer.as_deref(),
+        spec.top.as_deref(),
+        spec.bottom.as_deref(),
+        spec.legs.as_deref(),
+        spec.feet.as_deref(),
+    );
+    let label = non_empty_trimmed(spec.label.as_deref(), 100)
+        .unwrap_or_else(|| spec.id.chars().take(100).collect());
+    let prompt = non_empty_trimmed(spec.prompt.as_deref(), 1000)
+        .or_else(|| (!summary.is_empty()).then(|| summary.chars().take(1000).collect()))
+        .unwrap_or_else(|| spec.id.clone());
+    UimoriOutfitSlot {
+        id: spec.id.chars().take(100).collect(),
+        label,
+        prompt,
+        parts,
+    }
+}
+
+pub fn compile_uimori_appearance_profiles(manifest: &StudioManifest) -> Vec<UimoriAppearanceProfile> {
+    let mut profiles = Vec::new();
+    if !manifest.characters.is_empty() {
+        for ch in &manifest.characters {
+            let mut outfits: Vec<UimoriOutfitSlot> = Vec::new();
+            if let Some(ref axis_name) = ch.outfits_axis {
+                if let Some(items) = manifest.axes.get(axis_name) {
+                    for item in items {
+                        if outfits.len() >= 16 {
+                            break;
+                        }
+                        outfits.push(axis_item_to_uimori_outfit(item));
+                    }
+                }
+            }
+            for spec in &ch.outfits {
+                let slot = manifest_spec_to_uimori_outfit(spec);
+                if let Some(existing) = outfits.iter_mut().find(|o| o.id == slot.id) {
+                    *existing = slot;
+                } else if outfits.len() < 16 {
+                    outfits.push(slot);
+                }
+            }
+            let active_outfit_id = non_empty_trimmed(ch.active_outfit.as_deref(), 100)
+                .or_else(|| outfits.first().map(|o| o.id.clone()));
+            profiles.push(UimoriAppearanceProfile {
+                id: ch.id.chars().take(100).collect(),
+                name: ch.name.trim().chars().take(200).collect(),
+                gender: non_empty_trimmed(ch.gender.as_deref(), 16),
+                appearance: ch.appearance.trim().chars().take(2000).collect(),
+                reference_image_id: non_empty_trimmed(ch.reference_image_id.as_deref(), 64),
+                outfits,
+                active_outfit_id,
+            });
+        }
+        return profiles;
+    }
+
+    if let Some(char_axis) = manifest.axes.get("character") {
+        let shared_outfits: Vec<UimoriOutfitSlot> = manifest
+            .axes
+            .get("outfit")
+            .map(|items| items.iter().take(16).map(axis_item_to_uimori_outfit).collect())
+            .unwrap_or_default();
+        for item in char_axis.iter().take(32) {
+            let Some(appearance) =
+                non_empty_trimmed(item.fields.get("appearance").map(String::as_str), 2000)
+            else {
+                continue;
+            };
+            let name = non_empty_trimmed(item.fields.get("name").map(String::as_str), 200)
+                .unwrap_or_else(|| item.id.clone());
+            let gender = non_empty_trimmed(item.fields.get("gender").map(String::as_str), 16)
+                .filter(|g| matches!(g.as_str(), "girl" | "boy" | "other"));
+            let reference_image_id = non_empty_trimmed(
+                item.fields.get("reference_image_id").map(String::as_str),
+                64,
+            );
+            let active_outfit_id = shared_outfits.first().map(|o| o.id.clone());
+            profiles.push(UimoriAppearanceProfile {
+                id: item.id.chars().take(100).collect(),
+                name,
+                gender,
+                appearance,
+                reference_image_id,
+                outfits: shared_outfits.clone(),
+                active_outfit_id,
+            });
+        }
+    }
+
+    profiles
 }
 
 fn build_axes_summary(
@@ -1016,5 +1260,94 @@ slots:
             .catalog
             .uifumi_lorebook_block
             .contains("`Special_Duo_Banquet`: 연회장 발코니"));
+    }
+
+    #[test]
+    fn export_writes_uimori_compatible_illustration_profiles_json_and_folds_outer_into_top() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("atelier");
+        let bot = dir.path().join("bot");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&bot).unwrap();
+
+        let manifest_yaml = format!(
+            r#"
+version: 1
+name: uimori-bridge
+target:
+  uifumi_bot_dir: "{}"
+characters:
+  - id: temaia
+    name: "테마이아"
+    gender: girl
+    appearance: "platinum-blonde wavy hair, glowing amber-gold almond eyes"
+    reference_image_id: Temaia_Default
+    outfits_axis: outfit
+    active_outfit: SaintessGown
+    outfits:
+      - id: SleepVeil
+        label: "침실 베일"
+        top: "sheer ivory negligee"
+        legs: "bare legs"
+axes:
+  outfit:
+    - id: SaintessGown
+      fields:
+        label: "성검 현현 예복"
+        head: "translucent lace veil"
+        outer: "pale gold filigree shawl"
+        top: "draped ivory halter gown"
+        bottom: "slit long skirt"
+        legs: "bare legs"
+        feet: "gold sandals"
+rules:
+  - id_template: "Temaia_Default"
+    role: inline
+    matrix:
+      outfit: [SaintessGown]
+    vars:
+      char_tags: "{{{{char.temaia.appearance}}}}, @visible_outfit(outfit, upper body)"
+slots:
+  - id: Temaia_Special
+    role: inline
+    vars:
+      char_tags: "{{{{char.temaia.appearance}}}}"
+"#,
+            bot.to_string_lossy().replace('\\', "/")
+        );
+        fs::write(ws.join("uibeni.yaml"), manifest_yaml).unwrap();
+
+        let manifest = load_manifest(&ws).unwrap();
+        let plan = resolve_slot_plan(&manifest).unwrap();
+        let special = plan.slots.iter().find(|s| s.id == "Temaia_Special").unwrap();
+        assert_eq!(
+            special.vars.get("char_tags").map(String::as_str),
+            Some("platinum-blonde wavy hair, glowing amber-gold almond eyes")
+        );
+
+        let report = export_workspace(&ws, &ExportOptions::default()).unwrap();
+        assert_eq!(
+            report.illustration_profiles_path.as_deref(),
+            Some("illustration-profiles.json")
+        );
+        assert_eq!(report.catalog.illustration_profiles.len(), 1);
+        let prof = &report.catalog.illustration_profiles[0];
+        assert_eq!(prof.id, "temaia");
+        assert_eq!(prof.name, "테마이아");
+        assert_eq!(prof.gender.as_deref(), Some("girl"));
+        assert_eq!(prof.reference_image_id.as_deref(), Some("Temaia_Default"));
+        assert_eq!(prof.active_outfit_id.as_deref(), Some("SaintessGown"));
+        assert_eq!(prof.outfits.len(), 2);
+        let gown_parts = prof.outfits[0].parts.as_ref().unwrap();
+        assert_eq!(
+            gown_parts.top.as_deref(),
+            Some("pale gold filigree shawl, draped ivory halter gown")
+        );
+
+        let written_raw = fs::read_to_string(bot.join("illustration-profiles.json")).unwrap();
+        let written_json: serde_json::Value = serde_json::from_str(&written_raw).unwrap();
+        assert_eq!(written_json[0]["activeOutfitId"], "SaintessGown");
+        assert_eq!(written_json[0]["referenceImageId"], "Temaia_Default");
+        assert!(written_json[0]["outfits"][0]["parts"].get("outer").is_none());
     }
 }
