@@ -1,20 +1,25 @@
 use crate::{
     error::{Result, UibeniError},
-    imgops::{resize_rgba_fast, ResizeQuality},
-    profile::{ResolvedNovelAiCharacter, ResolvedNovelAiSpec},
+    imgops::{resize_rgba_crop_fast, resize_rgba_fast, CropBox, ResizeQuality},
+    profile::{
+        novelai_is_v5_precise_reference_model, ResolvedNovelAiCharacter, ResolvedNovelAiSpec,
+    },
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use image::{DynamicImage, GenericImageView, ImageFormat, ImageReader, Rgb, RgbImage};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::{
     io::{Cursor, Read},
+    sync::LazyLock,
     time::Duration,
 };
 use ureq::{
     tls::{RootCerts, TlsConfig, TlsProvider},
     Agent,
 };
+use uuid::Uuid;
 
 const MAX_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 const MAX_SUBSCRIPTION_BYTES: u64 = 512 * 1024;
@@ -23,9 +28,50 @@ const NOVELAI_TIERS: [&str; 4] = ["Paper", "Tablet", "Scroll", "Opus"];
 // https://docs.novelai.net/en/image/multiplecharacters (2026-11-20): V4/V4.5 snap to a 5x5 grid.
 const V4_GRID: [f64; 5] = [0.1, 0.3, 0.5, 0.7, 0.9];
 
-// https://image.novelai.net/docs/doc.json (2026-11-20): director_reference_images must be
+// https://image.novelai.net/docs/doc.json (2026-11-20): V4.5 director_reference_images must be
 // 1024x1536, 1536x1024, or 1472x1472 with black padding to fit.
 const NOVELAI_REFERENCE_CANVASES: [(u32, u32); 3] = [(1024, 1536), (1536, 1024), (1472, 1472)];
+
+// NovelAI V5 Precise Reference buckets (portrait half + 1024x1024 + reversed landscape half).
+static NOVELAI_V5_REFERENCE_BUCKETS: LazyLock<Vec<(u32, u32)>> = LazyLock::new(|| {
+    let mut portrait = Vec::with_capacity(48);
+    let ranges: &[(u32, u32, u32)] = &[
+        (256, 4096, 3328),
+        (320, 3264, 2752),
+        (384, 2688, 2368),
+        (448, 2304, 2112),
+        (512, 2048, 1856),
+        (576, 1792, 1664),
+    ];
+    for &(w, start_h, end_h) in ranges {
+        let mut h = start_h;
+        loop {
+            portrait.push((w, h));
+            if h <= end_h {
+                break;
+            }
+            h -= 64;
+        }
+    }
+    portrait.extend_from_slice(&[
+        (640, 1600),
+        (640, 1536),
+        (704, 1472),
+        (704, 1408),
+        (768, 1344),
+        (768, 1280),
+        (832, 1216),
+        (896, 1152),
+        (960, 1088),
+    ]);
+    let mut all = Vec::with_capacity(portrait.len() * 2 + 1);
+    all.extend_from_slice(&portrait);
+    all.push((1024, 1024));
+    for &(w, h) in portrait.iter().rev() {
+        all.push((h, w));
+    }
+    all
+});
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NovelAiAnlasBalance {
@@ -61,6 +107,7 @@ pub struct NovelAiClient {
     base_url: String,
     token: String,
     default_timeout_ms: u64,
+    image_cache_key: [u8; 32],
 }
 
 impl NovelAiClient {
@@ -85,11 +132,15 @@ impl NovelAiClient {
             .timeout_connect(Some(Duration::from_millis(connect_timeout_ms.max(500))))
             .timeout_global(Some(Duration::from_millis(timeout_ms.max(1_000))))
             .build();
+        let mut image_cache_key = [0u8; 32];
+        image_cache_key[..16].copy_from_slice(Uuid::new_v4().as_bytes());
+        image_cache_key[16..].copy_from_slice(Uuid::new_v4().as_bytes());
         Self {
             agent: config.into(),
             base_url: base_url.trim_end_matches('/').to_string(),
             token,
             default_timeout_ms: timeout_ms.max(1_000),
+            image_cache_key,
         }
     }
 
@@ -150,7 +201,13 @@ impl NovelAiClient {
         F: FnOnce() -> Result<()>,
     {
         let url = format!("{}/ai/generate-image", self.base_url);
-        let json_bytes = serde_json::to_vec(payload)?;
+        let (content_type, body_bytes) = if uses_v5_reference_multipart(payload) {
+            let (boundary, multipart) =
+                build_v5_reference_multipart_body(payload, &self.image_cache_key)?;
+            (format!("multipart/form-data; boundary={boundary}"), multipart)
+        } else {
+            ("application/json".to_string(), serde_json::to_vec(payload)?)
+        };
 
         before_send()?;
 
@@ -161,8 +218,8 @@ impl NovelAiClient {
             .timeout_global(Some(Duration::from_millis(timeout_ms.max(1_000))))
             .build()
             .header("Authorization", &format!("Bearer {}", self.token))
-            .header("Content-Type", "application/json")
-            .send(&json_bytes)
+            .header("Content-Type", &content_type)
+            .send(&body_bytes)
             .map_err(|err| {
                 let preconnect = matches!(
                     err,
@@ -357,6 +414,183 @@ pub fn normalize_nai_reference_canvas(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(out.into_inner())
 }
 
+pub fn normalize_nai_v5_reference_canvas(bytes: &[u8]) -> Result<Vec<u8>> {
+    let img = image::load_from_memory(bytes)
+        .map_err(|err| UibeniError::Codec(format!("failed to decode reference image: {err}")))?;
+    let (src_w, src_h) = img.dimensions();
+    if src_w == 0 || src_h == 0 {
+        return Err(UibeniError::Codec("reference image has zero dimensions".to_string()));
+    }
+    let log_ratio = (f64::from(src_w) / f64::from(src_h)).ln();
+    let (bucket_w, bucket_h) = NOVELAI_V5_REFERENCE_BUCKETS
+        .iter()
+        .copied()
+        .min_by(|&(w1, h1), &(w2, h2)| {
+            let d1 = (log_ratio - (f64::from(w1) / f64::from(h1)).ln()).abs();
+            let d2 = (log_ratio - (f64::from(w2) / f64::from(h2)).ln()).abs();
+            d1.total_cmp(&d2)
+        })
+        .unwrap_or((1024, 1024));
+
+    if src_w == bucket_w
+        && src_h == bucket_h
+        && detect_image_ext(bytes) == Some("png")
+        && ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png)
+            .into_dimensions()
+            .is_ok()
+    {
+        return Ok(bytes.to_vec());
+    }
+
+    let resized = if src_w == bucket_w && src_h == bucket_h {
+        img.to_rgba8()
+    } else {
+        let scale =
+            (f64::from(bucket_w) / f64::from(src_w)).max(f64::from(bucket_h) / f64::from(src_h));
+        let scaled_w = ((f64::from(src_w) * scale + 0.5).floor() as u32).max(bucket_w);
+        let scaled_h = ((f64::from(src_h) * scale + 0.5).floor() as u32).max(bucket_h);
+        let left = (scaled_w - bucket_w) / 2;
+        let top = (scaled_h - bucket_h) / 2;
+        let crop_left = f64::from(left) * f64::from(src_w) / f64::from(scaled_w);
+        let crop_top = f64::from(top) * f64::from(src_h) / f64::from(scaled_h);
+        let crop_w = f64::from(bucket_w) * f64::from(src_w) / f64::from(scaled_w);
+        let crop_h = f64::from(bucket_h) * f64::from(src_h) / f64::from(scaled_h);
+        resize_rgba_crop_fast(
+            &img.to_rgba8(),
+            CropBox {
+                left: crop_left,
+                top: crop_top,
+                width: crop_w,
+                height: crop_h,
+            },
+            bucket_w,
+            bucket_h,
+            ResizeQuality::High,
+        )?
+    };
+
+    let mut out = Cursor::new(Vec::new());
+    if img.color().has_alpha() {
+        DynamicImage::ImageRgba8(resized)
+            .write_to(&mut out, ImageFormat::Png)
+            .map_err(|err| UibeniError::Codec(format!("failed to encode V5 reference PNG: {err}")))?;
+    } else {
+        DynamicImage::ImageRgba8(resized)
+            .to_rgb8()
+            .write_to(&mut out, ImageFormat::Png)
+            .map_err(|err| UibeniError::Codec(format!("failed to encode V5 reference PNG: {err}")))?;
+    }
+    Ok(out.into_inner())
+}
+
+pub fn normalize_nai_reference_canvas_for_model(model: &str, bytes: &[u8]) -> Result<Vec<u8>> {
+    if novelai_is_v5_precise_reference_model(model) {
+        normalize_nai_v5_reference_canvas(bytes)
+    } else {
+        normalize_nai_reference_canvas(bytes)
+    }
+}
+
+pub fn uses_v5_reference_multipart(payload: &Value) -> bool {
+    let model = payload.get("model").and_then(Value::as_str).unwrap_or("");
+    novelai_is_v5_precise_reference_model(model)
+        && payload
+            .get("parameters")
+            .and_then(|p| p.get("director_reference_images"))
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty())
+}
+
+fn hmac_sha256_hex(key: &[u8; 32], message: &[u8]) -> String {
+    let mut ipad = [0x36u8; 64];
+    let mut opad = [0x5cu8; 64];
+    for i in 0..32 {
+        ipad[i] ^= key[i];
+        opad[i] ^= key[i];
+    }
+    let mut inner = Sha256::new();
+    inner.update(ipad);
+    inner.update(message);
+    let inner_digest = inner.finalize();
+
+    let mut outer = Sha256::new();
+    outer.update(opad);
+    outer.update(inner_digest);
+    let digest = outer.finalize();
+
+    let mut hex = String::with_capacity(64);
+    for byte in digest {
+        use std::fmt::Write;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
+pub fn build_v5_reference_multipart_body(
+    payload: &Value,
+    cache_key: &[u8; 32],
+) -> Result<(String, Vec<u8>)> {
+    let mut req = payload.clone();
+    let params = req
+        .get_mut("parameters")
+        .and_then(Value::as_object_mut)
+        .ok_or_else(|| UibeniError::Codec("NovelAI request missing parameters object".to_string()))?;
+    let refs_val = params
+        .remove("director_reference_images")
+        .ok_or_else(|| UibeniError::Codec("missing director_reference_images".to_string()))?;
+    let refs = refs_val
+        .as_array()
+        .ok_or_else(|| UibeniError::Codec("director_reference_images must be an array".to_string()))?;
+
+    let mut parts: Vec<(String, Vec<u8>, &'static str)> = Vec::with_capacity(refs.len() + 2);
+
+    if let Some(img_b64) = params.get("image").and_then(Value::as_str).map(String::from) {
+        let img_bytes = B64
+            .decode(img_b64.as_bytes())
+            .map_err(|err| UibeniError::Codec(format!("invalid img2img base64: {err}")))?;
+        let key_hex = hmac_sha256_hex(cache_key, img_b64.as_bytes());
+        params.insert("image_cache_secret_key".into(), json!(key_hex));
+        params.insert("image".into(), json!("image"));
+        parts.push(("image".to_string(), img_bytes, "image/png"));
+    }
+
+    let mut cached = Vec::with_capacity(refs.len());
+    for (idx, val) in refs.iter().enumerate() {
+        let encoded = val.as_str().ok_or_else(|| {
+            UibeniError::Codec(format!("director_reference_images[{idx}] must be a string"))
+        })?;
+        let png_bytes = B64.decode(encoded.as_bytes()).map_err(|err| {
+            UibeniError::Codec(format!("invalid reference[{idx}] base64: {err}"))
+        })?;
+        let part_name = format!("director_ref_{idx}");
+        let key_hex = hmac_sha256_hex(cache_key, encoded.as_bytes());
+        cached.push(json!({
+            "cache_secret_key": key_hex,
+            "data": part_name,
+        }));
+        parts.push((part_name, png_bytes, "image/png"));
+    }
+    params.insert("director_reference_images_cached".into(), json!(cached));
+
+    let req_bytes = serde_json::to_vec(&req)?;
+    parts.push(("request".to_string(), req_bytes, "application/json"));
+
+    let boundary = format!("----uibeni-nai-{}", Uuid::new_v4().simple());
+    let mut body = Vec::new();
+    for (name, data, content_type) in parts {
+        body.extend_from_slice(format!("--{boundary}\r\n").as_bytes());
+        body.extend_from_slice(
+            format!("Content-Disposition: form-data; name=\"{name}\"; filename=\"blob\"\r\n")
+                .as_bytes(),
+        );
+        body.extend_from_slice(format!("Content-Type: {content_type}\r\n\r\n").as_bytes());
+        body.extend_from_slice(&data);
+        body.extend_from_slice(b"\r\n");
+    }
+    body.extend_from_slice(format!("--{boundary}--\r\n").as_bytes());
+    Ok((boundary, body))
+}
+
 pub fn encode_image_as_png(bytes: &[u8]) -> Result<Vec<u8>> {
     if detect_image_ext(bytes) == Some("png")
         && ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png)
@@ -433,6 +667,7 @@ pub fn build_novelai_request<B: AsRef<[u8]>>(
     };
 
     if !normalized_reference_pngs.is_empty() {
+        let is_v5_ref = novelai_is_v5_precise_reference_model(&spec.model);
         let images_b64: Vec<String> = normalized_reference_pngs
             .iter()
             .map(|b| B64.encode(b))
@@ -455,7 +690,7 @@ pub fn build_novelai_request<B: AsRef<[u8]>>(
             .references
             .iter()
             .take(normalized_reference_pngs.len())
-            .map(|r| r.information_extracted)
+            .map(|r| if is_v5_ref { 1.0 } else { r.information_extracted })
             .collect();
         let strengths: Vec<f64> = spec
             .references
@@ -467,7 +702,7 @@ pub fn build_novelai_request<B: AsRef<[u8]>>(
             .references
             .iter()
             .take(normalized_reference_pngs.len())
-            .map(|r| r.secondary_strength)
+            .map(|r| if is_v5_ref { 0.0 } else { r.secondary_strength })
             .collect();
 
         params.insert("director_reference_images".into(), json!(images_b64));
@@ -601,6 +836,83 @@ mod tests {
         let png = make_png(32, 32);
         let passthrough = encode_image_as_png(&png).unwrap();
         assert_eq!(passthrough, png);
+    }
+
+    #[test]
+    fn normalizes_v5_reference_images_to_buckets_with_center_crop_and_alpha() {
+        for ((w, h), expected) in [
+            ((32, 64), (704, 1408)),
+            ((64, 32), (1408, 704)),
+            ((48, 48), (1024, 1024)),
+            ((64, 1), (4096, 256)),
+        ] {
+            let rgba = image::RgbaImage::from_pixel(w, h, Rgba([255, 0, 0, 64]));
+            let mut raw = Cursor::new(Vec::new());
+            DynamicImage::ImageRgba8(rgba)
+                .write_to(&mut raw, ImageFormat::Png)
+                .unwrap();
+            let normalized = normalize_nai_v5_reference_canvas(&raw.into_inner()).unwrap();
+            let decoded = image::load_from_memory(&normalized).unwrap();
+            assert_eq!(decoded.dimensions(), expected);
+            assert!(decoded.color().has_alpha());
+            assert_eq!(decoded.to_rgba8().get_pixel(0, 0).0, [255, 0, 0, 64]);
+        }
+
+        let mut strip = image::RgbImage::from_pixel(64, 1, Rgb([255, 0, 0]));
+        for x in 20..44 {
+            strip.put_pixel(x, 0, Rgb([0, 0, 255]));
+        }
+        let mut strip_raw = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(strip)
+            .write_to(&mut strip_raw, ImageFormat::Png)
+            .unwrap();
+        let cropped = normalize_nai_v5_reference_canvas(&strip_raw.into_inner()).unwrap();
+        let decoded = image::load_from_memory(&cropped).unwrap();
+        assert_eq!(decoded.dimensions(), (4096, 256));
+        let rgb = decoded.to_rgb8();
+        assert_eq!(rgb.get_pixel(0, 0).0, [0, 0, 255]);
+        assert_eq!(rgb.get_pixel(4095, 0).0, [0, 0, 255]);
+    }
+
+    #[test]
+    fn hmac_sha256_matches_known_vector_and_builds_v5_multipart() {
+        let key = [0x0bu8; 32];
+        let digest = hmac_sha256_hex(&key, b"Hi There");
+        assert_eq!(
+            digest,
+            "198a607eb44bfbc69903a0f1cf2bbdc5ba0aa3f3d9ae3c1c7a3b1696a0b68cf7"
+        );
+
+        let ref_png = make_png(16, 16);
+        let ref_b64 = B64.encode(&ref_png);
+        let img_png = make_png(8, 8);
+        let img_b64 = B64.encode(&img_png);
+        let payload = json!({
+            "input": "1girl",
+            "model": "nai-diffusion-5-full",
+            "action": "img2img",
+            "parameters": {
+                "image": img_b64,
+                "director_reference_images": [ref_b64],
+                "director_reference_descriptions": [{
+                    "caption": { "base_caption": "costume", "char_captions": [] },
+                    "legacy_uc": false
+                }],
+                "director_reference_strength_values": [2.0],
+                "director_reference_secondary_strength_values": [0.0],
+                "director_reference_information_extracted": [1.0]
+            }
+        });
+        assert!(uses_v5_reference_multipart(&payload));
+        let (boundary, body) = build_v5_reference_multipart_body(&payload, &key).unwrap();
+        let body_lossy = String::from_utf8_lossy(&body);
+        assert!(body_lossy.contains(&format!("--{boundary}\r\n")));
+        assert!(body_lossy.contains("name=\"image\"; filename=\"blob\""));
+        assert!(body_lossy.contains("name=\"director_ref_0\"; filename=\"blob\""));
+        assert!(body_lossy.contains("name=\"request\"; filename=\"blob\""));
+        assert!(body_lossy.contains("\"director_reference_images_cached\""));
+        assert!(body_lossy.contains("\"image_cache_secret_key\""));
+        assert!(!body_lossy.contains("\"director_reference_images\":"));
     }
 
     #[test]

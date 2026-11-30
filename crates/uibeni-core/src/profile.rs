@@ -23,8 +23,10 @@ pub const NOVELAI_SAMPLERS: &[&str] = &[
 // https://docs.novelai.net/en/subscription (2026-11-20): Opus free tier caps at 28 steps and 1024x1024 area.
 pub const NOVELAI_FREE_MAX_STEPS: u32 = 28;
 pub const NOVELAI_FREE_MAX_PIXELS: u64 = 1024 * 1024;
-// https://docs.novelai.net/en/image/precisereference (2026-11-20): Precise Reference is V4.5-only (+5 Anlas/ref).
+// https://docs.novelai.net/en/image/precisereference (2026-11-30): Precise Reference supports V4.5 (Full/Curated) and V5 (Full/Curated; +5 Anlas/ref, V5 strength 0..=5).
 pub const NOVELAI_REFERENCE_ANLAS: u32 = 5;
+pub const NOVELAI_V45_MAX_REF_STRENGTH: f64 = 1.0;
+pub const NOVELAI_V5_MAX_REF_STRENGTH: f64 = 5.0;
 pub const NOVELAI_MAX_CHARACTERS: usize = 6;
 pub const NOVELAI_DEFAULT_JITTER_MIN_MS: u64 = 1500;
 pub const NOVELAI_DEFAULT_JITTER_MAX_MS: u64 = 3500;
@@ -78,6 +80,8 @@ pub struct NovelAiReferenceSpec {
     pub information_extracted: f64,
     #[serde(default = "default_ref_description")]
     pub description: String,
+    #[serde(default)]
+    pub prefer_same_outfit: Option<bool>,
     #[serde(default)]
     pub optional: Option<bool>,
 }
@@ -304,8 +308,60 @@ pub struct ResolvedComfyUiSpec {
     pub bindings: Vec<ResolvedComfyBinding>,
 }
 
+pub fn novelai_is_v5_precise_reference_model(model: &str) -> bool {
+    matches!(model, "nai-diffusion-5-full" | "nai-diffusion-5-curated")
+}
+
 pub fn novelai_supports_precise_reference(model: &str) -> bool {
-    model.starts_with("nai-diffusion-4-5")
+    model.starts_with("nai-diffusion-4-5") || novelai_is_v5_precise_reference_model(model)
+}
+
+pub fn resolve_novelai_reference_caption(
+    model: &str,
+    raw_description: &str,
+    prefer_same_outfit: Option<bool>,
+) -> Result<String> {
+    let trimmed = raw_description.trim();
+    if trimmed.is_empty() {
+        return Err(UibeniError::Profile(
+            "reference description cannot be empty".to_string(),
+        ));
+    }
+    if novelai_is_v5_precise_reference_model(model) {
+        let mapped = match trimmed {
+            "outfit" | "costume" => "costume",
+            "character" => {
+                if prefer_same_outfit == Some(true) {
+                    "character_mainoutfit"
+                } else {
+                    "character"
+                }
+            }
+            "character&style" => {
+                if prefer_same_outfit == Some(false) {
+                    "character&style_anyoutfit"
+                } else {
+                    "character&style"
+                }
+            }
+            other => other,
+        };
+        return Ok(mapped.to_string());
+    }
+    if matches!(
+        trimmed,
+        "outfit" | "costume" | "character_mainoutfit" | "character&style_anyoutfit"
+    ) {
+        return Err(UibeniError::Profile(format!(
+            "V5 Precise Reference type '{trimmed}' requires NovelAI V5 Full or Curated, got '{model}'"
+        )));
+    }
+    if prefer_same_outfit.is_some() {
+        return Err(UibeniError::Profile(format!(
+            "prefer_same_outfit requires NovelAI V5 Full or Curated, got '{model}'"
+        )));
+    }
+    Ok(trimmed.to_string())
 }
 
 pub fn resolve_slot_profile_path(
@@ -520,10 +576,15 @@ pub fn validate_profile_structure(profile: &RenderProfile) -> Result<()> {
                     "NovelAI supports at most {NOVELAI_MAX_CHARACTERS} character prompts"
                 )));
             }
+            let max_ref_strength = if novelai_is_v5_precise_reference_model(&nai.model) {
+                NOVELAI_V5_MAX_REF_STRENGTH
+            } else {
+                NOVELAI_V45_MAX_REF_STRENGTH
+            };
             for r in &nai.reference_images {
-                if !r.strength.is_finite() || !(0.0..=1.0).contains(&r.strength) {
+                if !r.strength.is_finite() || !(0.0..=max_ref_strength).contains(&r.strength) {
                     return Err(UibeniError::Profile(format!(
-                        "reference strength must be 0.0..=1.0, got {}",
+                        "reference strength must be 0.0..={max_ref_strength:.1}, got {}",
                         r.strength
                     )));
                 }
@@ -543,6 +604,11 @@ pub fn validate_profile_structure(profile: &RenderProfile) -> Result<()> {
                         r.information_extracted
                     )));
                 }
+                resolve_novelai_reference_caption(
+                    &nai.model,
+                    &r.description,
+                    r.prefer_same_outfit,
+                )?;
             }
             if let Some(i2i) = &nai.img2img {
                 if !i2i.strength.is_finite() || !(0.01..=0.99).contains(&i2i.strength) {
@@ -1181,7 +1247,7 @@ pub fn estimate_novelai_anlas(
 ) -> Result<u32> {
     if active_references > 0 && !novelai_supports_precise_reference(model) {
         return Err(UibeniError::Profile(format!(
-            "Precise Reference (director_reference_images) is only supported on NovelAI V4.5 models, got '{model}'"
+            "Precise Reference (director_reference_images) requires NovelAI V4.5 (Full/Curated) or V5 (Full/Curated), got '{model}'"
         )));
     }
     let pixels = u64::from(width) * u64::from(height);
@@ -1234,12 +1300,22 @@ pub fn resolve_novelai_spec(
         if matches!(&parsed, ImageBindingRef::WinnerSlot(target) if target == &slot.id) {
             continue;
         }
+        let is_v5_ref = novelai_is_v5_precise_reference_model(&nai.model);
+        let caption = resolve_novelai_reference_caption(
+            &nai.model,
+            &spec.description,
+            spec.prefer_same_outfit,
+        )?;
         references.push(ResolvedNovelAiRef {
             source: parsed,
             strength: spec.strength,
-            secondary_strength: spec.secondary_strength,
-            information_extracted: spec.information_extracted,
-            description: spec.description.clone(),
+            secondary_strength: if is_v5_ref { 0.0 } else { spec.secondary_strength },
+            information_extracted: if is_v5_ref {
+                1.0
+            } else {
+                spec.information_extracted
+            },
+            description: caption,
         });
     }
 
@@ -1716,7 +1792,7 @@ reference_images:
         assert_eq!(estimate_slot_anlas(&v45, anchor_slot).unwrap(), 0);
         assert_eq!(estimate_slot_anlas(&v45, derived_slot).unwrap(), 5);
 
-        let v5_bad_yaml = r#"
+        let v5_ref_yaml = r#"
 backend: novelai
 model: nai-diffusion-5-full
 width: 832
@@ -1725,10 +1801,74 @@ steps: 28
 base_caption: "1girl, {{emotion_tags}}"
 reference_images:
   - source: "{{anchor}}"
+    strength: 2.5
+    secondary_strength: 0.4
+    description: character
+    prefer_same_outfit: true
+  - source: "{{anchor}}"
+    strength: 1.0
+    description: outfit
+  - source: "{{anchor}}"
+    strength: 1.5
+    description: "character&style"
+    prefer_same_outfit: false
 "#;
-        let v5_bad = parse_profile_str(v5_bad_yaml).unwrap();
-        assert_eq!(estimate_slot_anlas(&v5_bad, anchor_slot).unwrap(), 0);
-        assert!(estimate_slot_anlas(&v5_bad, derived_slot).is_err());
+        let v5_ref = parse_profile_str(v5_ref_yaml).unwrap();
+        assert_eq!(estimate_slot_anlas(&v5_ref, anchor_slot).unwrap(), 0);
+        assert_eq!(estimate_slot_anlas(&v5_ref, derived_slot).unwrap(), 15);
+        let RenderProfile::Novelai(v5_prof) = &v5_ref else {
+            panic!("expected novelai profile");
+        };
+        let resolved_v5 = resolve_novelai_spec(v5_prof, derived_slot).unwrap();
+        assert_eq!(resolved_v5.references.len(), 3);
+        assert_eq!(resolved_v5.references[0].description, "character_mainoutfit");
+        assert_eq!(resolved_v5.references[0].strength, 2.5);
+        assert_eq!(resolved_v5.references[0].secondary_strength, 0.0);
+        assert_eq!(resolved_v5.references[1].description, "costume");
+        assert_eq!(
+            resolved_v5.references[2].description,
+            "character&style_anyoutfit"
+        );
+
+        let v5_medium_yaml = r#"
+backend: novelai
+model: nai-diffusion-5-full-medium-effort
+width: 832
+height: 1216
+steps: 14
+base_caption: "1girl, {{emotion_tags}}"
+reference_images:
+  - source: "{{anchor}}"
+"#;
+        let v5_medium = parse_profile_str(v5_medium_yaml).unwrap();
+        assert_eq!(estimate_slot_anlas(&v5_medium, anchor_slot).unwrap(), 0);
+        assert!(estimate_slot_anlas(&v5_medium, derived_slot).is_err());
+
+        let v45_outfit_yaml = r#"
+backend: novelai
+model: nai-diffusion-4-5-full
+width: 832
+height: 1216
+steps: 28
+base_caption: "1girl"
+reference_images:
+  - source: "@image(refs/a.png)"
+    description: outfit
+"#;
+        assert!(parse_profile_str(v45_outfit_yaml).is_err());
+
+        let v45_high_strength_yaml = r#"
+backend: novelai
+model: nai-diffusion-4-5-full
+width: 832
+height: 1216
+steps: 28
+base_caption: "1girl"
+reference_images:
+  - source: "@image(refs/a.png)"
+    strength: 2.0
+"#;
+        assert!(parse_profile_str(v45_high_strength_yaml).is_err());
 
         let paid_steps_yaml = r#"
 backend: novelai

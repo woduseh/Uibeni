@@ -1468,3 +1468,167 @@ fn seed_params_override_provenance_unreject_and_per_class_preflight() {
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
 }
+
+#[test]
+fn novelai_v5_precise_reference_sends_multipart_and_bucketed_png() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", server.server_addr());
+    let captured_ct: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let captured_body: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let ct_bg = Arc::clone(&captured_ct);
+    let body_bg = Arc::clone(&captured_body);
+    let stop_bg = Arc::clone(&stop);
+    let out_zip = zip_single_png(&make_png_bytes(64, 64, [90, 140, 210, 255]));
+
+    let handle = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            let Ok(Some(mut req)) = server.recv_timeout(std::time::Duration::from_millis(50))
+            else {
+                continue;
+            };
+            let ct = req
+                .headers()
+                .iter()
+                .find(|h| h.field.equiv("Content-Type"))
+                .map(|h| h.value.as_str().to_string());
+            let mut bytes = Vec::new();
+            let _ = req.as_reader().read_to_end(&mut bytes);
+            *ct_bg.lock().unwrap() = ct;
+            *body_bg.lock().unwrap() = Some(bytes);
+            let _ = req.respond(Response::from_data(out_zip.clone()));
+        }
+    });
+
+    let tmp = tempdir().unwrap();
+    let ws = tmp.path();
+    fs::create_dir_all(ws.join("profiles")).unwrap();
+    fs::create_dir_all(ws.join("refs")).unwrap();
+    fs::write(
+        ws.join("refs/outfit.png"),
+        make_png_bytes(32, 64, [200, 80, 120, 128]),
+    )
+    .unwrap();
+    fs::write(
+        ws.join("profiles/nai-v5-ref.yaml"),
+        r#"backend: novelai
+model: nai-diffusion-5-full
+width: 832
+height: 1216
+steps: 28
+jitter_min_ms: 0
+jitter_max_ms: 0
+base_caption: "1girl, solo"
+reference_images:
+  - source: "@image(refs/outfit.png)"
+    strength: 2.0
+    secondary_strength: 0.5
+    description: outfit
+"#,
+    )
+    .unwrap();
+    fs::write(
+        ws.join("uibeni.yaml"),
+        r#"version: 1
+name: v5-ref-test
+default_profile: profiles/nai-v5-ref.yaml
+rules:
+  - id_template: "Hero_default"
+"#,
+    )
+    .unwrap();
+
+    let runtime = RuntimeConfig::for_tests(
+        base_url,
+        Some("pst-fake".into()),
+        "http://127.0.0.1:1".into(),
+    );
+    let res = handle_batch(
+        &BatchRequest {
+            workspace_dir: ws.to_string_lossy().to_string(),
+            action: "enqueue".into(),
+            slot_ids: Some(vec!["Hero_default".into()]),
+            samples_per_slot: Some(1),
+            max_anlas: Some(5),
+            ..Default::default()
+        },
+        &runtime,
+        &fast_worker_launcher(),
+    )
+    .unwrap();
+    assert_eq!(res["estimated_anlas"], json!(5));
+
+    let ct = captured_ct
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("content-type captured");
+    assert!(ct.starts_with("multipart/form-data; boundary="), "got {ct}");
+    let boundary = ct
+        .strip_prefix("multipart/form-data; boundary=")
+        .unwrap()
+        .to_string();
+    let raw = captured_body.lock().unwrap().clone().expect("body captured");
+    let delimiter = format!("--{boundary}").into_bytes();
+    let mut request_json: Option<Value> = None;
+    let mut ref_png_bytes: Option<Vec<u8>> = None;
+
+    let mut pos = 0usize;
+    while let Some(rel) = raw[pos..]
+        .windows(delimiter.len())
+        .position(|w| w == delimiter.as_slice())
+    {
+        let start = pos + rel + delimiter.len();
+        if raw.get(start..start + 2) == Some(b"--") {
+            break;
+        }
+        let part_start = if raw.get(start..start + 2) == Some(b"\r\n") {
+            start + 2
+        } else {
+            start
+        };
+        let next_rel = raw[part_start..]
+            .windows(delimiter.len())
+            .position(|w| w == delimiter.as_slice())
+            .expect("closing boundary");
+        let part = &raw[part_start..part_start + next_rel];
+        let part = part.strip_suffix(b"\r\n").unwrap_or(part);
+        let hdr_end = part.windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+        let headers = std::str::from_utf8(&part[..hdr_end]).unwrap();
+        let payload = &part[hdr_end + 4..];
+        if headers.contains("name=\"request\"") {
+            request_json = Some(serde_json::from_slice(payload).unwrap());
+        } else if headers.contains("name=\"director_ref_0\"") {
+            ref_png_bytes = Some(payload.to_vec());
+        }
+        pos = part_start + next_rel;
+    }
+
+    let req_json = request_json.expect("request part");
+    assert_eq!(req_json["model"], json!("nai-diffusion-5-full"));
+    assert!(req_json["parameters"].get("director_reference_images").is_none());
+    assert_eq!(
+        req_json["parameters"]["director_reference_images_cached"][0]["data"],
+        json!("director_ref_0")
+    );
+    assert_eq!(
+        req_json["parameters"]["director_reference_descriptions"][0]["caption"]["base_caption"],
+        json!("costume")
+    );
+    assert_eq!(
+        req_json["parameters"]["director_reference_strength_values"],
+        json!([2.0])
+    );
+    assert_eq!(
+        req_json["parameters"]["director_reference_secondary_strength_values"],
+        json!([0.0])
+    );
+
+    let ref_img = image::load_from_memory(&ref_png_bytes.expect("director_ref_0 part")).unwrap();
+    assert_eq!(ref_img.dimensions(), (704, 1408));
+    assert!(ref_img.color().has_alpha());
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
