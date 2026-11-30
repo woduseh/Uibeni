@@ -2,7 +2,8 @@ use crate::{
     error::{Result, UibeniError},
     imgops::{resize_rgba_crop_fast, resize_rgba_fast, CropBox, ResizeQuality},
     profile::{
-        novelai_is_v5_precise_reference_model, ResolvedNovelAiCharacter, ResolvedNovelAiSpec,
+        novelai_effective_model, novelai_is_medium_effort, novelai_is_v5_precise_reference_model,
+        novelai_variety_sigma, ResolvedNovelAiCharacter, ResolvedNovelAiSpec,
     },
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
@@ -341,16 +342,26 @@ fn build_char_captions(
     model: &str,
     characters: &[ResolvedNovelAiCharacter],
     is_negative: bool,
+    use_coords: bool,
+    clear_text: bool,
 ) -> Vec<Value> {
     characters
         .iter()
         .map(|ch| {
             let (x, y) = match &ch.position {
                 Some(pos) => (snap_center(model, pos.x), snap_center(model, pos.y)),
+                None if use_coords => (0.0, 0.0),
                 None => (0.5, 0.5),
             };
+            let caption = if clear_text {
+                ""
+            } else if is_negative {
+                ch.negative_prompt.as_str()
+            } else {
+                ch.prompt.as_str()
+            };
             json!({
-                "char_caption": if is_negative { &ch.negative_prompt } else { &ch.prompt },
+                "char_caption": caption,
                 "centers": [{ "x": x, "y": y }],
             })
         })
@@ -613,33 +624,44 @@ pub fn build_novelai_request<B: AsRef<[u8]>>(
     normalized_reference_pngs: &[B],
     img2img_png: Option<&[u8]>,
 ) -> Value {
-    let use_coords = !spec.characters.is_empty()
-        && spec.characters.iter().all(|c| c.position.is_some());
+    let medium_effort = novelai_is_medium_effort(&spec.model, spec.effort.as_deref());
+    let effective_model = novelai_effective_model(&spec.model, spec.effort.as_deref());
+    let is_v5_ref = novelai_is_v5_precise_reference_model(&effective_model);
+    let use_coords =
+        !spec.characters.is_empty() && spec.characters.iter().any(|c| c.position.is_some());
     let mut params = serde_json::Map::new();
-    params.insert("params_version".into(), json!(3));
+    params.insert("params_version".into(), json!(if medium_effort { 4 } else { 3 }));
     params.insert("width".into(), json!(spec.width));
     params.insert("height".into(), json!(spec.height));
     params.insert("scale".into(), json!(spec.scale));
-    params.insert("sampler".into(), json!(spec.sampler));
-    params.insert("steps".into(), json!(spec.steps));
+    params.insert(
+        "sampler".into(),
+        json!(if medium_effort {
+            "k_euler_ancestral"
+        } else {
+            spec.sampler.as_str()
+        }),
+    );
+    params.insert("steps".into(), json!(if medium_effort { 14 } else { spec.steps }));
     params.insert("seed".into(), json!(seed));
+    params.insert("extra_noise_seed".into(), json!(seed));
     params.insert("n_samples".into(), json!(1));
-    params.insert("ucPreset".into(), json!(0));
-    params.insert("qualityToggle".into(), json!(true));
     params.insert("noise_schedule".into(), json!(spec.noise_schedule));
-    params.insert("cfg_rescale".into(), json!(spec.cfg_rescale));
     params.insert("dynamic_thresholding".into(), json!(false));
     params.insert("legacy".into(), json!(false));
     params.insert("add_original_image".into(), json!(false));
     params.insert("prefer_brownian".into(), json!(true));
     params.insert("deliberate_euler_ancestral_bug".into(), json!(false));
-    params.insert("negative_prompt".into(), json!(spec.negative_prompt));
+    params.insert(
+        "negative_prompt".into(),
+        json!(if medium_effort { "" } else { spec.negative_prompt.as_str() }),
+    );
     params.insert(
         "v4_prompt".into(),
         json!({
             "caption": {
                 "base_caption": spec.base_caption,
-                "char_captions": build_char_captions(&spec.model, &spec.characters, false),
+                "char_captions": build_char_captions(&effective_model, &spec.characters, false, use_coords, false),
             },
             "use_coords": use_coords,
             "use_order": true,
@@ -649,25 +671,45 @@ pub fn build_novelai_request<B: AsRef<[u8]>>(
         "v4_negative_prompt".into(),
         json!({
             "caption": {
-                "base_caption": spec.negative_prompt,
-                "char_captions": build_char_captions(&spec.model, &spec.characters, true),
+                "base_caption": if medium_effort { "" } else { spec.negative_prompt.as_str() },
+                "char_captions": build_char_captions(&effective_model, &spec.characters, true, use_coords, medium_effort),
             },
             "legacy_uc": false,
         }),
     );
 
+    if medium_effort {
+        params.insert("ucPreset".into(), json!(0));
+        params.insert("ucPresetId".into(), json!("heavy"));
+        params.insert("qualityPresetId".into(), json!("standard"));
+        params.insert("tag_hint_qt".into(), json!(1));
+        params.insert("tag_hint_uc_preset".into(), json!(2));
+        params.insert("normalize_reference_strength_multiple".into(), json!(true));
+        params.insert("straight_alpha".into(), json!(true));
+        params.insert("image_format".into(), json!("png"));
+        params.insert("inpaintImg2ImgStrength".into(), json!(1));
+    } else {
+        params.insert("ucPreset".into(), json!(spec.uc_preset));
+        params.insert("qualityToggle".into(), json!(spec.quality_toggle));
+        params.insert("cfg_rescale".into(), json!(spec.cfg_rescale));
+        if spec.variety_plus && !(!normalized_reference_pngs.is_empty() && !is_v5_ref) {
+            params.insert(
+                "skip_cfg_above_sigma".into(),
+                json!(novelai_variety_sigma(spec.width, spec.height)),
+            );
+        }
+    }
+
     let action = if let (Some(i2i_spec), Some(png_bytes)) = (&spec.img2img, img2img_png) {
         params.insert("image".into(), json!(B64.encode(png_bytes)));
         params.insert("strength".into(), json!(i2i_spec.strength));
         params.insert("noise".into(), json!(i2i_spec.noise));
-        params.insert("extra_noise_seed".into(), json!(seed));
         "img2img"
     } else {
         "generate"
     };
 
     if !normalized_reference_pngs.is_empty() {
-        let is_v5_ref = novelai_is_v5_precise_reference_model(&spec.model);
         let images_b64: Vec<String> = normalized_reference_pngs
             .iter()
             .map(|b| B64.encode(b))
@@ -720,7 +762,7 @@ pub fn build_novelai_request<B: AsRef<[u8]>>(
 
     json!({
         "input": spec.base_caption,
-        "model": spec.model,
+        "model": effective_model,
         "action": action,
         "parameters": Value::Object(params),
     })
@@ -946,6 +988,146 @@ mod tests {
                 percent: 12.5,
                 seconds_until_next_percent: 420
             })
+        );
+    }
+
+    #[test]
+    fn builds_v5_defaults_variety_plus_mixed_coords_and_medium_effort_requests() {
+        use crate::{
+            manifest::SlotRole,
+            planner::ResolvedSlot,
+            profile::{parse_profile_str, resolve_novelai_spec, RenderProfile},
+        };
+        use std::collections::BTreeMap;
+
+        let slot = ResolvedSlot {
+            id: "Test_Cut".into(),
+            role: SlotRole::Inline,
+            profile: None,
+            refine_profile: None,
+            output_rel_path: "assets/other/image/Test_Cut.webp".into(),
+            export_format: None,
+            max_dimension: None,
+            when_to_use: None,
+            axis_values: BTreeMap::new(),
+            vars: BTreeMap::new(),
+            depends_on: vec![],
+            depth: 0,
+            is_anchor: false,
+            selection: crate::manifest::SelectionState::Empty,
+            candidate_count: 0,
+            estimated_anlas: 0,
+        };
+
+        // 1. Minimal profile inherits V5 defaults
+        let RenderProfile::Novelai(minimal) = parse_profile_str(
+            r#"
+backend: novelai
+base_caption: "1girl, cafe"
+"#,
+        )
+        .unwrap() else {
+            panic!("expected novelai");
+        };
+        assert_eq!(minimal.model, "nai-diffusion-5-full");
+        assert!((minimal.scale - 5.2).abs() < 1e-6);
+        assert!((minimal.cfg_rescale - 0.3).abs() < 1e-6);
+        assert!(minimal.quality_toggle);
+        assert_eq!(minimal.uc_preset, 0);
+        assert!(!minimal.variety_plus);
+
+        // 2. High Effort V5 with Variety+, mixed fixed/auto coords, custom quality_toggle & uc_preset
+        let RenderProfile::Novelai(high) = parse_profile_str(
+            r#"
+backend: novelai
+width: 1024
+height: 1024
+cfg_rescale: 0.4
+quality_toggle: false
+uc_preset: 2
+variety_plus: true
+base_caption: "2girls, library"
+negative_prompt: "lowres"
+characters:
+  - prompt: "girl, mira"
+    negative_prompt: "blue hair"
+    position: { x: 0.32, y: 0.5 }
+  - prompt: "girl, ara"
+    negative_prompt: "silver hair"
+    position: auto
+"#,
+        )
+        .unwrap() else {
+            panic!("expected novelai");
+        };
+        let high_spec = resolve_novelai_spec(&high, &slot).unwrap();
+        let high_req = build_novelai_request::<&[u8]>(&high_spec, 42, &[], None);
+        assert_eq!(high_req["model"], json!("nai-diffusion-5-full"));
+        let hp = &high_req["parameters"];
+        assert_eq!(hp["params_version"], json!(3));
+        assert_eq!(hp["extra_noise_seed"], json!(42));
+        assert_eq!(hp["cfg_rescale"], json!(0.4));
+        assert_eq!(hp["qualityToggle"], json!(false));
+        assert_eq!(hp["ucPreset"], json!(2));
+        assert_eq!(hp["skip_cfg_above_sigma"], json!(59.04722600415217));
+        assert_eq!(hp["v4_prompt"]["use_coords"], json!(true));
+        assert_eq!(
+            hp["v4_prompt"]["caption"]["char_captions"][0]["centers"][0],
+            json!({ "x": 0.32, "y": 0.5 })
+        );
+        assert_eq!(
+            hp["v4_prompt"]["caption"]["char_captions"][1]["centers"][0],
+            json!({ "x": 0.0, "y": 0.0 })
+        );
+
+        // 3. Medium Effort V5 routes to nai-diffusion-5-full-medium with params_version 4 & 14 steps
+        let RenderProfile::Novelai(medium) = parse_profile_str(
+            r#"
+backend: novelai
+model: nai-diffusion-5-full
+effort: medium
+variety_plus: true
+base_caption: "1girl, park"
+negative_prompt: "lowres"
+characters:
+  - prompt: "girl, mira"
+    negative_prompt: "blurry"
+"#,
+        )
+        .unwrap() else {
+            panic!("expected novelai");
+        };
+        let med_spec = resolve_novelai_spec(&medium, &slot).unwrap();
+        let med_req = build_novelai_request::<&[u8]>(&med_spec, 99, &[], None);
+        assert_eq!(med_req["model"], json!("nai-diffusion-5-full-medium"));
+        let mp = &med_req["parameters"];
+        assert_eq!(mp["params_version"], json!(4));
+        assert_eq!(mp["steps"], json!(14));
+        assert_eq!(mp["sampler"], json!("k_euler_ancestral"));
+        assert_eq!(mp["ucPresetId"], json!("heavy"));
+        assert_eq!(mp["qualityPresetId"], json!("standard"));
+        assert_eq!(mp["negative_prompt"], json!(""));
+        assert_eq!(mp["v4_negative_prompt"]["caption"]["base_caption"], json!(""));
+        assert_eq!(
+            mp["v4_negative_prompt"]["caption"]["char_captions"][0]["char_caption"],
+            json!("")
+        );
+        assert!(mp.get("skip_cfg_above_sigma").is_none());
+        assert!(mp.get("cfg_rescale").is_none());
+
+        // 4. Rejects invalid uc_preset, medium effort on V4.5, and unknown position strings
+        assert!(parse_profile_str("backend: novelai\nbase_caption: x\nuc_preset: 3\n").is_err());
+        assert!(
+            parse_profile_str(
+                "backend: novelai\nmodel: nai-diffusion-4-5-full\neffort: medium\nbase_caption: x\n"
+            )
+            .is_err()
+        );
+        assert!(
+            parse_profile_str(
+                "backend: novelai\nbase_caption: x\ncharacters:\n  - prompt: girl\n    position: left\n"
+            )
+            .is_err()
         );
     }
 }
