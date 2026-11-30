@@ -19,6 +19,8 @@ pub struct StudioManifest {
     pub default_refine_profile: Option<String>,
     #[serde(default)]
     pub target: Option<ExportTarget>,
+    #[serde(default)]
+    pub characters: Vec<CharacterManifestSpec>,
     #[serde(default, deserialize_with = "deserialize_axes_map")]
     pub axes: BTreeMap<String, Vec<AxisItem>>,
     #[serde(default)]
@@ -213,6 +215,44 @@ pub struct SlotRule {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct OutfitManifestSpec {
+    pub id: String,
+    #[serde(default)]
+    pub label: Option<String>,
+    #[serde(default)]
+    pub prompt: Option<String>,
+    #[serde(default)]
+    pub head: Option<String>,
+    #[serde(default)]
+    pub outer: Option<String>,
+    #[serde(default)]
+    pub top: Option<String>,
+    #[serde(default)]
+    pub bottom: Option<String>,
+    #[serde(default)]
+    pub legs: Option<String>,
+    #[serde(default)]
+    pub feet: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CharacterManifestSpec {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub gender: Option<String>,
+    pub appearance: String,
+    #[serde(default)]
+    pub reference_image_id: Option<String>,
+    #[serde(default)]
+    pub outfits_axis: Option<String>,
+    #[serde(default)]
+    pub outfits: Vec<OutfitManifestSpec>,
+    #[serde(default)]
+    pub active_outfit: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CustomSlot {
     pub id: String,
     #[serde(default)]
@@ -298,6 +338,92 @@ pub fn validate_manifest(manifest: &StudioManifest) -> Result<()> {
     for custom in &manifest.slots {
         if let Some(fmt) = &custom.export_format {
             validate_export_format(fmt)?;
+        }
+    }
+    validate_characters(manifest)?;
+    Ok(())
+}
+
+fn is_valid_uimori_ref_image_id(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    if bytes.is_empty() || bytes.len() > 64 {
+        return false;
+    }
+    let first_ok = bytes[0].is_ascii_alphanumeric() || matches!(bytes[0], b'_' | b'-');
+    first_ok
+        && bytes[1..]
+            .iter()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'-' | b'.'))
+}
+
+fn validate_characters(manifest: &StudioManifest) -> Result<()> {
+    if manifest.characters.len() > 32 {
+        return Err(UibeniError::Manifest(format!(
+            "manifest supports at most 32 characters, got {}",
+            manifest.characters.len()
+        )));
+    }
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for ch in &manifest.characters {
+        validate_identifier(&ch.id)?;
+        if !seen_ids.insert(ch.id.as_str()) {
+            return Err(UibeniError::Manifest(format!(
+                "duplicate character id '{}'",
+                ch.id
+            )));
+        }
+        let name = ch.name.trim();
+        if name.is_empty() || name.chars().count() > 200 {
+            return Err(UibeniError::Manifest(format!(
+                "character '{}' name must be 1..=200 chars",
+                ch.id
+            )));
+        }
+        let appearance = ch.appearance.trim();
+        if appearance.is_empty() || appearance.chars().count() > 2000 {
+            return Err(UibeniError::Manifest(format!(
+                "character '{}' appearance must be 1..=2000 chars",
+                ch.id
+            )));
+        }
+        if let Some(ref gender) = ch.gender {
+            if !matches!(gender.trim(), "girl" | "boy" | "other") {
+                return Err(UibeniError::Manifest(format!(
+                    "character '{}' gender must be girl | boy | other, got '{gender}'",
+                    ch.id
+                )));
+            }
+        }
+        if let Some(ref ref_id) = ch.reference_image_id {
+            if !is_valid_uimori_ref_image_id(ref_id.trim()) {
+                return Err(UibeniError::Manifest(format!(
+                    "character '{}' has invalid reference_image_id '{ref_id}'",
+                    ch.id
+                )));
+            }
+        }
+        let mut outfit_ids = std::collections::BTreeSet::new();
+        if let Some(ref axis_name) = ch.outfits_axis {
+            let items = manifest.axes.get(axis_name).ok_or_else(|| {
+                UibeniError::Manifest(format!(
+                    "character '{}' outfits_axis references unknown axis '{axis_name}'",
+                    ch.id
+                ))
+            })?;
+            for item in items {
+                outfit_ids.insert(item.id.as_str());
+            }
+        }
+        for o in &ch.outfits {
+            validate_identifier(&o.id)?;
+            outfit_ids.insert(o.id.as_str());
+        }
+        if outfit_ids.len() > 16 {
+            return Err(UibeniError::Manifest(format!(
+                "character '{}' exceeds 16 outfits ({})",
+                ch.id,
+                outfit_ids.len()
+            )));
         }
     }
     Ok(())

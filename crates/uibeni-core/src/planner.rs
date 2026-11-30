@@ -1,8 +1,8 @@
 use crate::{
     error::{Result, UibeniError},
     manifest::{
-        validate_identifier, validate_manifest, AxisItem, AxisSelector, CustomSlot, ExportFormat,
-        SelectionState, SlotRole, SlotRule, StudioManifest,
+        validate_identifier, validate_manifest, AxisItem, AxisSelector, CharacterManifestSpec,
+        CustomSlot, ExportFormat, SelectionState, SlotRole, SlotRule, StudioManifest,
     },
     presets::select_visible_outfit,
 };
@@ -94,7 +94,7 @@ pub fn resolve_slot_plan(manifest: &StudioManifest) -> Result<SlotPlanSummary> {
             if is_combo_excluded(&combo, &rule.exclude_combos) {
                 continue;
             }
-            let slot_id = render_template(&rule.id_template, &combo)?;
+            let slot_id = render_template(&rule.id_template, &combo, &manifest.characters)?;
             validate_identifier(&slot_id)?;
             if slots_by_id.contains_key(&slot_id) {
                 return Err(UibeniError::DuplicateSlot(slot_id));
@@ -145,13 +145,14 @@ pub fn resolve_slot_plan(manifest: &StudioManifest) -> Result<SlotPlanSummary> {
                 &combo,
             )?;
             let when_to_use = if let Some(ref w_tpl) = rule.when_to_use_template {
-                let rendered = render_template(w_tpl, &combo)?;
+                let rendered = render_template(w_tpl, &combo, &manifest.characters)?;
                 let trimmed = rendered.trim();
                 (!trimmed.is_empty()).then(|| trimmed.to_string())
             } else {
                 infer_combo_when_to_use(&combo)
             };
-            let (vars, deps) = resolve_vars_and_deps(&slot_id, &raw_vars, Some(&combo))?;
+            let (vars, deps) =
+                resolve_vars_and_deps(&slot_id, &raw_vars, &combo, &manifest.characters)?;
 
             let axis_values: BTreeMap<String, String> = combo
                 .iter()
@@ -409,16 +410,14 @@ fn infer_combo_when_to_use(combo: &BTreeMap<String, &AxisItem>) -> Option<String
 fn resolve_vars_and_deps(
     slot_id: &str,
     raw_vars: &BTreeMap<String, String>,
-    combo: Option<&BTreeMap<String, &AxisItem>>,
+    combo: &BTreeMap<String, &AxisItem>,
+    characters: &[CharacterManifestSpec],
 ) -> Result<(BTreeMap<String, String>, Vec<String>)> {
     let mut vars = BTreeMap::new();
     let mut deps = BTreeSet::new();
 
     for (key, raw_template) in raw_vars {
-        let rendered = match combo {
-            Some(c) => render_template(raw_template, c)?,
-            None => raw_template.clone(),
-        };
+        let rendered = render_template(raw_template, combo, characters)?;
         let mut winners = extract_winner_refs(&rendered);
         let mut cleaned = rendered.clone();
 
@@ -453,7 +452,8 @@ fn expand_custom_slot(manifest: &StudioManifest, custom: &CustomSlot) -> Result<
         &slot_id,
         &empty_combo,
     )?;
-    let (vars, depends_on) = resolve_vars_and_deps(&slot_id, &custom.vars, None)?;
+    let (vars, depends_on) =
+        resolve_vars_and_deps(&slot_id, &custom.vars, &empty_combo, &manifest.characters)?;
     let when_to_use = custom
         .when_to_use
         .as_deref()
@@ -496,7 +496,7 @@ fn resolve_output_path(
     combo: &BTreeMap<String, &AxisItem>,
 ) -> Result<String> {
     if let Some(template) = output_template_override {
-        return render_template(template, combo);
+        return render_template(template, combo, &manifest.characters);
     }
     let default_fmt = ExportFormat::WebpLossy { quality: 88 };
     let format = export_format_override
@@ -520,7 +520,26 @@ fn resolve_output_path(
     }
 }
 
-fn render_placeholders(template: &str, combo: &BTreeMap<String, &AxisItem>) -> Result<String> {
+fn lookup_manifest_character_prop<'a>(
+    characters: &'a [CharacterManifestSpec],
+    field_expr: &str,
+) -> Option<&'a str> {
+    let (char_id, prop) = field_expr.split_once('.')?;
+    let ch = characters.iter().find(|c| c.id == char_id.trim())?;
+    match prop.trim() {
+        "id" => Some(ch.id.as_str()),
+        "name" => Some(ch.name.as_str()),
+        "appearance" => Some(ch.appearance.as_str()),
+        "gender" => ch.gender.as_deref(),
+        _ => None,
+    }
+}
+
+fn render_placeholders(
+    template: &str,
+    combo: &BTreeMap<String, &AxisItem>,
+    characters: &[CharacterManifestSpec],
+) -> Result<String> {
     let mut output = String::with_capacity(template.len());
     let mut rest = template;
 
@@ -543,6 +562,13 @@ fn render_placeholders(template: &str, combo: &BTreeMap<String, &AxisItem>) -> R
             )));
         };
         let Some(item) = combo.get(axis_name) else {
+            if matches!(axis_name, "char" | "character") {
+                if let Some(val) = lookup_manifest_character_prop(characters, field_name) {
+                    output.push_str(val);
+                    rest = &after_open[end + 2..];
+                    continue;
+                }
+            }
             if optional {
                 rest = &after_open[end + 2..];
                 continue;
@@ -573,8 +599,12 @@ fn render_placeholders(template: &str, combo: &BTreeMap<String, &AxisItem>) -> R
     Ok(output)
 }
 
-fn render_template(template: &str, combo: &BTreeMap<String, &AxisItem>) -> Result<String> {
-    let expanded = render_placeholders(template, combo)?;
+fn render_template(
+    template: &str,
+    combo: &BTreeMap<String, &AxisItem>,
+    characters: &[CharacterManifestSpec],
+) -> Result<String> {
+    let expanded = render_placeholders(template, combo, characters)?;
     render_visible_outfit_calls(&expanded, combo)
 }
 

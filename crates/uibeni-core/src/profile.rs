@@ -1190,10 +1190,18 @@ pub fn render_slot_template(template: &str, slot: &ResolvedSlot) -> Result<Strin
             )));
         };
         let key = after[..end].trim();
-        let replacement = if key == "slot.id" {
+        let (var_key, default_val) = match key.split_once('|') {
+            Some((k, d)) => (k.trim(), d.trim()),
+            None => (key, ""),
+        };
+        let replacement = if var_key == "slot.id" {
             slot.id.as_str()
         } else {
-            slot.vars.get(key).map(String::as_str).unwrap_or("")
+            slot.vars
+                .get(var_key)
+                .map(String::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(default_val)
         };
         output.push_str(replacement);
         rest = &after[end + 2..];
@@ -2471,5 +2479,18 @@ characters:
         let resolved_duo = resolve_novelai_spec(&nai, &duo_slot).unwrap();
         assert_eq!(resolved_duo.characters.len(), 2);
         assert!(resolved_duo.characters[1].prompt.contains("crimson hair"));
+
+        let fallback_tpl = "{{cast_tags | 1girl, solo}}, {{framing_tags | upper body}}";
+        let mut empty_slot = duo_slot.clone();
+        empty_slot.vars.clear();
+        assert_eq!(
+            render_slot_template(fallback_tpl, &empty_slot).unwrap(),
+            "1girl, solo, upper body"
+        );
+        empty_slot.vars.insert("cast_tags".into(), "2girls".into());
+        assert_eq!(
+            render_slot_template(fallback_tpl, &empty_slot).unwrap(),
+            "2girls, upper body"
+        );
     }
 }

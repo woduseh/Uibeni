@@ -96,7 +96,7 @@ noise_schedule: karras
 cfg_rescale: 0.0
 jitter_min_ms: 1500
 jitter_max_ms: 3000
-base_caption: "ultra complexity, year 2025, 0.8::yoneyama mai ::, 0.65::kadeart ::, 0.45::rhasta ::, 1.15::taut ultra-fine colored ink lineart, nuanced desaturated shadow tones, crisp rim lighting, satin and dewy specular highlights, rich layered anime coloring ::, 1girl, solo, {{framing_tags}}. {{scene_prose}}"
+base_caption: "ultra complexity, year 2025, 0.8::yoneyama mai ::, 0.65::kadeart ::, 0.45::rhasta ::, 1.15::taut ultra-fine colored ink lineart, nuanced desaturated shadow tones, crisp rim lighting, satin and dewy specular highlights, rich layered anime coloring ::, {{cast_tags | 1girl, solo}}, {{framing_tags}}. {{scene_prose}}"
 negative_prompt: "lowres, artistic error, worst quality, bad quality, jpeg artifacts, blurry, bad anatomy, bad hands, extra digits, fewer digits, extra arms, watermark, signature, text, logo, username, speech bubble, multiple views, comic panels, realistic, photorealistic, 3d, western comic, realistic nose shading, muddy grey skin, flat lighting, simple cel shading, {{scene_neg}}"
 characters:
   - prompt: "girl, 1.12::delicate anime face, lush upper eyelashes, minimal nose line, small dainty lips ::, {{char_tags}}. {{char_prose}}"
@@ -104,6 +104,12 @@ characters:
     position:
       x: 0.5
       y: 0.52
+  - prompt: "{{char2_prompt}}"
+    negative_prompt: "bad anatomy, bad hands, extra fingers, {{char2_neg}}"
+    optional: true
+    position:
+      x: 0.68
+      y: 0.54
 "#;
 
 const STARTER_NAI_V5_SPICY_PROFILE: &str = r#"backend: novelai
@@ -117,7 +123,7 @@ noise_schedule: karras
 cfg_rescale: 0.0
 jitter_min_ms: 1500
 jitter_max_ms: 3000
-base_caption: "ultra complexity, year 2025, 0.75::yoneyama mai ::, 0.7::kadeart ::, 0.5::rhasta ::, 1.16::luminous dewy skin, soft subsurface blush, delicate collarbone and supple body contours, translucent satin fabric highlights, intimate atmospheric rim lighting ::, {{cast_tags}}, {{framing_tags}}. {{scene_prose}}"
+base_caption: "ultra complexity, year 2025, 0.75::yoneyama mai ::, 0.7::kadeart ::, 0.5::rhasta ::, 1.16::luminous dewy skin, soft subsurface blush, delicate collarbone and supple body contours, translucent satin fabric highlights, intimate atmospheric rim lighting ::, {{cast_tags | 1girl, solo}}, {{framing_tags}}. {{scene_prose}}"
 negative_prompt: "lowres, artistic error, worst quality, bad quality, jpeg artifacts, blurry, bad anatomy, bad hands, extra digits, fewer digits, extra arms, watermark, signature, text, logo, username, speech bubble, multiple views, comic panels, realistic, photorealistic, 3d, western comic, harsh plastic skin, muddy grey skin, flat lighting, {{scene_neg}}"
 characters:
   - prompt: "girl, 1.12::delicate alluring anime face, lush dewy eyelashes, glossy lips, soft skin sheen ::, {{char_tags}}. {{char_prose}}"
@@ -957,10 +963,20 @@ pub fn init_workspace_with_options(
         scene: "Soft warm glow."
         char: "Deep blush across cheeks, averting gaze shyly, flustered expression.""#;
 
-    let v5_spicy_axes_yaml = r#"axes:
+    let v5_spicy_axes_yaml = r#"characters:
+  - id: heroine
+    name: "히로인"
+    gender: girl
+    appearance: "long dark hair, amber eyes"
+    outfits_axis: outfit
+    active_outfit: Daywear
+    reference_image_id: Char_Daywear_Default
+
+axes:
   outfit:
     - id: Daywear
       fields:
+        label: "일상복"
         top: "off-shoulder knit sweater, delicate choker"
         bottom: "pleated mini skirt"
         legs: "sheer black thighhighs"
@@ -968,6 +984,7 @@ pub fn init_workspace_with_options(
         scene: "Sunlit private studio apartment with warm wood tones and sheer curtains."
     - id: Boudoir
       fields:
+        label: "침실 슬립"
         top: "sheer black lace negligee camisole, thin straps"
         bottom: "matching lace shorts"
         legs: "bare legs"
@@ -1060,7 +1077,7 @@ pub fn init_workspace_with_options(
       cast_tags: "1girl, solo"
       framing_tags: "{{emotion.framing}}"
       scene_prose: "{{outfit.scene}}"
-      char_tags: "long dark hair, amber eyes, @visible_outfit(outfit, {{emotion.framing}}), {{emotion.tags}}"
+      char_tags: "{{char.heroine.appearance}}, @visible_outfit(outfit, {{emotion.framing}}), {{emotion.tags}}"
       char_prose: "{{emotion.pose_hint}}"
       emotion_neg: "{{emotion.neg}}"
 
@@ -1075,7 +1092,7 @@ pub fn init_workspace_with_options(
       cast_tags: "1girl, solo"
       framing_tags: "{{emotion.framing}}"
       scene_prose: "{{outfit.scene}}"
-      char_tags: "long dark hair, amber eyes, @visible_outfit(outfit, {{emotion.framing}}), {{emotion.tags}}"
+      char_tags: "{{char.heroine.appearance}}, @visible_outfit(outfit, {{emotion.framing}}), {{emotion.tags}}"
       char_prose: "{{emotion.pose_hint}}"
       emotion_neg: "{{emotion.neg}}"
 
@@ -1094,7 +1111,7 @@ slots:
       cast_tags: "1girl, solo"
       framing_tags: "pov, upper body, close-up, depth of field"
       scene_prose: "Dimly lit balcony overlooking city night lights, warm indoor glow reflecting on a wine glass."
-      char_tags: "long dark hair, amber eyes, off-shoulder black dress, bare shoulders, seductive smile, half-closed eyes, blush"
+      char_tags: "{{char.heroine.appearance}}, off-shoulder black dress, bare shoulders, seductive smile, half-closed eyes, blush"
       char_prose: "Swirling a glass of red wine while leaning against the balcony railing and gazing intently into the viewer's eyes."
 "#,
         ),

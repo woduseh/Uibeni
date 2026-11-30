@@ -14,7 +14,7 @@
   - `cache.rs` · `ts_bindings.rs`: 매니페스트/프로필/워크플로/읽기 전용 DB 및 `RuntimeConfig` 상주 캐시, `ts-rs` 기반 Rust↔TS 타입 동기화(`web/generated/types.ts`).
   - `sheet.rs` · `imgops.rs`: 360px 콘텐츠 주소 썸네일(`.uibeni/thumbs/`), `thread_local` SIMD 리사이저 + 단일 패스 썸네일·`dhash`·`sharpness` 계산, 단건/메가 컨택트 시트(`inspect_roi`, DB 캐시 기반 `SAME?`/`BLUR?` 힌트).
   - `ingest.rs`: 외부/나노바나나 편집 준비(`prepare_edit`)·편입(`ingest`), 잠금 사전 검증 + 배치 병렬화, 1-hop 계보 가드, 영역 페더링 합성(`Region Feather Lock` + Reinhard 링 색감 전이).
-  - `export.rs`: 크롭·리사이즈(불투명 RGB 직통 경로)·메타데이터 제거·알파 보존 WebP/PNG 증분 배포, 고아 정리, `uifumi_lorebook_block` 카탈로그 생성.
+  - `export.rs`: 크롭·리사이즈(불투명 RGB 직통 경로)·메타데이터 제거·알파 보존 WebP/PNG 증분 배포, 고아 정리, `uifumi_lorebook_block` 카탈로그 및 우이모리 실시간 삽화 엔진 호환 `illustration-profiles.json`(5부위 의상 `outer`+`top` 병합 포함) 자동 내보내기.
   - `service.rs` · `rpc.rs` · `config.rs` · `danbooru.rs` · `lib.rs`: 유스케이스 진입점(`unreject`, 시드/파라미터 변형 리롤, 병렬 `env status`), 스튜디오 RPC, Windows 파일 잠금 백오프 원자 쓰기(`write_atomic`), WinCred/환경변수 시크릿, 오프라인 Danbooru 사전, 공방 초기화 프리셋.
 - **`crates/uibeni-cli/` (`uibeni.exe`)**:
   - `main.rs`: `init`, `plan`, `call`, `worker`, `auth`, `lock`/`unlock`, `ingest`, `gc`, `mcp` 서브커맨드.
