@@ -84,6 +84,37 @@ pub fn resize_rgba_fast(
         .ok_or_else(|| UibeniError::Codec("failed to assemble resized RGBA buffer".to_string()))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CropBox {
+    pub left: f64,
+    pub top: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+pub fn resize_rgba_crop_fast(
+    src: &RgbaImage,
+    crop: CropBox,
+    dst_w: u32,
+    dst_h: u32,
+    quality: ResizeQuality,
+) -> Result<RgbaImage> {
+    let (src_w, src_h) = src.dimensions();
+    let dst_w = dst_w.max(1);
+    let dst_h = dst_h.max(1);
+    let src_ref = ImageRef::new(src_w, src_h, src.as_raw(), PixelType::U8x4)
+        .map_err(|err| UibeniError::Codec(format!("SIMD crop-resize src error: {err}")))?;
+    let mut dst = Image::new(dst_w, dst_h, PixelType::U8x4);
+    let opts = resize_options(quality).crop(crop.left, crop.top, crop.width, crop.height);
+    THREAD_RESIZER.with(|cell| {
+        cell.borrow_mut()
+            .resize(&src_ref, &mut dst, Some(&opts))
+            .map_err(|err| UibeniError::Codec(format!("SIMD RGBA crop-resize failed: {err}")))
+    })?;
+    RgbaImage::from_raw(dst_w, dst_h, dst.into_vec())
+        .ok_or_else(|| UibeniError::Codec("failed to assemble crop-resized RGBA buffer".to_string()))
+}
+
 pub fn fit_dimensions(src_w: u32, src_h: u32, max_side: u32) -> (u32, u32) {
     if src_w == 0 || src_h == 0 || max_side == 0 || (src_w <= max_side && src_h <= max_side) {
         return (src_w.max(1), src_h.max(1));

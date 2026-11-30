@@ -7,13 +7,14 @@ use crate::{
     live_stream::{LiveEventServer, LivePreviewEvent},
     manifest::{load_manifest, MANIFEST_FILENAME},
     novelai::{
-        build_novelai_request, encode_image_as_png, normalize_nai_reference_canvas, NovelAiClient,
+        build_novelai_request, encode_image_as_png, normalize_nai_reference_canvas_for_model,
+        NovelAiClient,
     },
     planner::{resolve_slot_plan, ResolvedSlot, SlotPlanSummary},
     profile::{
-        load_comfy_workflow, load_profile_with_deps, resolve_comfyui_spec_with_workflow,
-        resolve_novelai_spec, ImageBindingRef, RenderProfile, ResolvedComfyUiSpec,
-        ResolvedComfyValue, NOVELAI_DEFAULT_JITTER_MIN_MS,
+        load_comfy_workflow, load_profile_with_deps, novelai_is_v5_precise_reference_model,
+        resolve_comfyui_spec_with_workflow, resolve_novelai_spec, ImageBindingRef, RenderProfile,
+        ResolvedComfyUiSpec, ResolvedComfyValue, NOVELAI_DEFAULT_JITTER_MIN_MS,
     },
     store::{
         now_epoch_ms, runtime_dir, AtelierStore, CandidateRecord, JobParamsOverride, JobRecord,
@@ -303,7 +304,7 @@ struct WorkerSessionCache {
     profiles: HashMap<String, CachedProfileEntry>,
     comfy_workflows: HashMap<String, (Option<FileStamp>, BTreeMap<String, Value>)>,
     comfy_uploads: HashMap<(String, PathBuf, Option<FileStamp>), String>,
-    nai_ref_canvases: HashMap<(PathBuf, Option<FileStamp>), Arc<Vec<u8>>>,
+    nai_ref_canvases: HashMap<(PathBuf, Option<FileStamp>, bool), Arc<Vec<u8>>>,
     nai_img2img_pngs: HashMap<(PathBuf, Option<FileStamp>), Arc<Vec<u8>>>,
 }
 
@@ -390,14 +391,15 @@ impl WorkerSessionCache {
         self.comfy_uploads.retain(|(url, _, _), _| url != base_url);
     }
 
-    fn get_or_normalize_nai_ref(&mut self, path: &Path) -> Result<Arc<Vec<u8>>> {
+    fn get_or_normalize_nai_ref(&mut self, model: &str, path: &Path) -> Result<Arc<Vec<u8>>> {
         let stamp = file_stamp(path);
-        let key = (path.to_path_buf(), stamp);
+        let is_v5 = novelai_is_v5_precise_reference_model(model);
+        let key = (path.to_path_buf(), stamp, is_v5);
         if let Some(cached) = self.nai_ref_canvases.get(&key) {
             return Ok(Arc::clone(cached));
         }
         let raw_bytes = fs::read(path)?;
-        let canvas_png = Arc::new(normalize_nai_reference_canvas(&raw_bytes)?);
+        let canvas_png = Arc::new(normalize_nai_reference_canvas_for_model(model, &raw_bytes)?);
         self.nai_ref_canvases.insert(key, Arc::clone(&canvas_png));
         Ok(canvas_png)
     }
@@ -1251,7 +1253,7 @@ fn execute_novelai_job(
     let mut normalized_refs = Vec::with_capacity(spec.references.len());
     for r in &spec.references {
         let path = resolve_image_binding_path(workspace_dir, store, &r.source, job)?;
-        normalized_refs.push(cache.get_or_normalize_nai_ref(&path)?);
+        normalized_refs.push(cache.get_or_normalize_nai_ref(&spec.model, &path)?);
     }
 
     let img2img_png = if let Some(ref i2i) = spec.img2img {

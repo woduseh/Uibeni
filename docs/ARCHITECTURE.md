@@ -9,7 +9,7 @@
 - **`crates/uibeni-core/`**: CLI·MCP·워커·Tauri 스튜디오가 공유하는 유일한 도메인 엔진.
   - `manifest.rs` · `planner.rs`: `uibeni.yaml` 파싱(YAML 1.2 strict booleans)과 다중 규칙 슬롯 전개·`@winner` DAG 검증.
   - `profile.rs`: NovelAI/ComfyUI 네이티브 프로필, `extends` 상속 병합, ComfyUI UI 그래프 JSON → API JSON 자동 컴파일러.
-  - `novelai.rs` · `comfyui.rs`: 백엔드 HTTP/WebSocket 클라이언트(레인별 HTTP `Agent` Keep-Alive 재사용), V4.5 Precise Reference 캔버스 정규화, `/upload/image` 캐싱, `/object_info/{class}` 선택 조회 + TTL 캐시, ComfyUI WS 바이너리 latent 프리뷰 파싱.
+  - `novelai.rs` · `comfyui.rs`: 백엔드 HTTP/WebSocket 클라이언트(레인별 HTTP `Agent` Keep-Alive 재사용), V4.5/V5 Precise Reference 캔버스·버킷 정규화 및 V5 multipart 전송(`director_reference_images_cached`), `/upload/image` 캐싱, `/object_info/{class}` 선택 조회 + TTL 캐시, ComfyUI WS 바이너리 latent 프리뷰 파싱.
   - `store.rs` · `worker.rs` · `live_stream.rs`: SQLite WAL(v3, `PRAGMA user_version = 3`) 큐·후보·선별·`export_ledger`·`upload_cache` 저장소(읽기 전용 경로 분리, 전 쓰기 `BEGIN IMMEDIATE`, 단조 `studio_rev` O(1) 지문, 후보 `dhash`/`sharpness`/Provenance `recipe_json`·계보 저장), 영속 멀티-레인 Lease 워커, 로컬 루프백 SSE 이벤트 스트림(`LiveEventServer`, 토큰 인증).
   - `cache.rs` · `ts_bindings.rs`: 매니페스트/프로필/워크플로/읽기 전용 DB 및 `RuntimeConfig` 상주 캐시, `ts-rs` 기반 Rust↔TS 타입 동기화(`web/generated/types.ts`).
   - `sheet.rs` · `imgops.rs`: 360px 콘텐츠 주소 썸네일(`.uibeni/thumbs/`), `thread_local` SIMD 리사이저 + 단일 패스 썸네일·`dhash`·`sharpness` 계산, 단건/메가 컨택트 시트(`inspect_roi`, DB 캐시 기반 `SAME?`/`BLUR?` 힌트).
@@ -58,7 +58,7 @@ Git 추적 대상 **평문 레시피**와 로컬 전용 **런타임 격리 영�
 - **이미지·시드 토큰**: `@image(<rel_path>)`, `@winner(<slot_id>)`, `@candidate`(또는 `@parent`, `uibeni_batch(action="refine")`의 `staged` 초안 전달용), `@seed` / `@seed+N`.
 - **NovelAI 비용·품질 경계**:
   - `steps > 28` 또는 `width * height > 1024 * 1024`는 유료 Anlas 차감 대상으로 판정한다.
-  - V4.5 Precise Reference(`director_reference_images`)는 Opus 무료 범위에서도 참조 1장당 `+5 Anlas`가 추가되며, 강도 `0.9+`는 표정이 굳으므로 기본 `0.65`를 권장한다.
+  - Precise Reference는 V4.5(`nai-diffusion-4-5-*`, 3종 레터박스 캔버스, `strength` `0..=1`)와 V5(`nai-diffusion-5-full`/`curated`, 97종 버킷 센터크롭·알파 보존·`multipart/form-data` `director_reference_images_cached`, `strength` `0..=5`, `outfit`→`costume` 및 `prefer_same_outfit` 매핑)를 지원한다. Opus 무료 범위에서도 참조 1장당 `+5 Anlas`가 추가되며, V4.5는 강도 `0.9+`에서 표정이 굳으므로 기본 `0.65`를 권장한다.
   - V5는 무료 조건에서도 별도 Opus V5 사용량 게이지를 소모하므로 `uibeni_env(action="status")`로 확인한다.
 - **ComfyUI 네이티브 실행**:
   - UI 그래프 JSON(`nodes`/`links`)은 `Note`/`MarkdownNote`/`mode == 2`를 제외하고 `Reroute`·`mode == 4` Bypass를 직결하며 `seed`/`noise_seed` 뒤 `control_after_generate` 위젯을 보정해 API 포맷으로 컴파일한다.
