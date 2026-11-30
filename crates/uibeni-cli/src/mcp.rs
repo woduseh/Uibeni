@@ -333,7 +333,7 @@ pub fn tool_definitions() -> Value {
                     "action": {
                         "type": "string",
                         "enum": ["summary", "contact_sheet", "stage_pick", "reject", "unreject", "reroll", "decide", "prepare_edit", "ingest"],
-                        "description": "summary: 후보 현황, contact_sheet: 비교 시트 생성, decide: 일괄 가승인·크롭·폐기·리롤, prepare_edit/ingest: 외부 편집 준비·편입, stage_pick/reject/unreject/reroll: 단건 판정·복원"
+                        "description": "summary: 후보 현황 및 선별 원본 경로(selected_image_path), contact_sheet: 비교 시트 생성, decide: 일괄 가승인·크롭·폐기·리롤, prepare_edit/ingest: 외부 편집 준비·편입, stage_pick/reject/unreject/reroll: 단건 판정·복원"
                     },
                     "slot_id": { "type": "string", "description": "단일 슬롯 ID (contact_sheet에서 생략 시 다중 슬롯 메가 시트 모드)" },
                     "slot_ids": { "type": "array", "items": { "type": "string" }, "description": "contact_sheet·prepare_edit 대상 슬롯 목록" },

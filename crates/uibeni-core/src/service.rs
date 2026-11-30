@@ -1150,6 +1150,8 @@ pub fn handle_review(
         "summary" => {
             let manifest = load_manifest(ws)?;
             let plan = resolve_slot_plan(&manifest)?;
+            let ws_display = clean_display_path(ws);
+            let rt_clean_path = PathBuf::from(&ws_display).join(crate::store::UIBENI_RUNTIME_DIR);
             let store_opt = AtelierStore::open_read_only(ws)?;
             let selections = match &store_opt {
                 Some(s) => s.list_selections()?,
@@ -1188,6 +1190,21 @@ pub fn handle_review(
                         None => Vec::new(),
                     }
                 };
+                let selected_image_path = match sel.candidate_id() {
+                    Some(cid) => cands
+                        .iter()
+                        .find(|c| c.id == cid)
+                        .map(|c| c.file_rel_path.clone())
+                        .or_else(|| {
+                            store_opt
+                                .as_ref()
+                                .and_then(|s| s.get_candidate(cid).ok().flatten())
+                                .map(|c| c.file_rel_path)
+                        })
+                        .map(|rel| Value::String(join_clean_path(&rt_clean_path, &rel)))
+                        .unwrap_or(Value::Null),
+                    None => Value::Null,
+                };
                 slots_json.push(json!({
                     "slot_id": slot.id,
                     "role": slot.role,
@@ -1195,6 +1212,7 @@ pub fn handle_review(
                     "is_anchor": slot.is_anchor,
                     "depends_on": slot.depends_on,
                     "selection": sel,
+                    "selected_image_path": selected_image_path,
                     "candidate_count": cands.len(),
                     "candidates": cands,
                 }));
@@ -2264,4 +2282,129 @@ pub fn handle_studio_snapshot(workspace_dir: &Path) -> Result<StudioSnapshot> {
         }
     }
     Ok(snapshot)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        comfyui::sha256_hex,
+        init_workspace_with_options,
+        store::now_epoch_ms,
+        write_atomic, InitPreset,
+    };
+    use tempfile::tempdir;
+
+    #[test]
+    fn review_summary_populates_selected_image_path_for_staged_and_locked_slots() {
+        let dir = tempdir().unwrap();
+        init_workspace_with_options(dir.path(), "ReviewSummaryTest", None, InitPreset::NaiV5)
+            .unwrap();
+        let ws_str = dir.path().to_string_lossy().to_string();
+        let runtime = RuntimeConfig::for_tests(
+            "http://127.0.0.1:1".into(),
+            None,
+            "http://127.0.0.1:1".into(),
+        );
+
+        let before = handle_review(
+            &ReviewRequest {
+                workspace_dir: ws_str.clone(),
+                action: "summary".into(),
+                ..Default::default()
+            },
+            &runtime,
+            &WorkerLauncher::None,
+        )
+        .unwrap();
+        let before_slots = before["slots"].as_array().unwrap();
+        assert!(before_slots
+            .iter()
+            .all(|s| s["selected_image_path"].is_null()));
+
+        let mut store = AtelierStore::open(dir.path()).unwrap();
+        let rel = "candidates/Char_Home_default/cand_win.png";
+        let full_on_disk = store.runtime_dir().join(rel);
+        write_atomic(&full_on_disk, b"winner-png-bytes").unwrap();
+        store
+            .insert_candidate_standalone(&CandidateRecord {
+                id: "cand_win".into(),
+                slot_id: "Char_Home_default".into(),
+                job_id: None,
+                backend: "novelai".into(),
+                profile_path: "profiles/nai_v5.yaml".into(),
+                file_rel_path: rel.into(),
+                sha256: sha256_hex(b"winner-png-bytes"),
+                width: 832,
+                height: 1216,
+                seed: 42,
+                rejected: false,
+                meta: json!({}),
+                created_at: now_epoch_ms(),
+                dhash: None,
+                sharpness: None,
+                stage: "final".into(),
+                parent_candidate_id: None,
+                generation_hop: 0,
+                recipe: None,
+            })
+            .unwrap();
+        drop(store);
+
+        handle_review(
+            &ReviewRequest {
+                workspace_dir: ws_str.clone(),
+                action: "stage_pick".into(),
+                slot_id: Some("Char_Home_default".into()),
+                candidate_id: Some("cand_win".into()),
+                ..Default::default()
+            },
+            &runtime,
+            &WorkerLauncher::None,
+        )
+        .unwrap();
+
+        let staged_summary = handle_review(
+            &ReviewRequest {
+                workspace_dir: ws_str.clone(),
+                action: "summary".into(),
+                ..Default::default()
+            },
+            &runtime,
+            &WorkerLauncher::None,
+        )
+        .unwrap();
+        let home_slot = staged_summary["slots"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["slot_id"] == json!("Char_Home_default"))
+            .unwrap();
+        let selected_path = home_slot["selected_image_path"]
+            .as_str()
+            .expect("selected_image_path string");
+        assert!(!selected_path.starts_with(r"\\?\"));
+        assert!(Path::new(selected_path).is_file());
+        assert_eq!(std::fs::read(selected_path).unwrap(), b"winner-png-bytes");
+
+        let mut store = AtelierStore::open(dir.path()).unwrap();
+        store.lock_pick("Char_Home_default", "cand_win").unwrap();
+        drop(store);
+
+        let locked_single = handle_review(
+            &ReviewRequest {
+                workspace_dir: ws_str,
+                action: "summary".into(),
+                slot_id: Some("Char_Home_default".into()),
+                ..Default::default()
+            },
+            &runtime,
+            &WorkerLauncher::None,
+        )
+        .unwrap();
+        assert_eq!(
+            locked_single["slots"][0]["selected_image_path"].as_str(),
+            Some(selected_path)
+        );
+    }
 }

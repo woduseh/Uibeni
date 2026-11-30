@@ -41,6 +41,14 @@ impl TagEntry {
 struct TagIndex {
     list: Vec<TagEntry>,
     by_name: HashMap<&'static str, usize>,
+    by_alnum: HashMap<String, Vec<usize>>,
+}
+
+fn normalize_alnum(s: &str) -> String {
+    s.bytes()
+        .filter(|b| b.is_ascii_alphanumeric())
+        .map(|b| b.to_ascii_lowercase() as char)
+        .collect()
 }
 
 fn category_name(id: u8) -> &'static str {
@@ -84,10 +92,19 @@ fn index() -> &'static TagIndex {
         }
         list.sort_by_key(|a| std::cmp::Reverse(a.count));
         let mut by_name = HashMap::with_capacity(list.len());
+        let mut by_alnum: HashMap<String, Vec<usize>> = HashMap::with_capacity(list.len());
         for (idx, tag) in list.iter().enumerate() {
             by_name.insert(tag.name, idx);
+            let alnum = normalize_alnum(tag.name);
+            if !alnum.is_empty() {
+                by_alnum.entry(alnum).or_default().push(idx);
+            }
         }
-        TagIndex { list, by_name }
+        TagIndex {
+            list,
+            by_name,
+            by_alnum,
+        }
     })
 }
 
@@ -96,30 +113,86 @@ pub fn search_tags(query: &str, category: Option<&str>, limit: usize) -> Vec<Dan
     let cap = limit.clamp(1, 100);
     let idx = index();
 
-    let mut prefix_hits: Vec<&TagEntry> = Vec::with_capacity(cap);
-    let mut contains_hits: Vec<&TagEntry> = Vec::new();
+    let cat_matches = |tag: &TagEntry| -> bool {
+        match category {
+            Some(cat) if !cat.is_empty() => tag.category.eq_ignore_ascii_case(cat),
+            _ => true,
+        }
+    };
 
-    for tag in &idx.list {
-        if let Some(cat) = category {
-            if !cat.is_empty() && !tag.category.eq_ignore_ascii_case(cat) {
-                continue;
-            }
+    let mut prefix_hits: Vec<usize> = Vec::with_capacity(cap);
+    let mut contains_hits: Vec<usize> = Vec::new();
+
+    for (pos, tag) in idx.list.iter().enumerate() {
+        if !cat_matches(tag) {
+            continue;
         }
         if q.is_empty() || tag.name.starts_with(&q) {
-            prefix_hits.push(tag);
+            prefix_hits.push(pos);
             if prefix_hits.len() >= cap {
                 break;
             }
         } else if contains_hits.len() < cap && tag.name.contains(&q) {
-            contains_hits.push(tag);
+            contains_hits.push(pos);
         }
     }
 
-    let rem = cap.saturating_sub(prefix_hits.len());
-    prefix_hits
+    let mut result_indices: Vec<usize> = Vec::with_capacity(cap);
+    result_indices.extend(prefix_hits);
+    let rem = cap.saturating_sub(result_indices.len());
+    result_indices.extend(contains_hits.into_iter().take(rem));
+
+    if result_indices.len() < cap && !q.is_empty() {
+        let q_alnum = normalize_alnum(&q);
+        if !q_alnum.is_empty() {
+            if let Some(exact_positions) = idx.by_alnum.get(&q_alnum) {
+                for &pos in exact_positions {
+                    if cat_matches(&idx.list[pos]) && !result_indices.contains(&pos) {
+                        result_indices.push(pos);
+                        if result_indices.len() >= cap {
+                            break;
+                        }
+                    }
+                }
+            }
+            if result_indices.len() < cap {
+                let mut alnum_prefix: Vec<usize> = Vec::new();
+                let mut alnum_contains: Vec<usize> = Vec::new();
+                for (key, positions) in &idx.by_alnum {
+                    if key == &q_alnum {
+                        continue;
+                    }
+                    if key.starts_with(&q_alnum) {
+                        for &pos in positions {
+                            if cat_matches(&idx.list[pos]) {
+                                alnum_prefix.push(pos);
+                            }
+                        }
+                    } else if key.contains(&q_alnum) {
+                        for &pos in positions {
+                            if cat_matches(&idx.list[pos]) {
+                                alnum_contains.push(pos);
+                            }
+                        }
+                    }
+                }
+                alnum_prefix.sort_unstable();
+                alnum_contains.sort_unstable();
+                for pos in alnum_prefix.into_iter().chain(alnum_contains) {
+                    if !result_indices.contains(&pos) {
+                        result_indices.push(pos);
+                        if result_indices.len() >= cap {
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    result_indices
         .into_iter()
-        .chain(contains_hits.into_iter().take(rem))
-        .map(TagEntry::to_dto)
+        .map(|pos| idx.list[pos].to_dto())
         .collect()
 }
 
@@ -138,10 +211,31 @@ pub fn validate_tags(tags: &[String]) -> Vec<TagValidation> {
                     suggestions: Vec::new(),
                 }
             } else {
-                let suggestions = search_tags(&norm, None, 5)
-                    .into_iter()
-                    .map(|t| t.name)
-                    .collect();
+                let mut suggestions: Vec<String> = Vec::with_capacity(5);
+                let q_alnum = normalize_alnum(&norm);
+                if !q_alnum.is_empty() {
+                    if let Some(positions) = idx.by_alnum.get(&q_alnum) {
+                        for &pos in positions {
+                            let name = idx.list[pos].name.to_string();
+                            if !suggestions.contains(&name) {
+                                suggestions.push(name);
+                                if suggestions.len() >= 5 {
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                if suggestions.len() < 5 {
+                    for hit in search_tags(&norm, None, 5) {
+                        if !suggestions.contains(&hit.name) {
+                            suggestions.push(hit.name);
+                            if suggestions.len() >= 5 {
+                                break;
+                            }
+                        }
+                    }
+                }
                 TagValidation {
                     tag: raw.clone(),
                     status: "unknown".into(),
@@ -168,5 +262,45 @@ mod tests {
         assert_eq!(checked.len(), 2);
         assert_eq!(checked[0].status, "valid");
         assert_eq!(checked[1].status, "unknown");
+    }
+
+    #[test]
+    fn fuzzy_alnum_lookup_resolves_stripped_parentheses_and_hyphens() {
+        let paren_hits = search_tags("star_symbol", Some("general"), 5);
+        assert!(!paren_hits.is_empty());
+        assert_eq!(paren_hits[0].name, "star_(symbol)");
+
+        let paren_prefix = search_tags("pokemon_crea", Some("general"), 5);
+        assert!(paren_prefix.iter().any(|t| t.name == "pokemon_(creature)"));
+
+        let hyphen_hits = search_tags("two_tone_hair", Some("general"), 5);
+        assert!(!hyphen_hits.is_empty());
+        assert_eq!(hyphen_hits[0].name, "two-tone_hair");
+
+        let cat_filtered = search_tags("star_symbol", Some("rating"), 5);
+        assert!(cat_filtered.is_empty());
+
+        let validated = validate_tags(&[
+            "star_symbol".into(),
+            "vision_genshin_impact".into(),
+            "two_tone_hair".into(),
+            "t_shirt".into(),
+            "v_shaped_eyebrows".into(),
+        ]);
+        assert_eq!(validated[0].status, "unknown");
+        assert_eq!(validated[0].suggestions.first().map(String::as_str), Some("star_(symbol)"));
+        assert_eq!(
+            validated[1].suggestions.first().map(String::as_str),
+            Some("vision_(genshin_impact)")
+        );
+        assert_eq!(validated[2].suggestions.first().map(String::as_str), Some("two-tone_hair"));
+        assert_eq!(validated[3].suggestions.first().map(String::as_str), Some("t-shirt"));
+        assert_eq!(
+            validated[4].suggestions.first().map(String::as_str),
+            Some("v-shaped_eyebrows")
+        );
+        for item in &validated {
+            assert!(item.suggestions.len() <= 5);
+        }
     }
 }
