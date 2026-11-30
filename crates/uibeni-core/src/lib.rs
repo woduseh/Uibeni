@@ -85,19 +85,36 @@ model: nai-diffusion-5-full
 width: 832
 height: 1216
 steps: 28
-scale: 5.0
+scale: 5.2
 sampler: k_euler_ancestral
 noise_schedule: karras
+cfg_rescale: 0.0
 jitter_min_ms: 1500
-jitter_max_ms: 3500
-base_caption: "best quality, very aesthetic, absurdres, upper body, {{outfit_tags}}, {{emotion_tags}}, crisp anime illustration"
-negative_prompt: "lowres, bad anatomy, bad hands, extra digits, fewer digits, text, error, missing fingers, cropped, worst quality, low quality, blurry, watermark, signature, multiple views"
+jitter_max_ms: 3000
+base_caption: "ultra complexity, year 2025, 0.8::yoneyama mai ::, 0.65::kadeart ::, 0.45::rhasta ::, 1.15::taut ultra-fine colored ink lineart, nuanced desaturated shadow tones, crisp rim lighting, satin and dewy specular highlights, rich layered anime coloring ::, 1girl, solo, {{framing_tags}}. {{scene_prose}}"
+negative_prompt: "lowres, artistic error, worst quality, bad quality, jpeg artifacts, blurry, bad anatomy, bad hands, extra digits, fewer digits, extra arms, watermark, signature, text, logo, username, speech bubble, multiple views, comic panels, realistic, photorealistic, 3d, western comic, realistic nose shading, muddy grey skin, flat lighting, simple cel shading"
 characters:
-  - prompt: "1girl, solo, {{outfit_tags}}, {{emotion_tags}}"
-    negative_prompt: "bad hands, deformed fingers, distorted face"
+  - prompt: "girl, 1.12::delicate anime face, lush upper eyelashes, minimal nose line, small dainty lips ::. {{char_prose}}"
+    negative_prompt: "realistic, photorealistic, 3d, western comic, thick lips, realistic nose bridge, rough muddy skin, asymmetrical eyes, bad hands, extra fingers, extra arms"
     position:
       x: 0.5
-      y: 0.5
+      y: 0.52
+"#;
+
+const STARTER_NAI_V5_ICON_PROFILE: &str = r#"backend: novelai
+model: nai-diffusion-5-full
+width: 1024
+height: 1024
+steps: 28
+scale: 5.2
+sampler: k_euler_ancestral
+noise_schedule: karras
+cfg_rescale: 0.0
+jitter_min_ms: 1500
+jitter_max_ms: 3000
+base_caption: "ultra complexity, year 2025, 0.8::yoneyama mai ::, 0.65::kadeart ::, 0.45::rhasta ::, 1.15::taut ultra-fine colored ink lineart, nuanced desaturated shadow tones, crisp rim lighting, satin and dewy specular highlights, rich layered anime coloring ::, {{framing_tags}}. {{scene_prose}}"
+negative_prompt: "lowres, artistic error, worst quality, bad quality, jpeg artifacts, blurry, watermark, signature, text, logo, username, speech bubble, multiple views, comic panels, realistic, photorealistic, 3d, western comic, flat lighting, simple cel shading"
+characters: []
 "#;
 
 const STARTER_COMFY_ANCHOR_PROFILE: &str = r#"backend: comfyui
@@ -818,9 +835,72 @@ pub fn init_workspace_with_options(
         .filter(|s| !s.is_empty())
         .unwrap_or("../works/bots/sample-bot");
 
-    let (default_profile, rules_yaml) = match preset {
+    let legacy_axes_yaml = r#"axes:
+  outfit:
+    - id: Home
+      fields:
+        tags: "casual cardigan, warm indoor lighting"
+        natural: "wearing a soft casual cardigan in warm indoor lighting"
+    - id: School
+      fields:
+        tags: "navy blazer school uniform, classroom hallway"
+        natural: "wearing a navy blazer school uniform in a sunlit hallway"
+  emotion:
+    - id: default
+      fields:
+        tags: "calm neutral expression, gentle gaze"
+        natural: "a calm neutral expression looking gently toward the viewer"
+    - id: smile
+      fields:
+        tags: "warm smile, relaxed eyes"
+        natural: "a warm genuine smile with relaxed eyes"
+    - id: angry
+      fields:
+        tags: "angry, furrowed brow, glaring"
+        natural: "visibly angry with furrowed brows and a sharp glare"
+    - id: embarrassed
+      fields:
+        tags: "deep blush, averting gaze, flustered"
+        natural: "deeply blushing and averting her gaze in embarrassment""#;
+
+    let v5_axes_yaml = r#"axes:
+  outfit:
+    - id: Home
+      fields:
+        framing: "cowboy shot, looking at viewer"
+        scene: "Warm sunlit apartment living room, soft afternoon light filtering through sheer curtains, cozy indoor atmosphere."
+        char: "Long dark hair, soft loungewear cardigan over a camisole, relaxed posture."
+    - id: School
+      fields:
+        framing: "cowboy shot, looking at viewer"
+        scene: "Bright school hallway by tall windows, crisp morning sunlight, gentle depth of field."
+        char: "Long dark hair, tailored navy blazer school uniform with a neat ribbon tie, poised posture."
+  emotion:
+    - id: default
+      fields:
+        framing: "centered composition"
+        scene: "Calm peaceful ambiance."
+        char: "Calm neutral expression, gentle gaze toward the viewer."
+    - id: smile
+      fields:
+        framing: "centered composition"
+        scene: "Warm inviting ambiance."
+        char: "Warm genuine smile, softened eyes."
+    - id: angry
+      fields:
+        framing: "slight low angle"
+        scene: "Cool tense lighting."
+        char: "Furrowed brows, sharp glare, tightly pressed lips."
+    - id: embarrassed
+      fields:
+        framing: "upper body"
+        scene: "Soft warm glow."
+        char: "Deep blush across cheeks, averting gaze shyly, flustered expression.""#;
+
+    let (default_profile, axes_yaml, rules_yaml) = match preset {
         InitPreset::ComfyAnimaIlxl => (
             "profiles/comfy-emotion.yaml",
+            legacy_axes_yaml,
             r#"rules:
   - name: anchor-defaults
     role: inline
@@ -862,30 +942,33 @@ pub fn init_workspace_with_options(
 "#,
         ),
         InitPreset::NaiV5 => (
-            "profiles/nai-v5.yaml",
+            "profiles/nai_v5.yaml",
+            v5_axes_yaml,
             r#"rules:
   - name: main-emotions
     role: inline
+    profile: profiles/nai_v5.yaml
     id_template: "Char_{{outfit.id}}_{{emotion.id}}"
     matrix:
       outfit: all
       emotion: all
     vars:
-      outfit_tags: "{{outfit.tags}}"
-      outfit_natural: "{{outfit.natural}}"
-      emotion_tags: "{{emotion.tags}}"
-      emotion_natural: "{{emotion.natural}}"
-      anchor: "@winner(Char_{{outfit.id}}_default)"
+      framing_tags: "{{outfit.framing}}, {{emotion.framing}}"
+      scene_prose: "{{outfit.scene}} {{emotion.scene}}"
+      char_prose: "{{outfit.char}} {{emotion.char}}"
 
-  - name: main-icon
+  - name: Icon_Main
     role: icon
-    id_template: "Char_Main_Icon"
+    profile: profiles/nai_v5_icon.yaml
+    id_template: "Icon_Main"
     vars:
-      emotion_tags: "gentle smile, upper body portrait"
+      framing_tags: "no humans, centered composition, emblem still life, depth of field"
+      scene_prose: "A ribbon-tied school notebook and a warm teacup resting on a sunlit wooden desk by the window, soft bokeh, delicate specular highlights."
 "#,
         ),
         InitPreset::Hybrid | InitPreset::NaiV45 => (
             "profiles/nai-v45-ref.yaml",
+            legacy_axes_yaml,
             r#"rules:
   - name: main-emotions
     role: inline
@@ -923,33 +1006,7 @@ target:
     quality: 86
   max_dimension: 1280
 
-axes:
-  outfit:
-    - id: Home
-      fields:
-        tags: "casual cardigan, warm indoor lighting"
-        natural: "wearing a soft casual cardigan in warm indoor lighting"
-    - id: School
-      fields:
-        tags: "navy blazer school uniform, classroom hallway"
-        natural: "wearing a navy blazer school uniform in a sunlit hallway"
-  emotion:
-    - id: default
-      fields:
-        tags: "calm neutral expression, gentle gaze"
-        natural: "a calm neutral expression looking gently toward the viewer"
-    - id: smile
-      fields:
-        tags: "warm smile, relaxed eyes"
-        natural: "a warm genuine smile with relaxed eyes"
-    - id: angry
-      fields:
-        tags: "angry, furrowed brow, glaring"
-        natural: "visibly angry with furrowed brows and a sharp glare"
-    - id: embarrassed
-      fields:
-        tags: "deep blush, averting gaze, flustered"
-        natural: "deeply blushing and averting her gaze in embarrassment"
+{axes_yaml}
 
 {rules_yaml}"#
     );
@@ -960,15 +1017,21 @@ axes:
     let manifest_path = dir.join(MANIFEST_FILENAME);
     fs::write(&manifest_path, manifest_yaml)?;
 
-    let starter_files = [
-        ("profiles/nai-v45-ref.yaml", STARTER_NAI_V45_PROFILE),
-        ("profiles/nai-v5.yaml", STARTER_NAI_V5_PROFILE),
-        ("profiles/comfy-anchor.yaml", STARTER_COMFY_ANCHOR_PROFILE),
-        ("profiles/comfy-emotion.yaml", STARTER_COMFY_EMOTION_PROFILE),
-        ("workflows/anima_ilxl_anchor.json", STARTER_COMFY_ANCHOR_WORKFLOW),
-        ("workflows/anima_ilxl_emotion.json", STARTER_COMFY_EMOTION_WORKFLOW),
-    ];
-    for (rel, content) in starter_files {
+    let starter_files: &[(&str, &str)] = match preset {
+        InitPreset::NaiV5 => &[
+            ("profiles/nai_v5.yaml", STARTER_NAI_V5_PROFILE),
+            ("profiles/nai_v5_icon.yaml", STARTER_NAI_V5_ICON_PROFILE),
+        ],
+        _ => &[
+            ("profiles/nai-v45-ref.yaml", STARTER_NAI_V45_PROFILE),
+            ("profiles/nai-v5.yaml", STARTER_NAI_V5_PROFILE),
+            ("profiles/comfy-anchor.yaml", STARTER_COMFY_ANCHOR_PROFILE),
+            ("profiles/comfy-emotion.yaml", STARTER_COMFY_EMOTION_PROFILE),
+            ("workflows/anima_ilxl_anchor.json", STARTER_COMFY_ANCHOR_WORKFLOW),
+            ("workflows/anima_ilxl_emotion.json", STARTER_COMFY_EMOTION_WORKFLOW),
+        ],
+    };
+    for &(rel, content) in starter_files {
         let target = dir.join(rel);
         if !target.exists() {
             fs::write(&target, content)?;
@@ -986,7 +1049,11 @@ axes:
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{manifest::load_manifest, profile::load_profile};
+    use crate::{
+        manifest::{load_manifest, SlotRole},
+        profile::{estimate_slot_anlas, load_profile, resolve_novelai_spec, RenderProfile},
+        service::{handle_plan, PlanRequest},
+    };
     use tempfile::tempdir;
 
     #[test]
@@ -1031,5 +1098,98 @@ mod tests {
         let comfy_plan = resolve_slot_plan(&comfy_manifest).unwrap();
         assert_eq!(comfy_plan.total_slots, 9);
         assert_eq!(comfy_plan.anchor_slots, 2);
+    }
+
+    #[test]
+    fn init_workspace_nai_v5_preset_creates_role_split_profiles_and_zero_anlas_plan() {
+        let dir = tempdir().unwrap();
+        init_workspace_with_options(
+            dir.path(),
+            "V5 Luminous Atelier",
+            Some("../works/bots/v5-bot"),
+            InitPreset::NaiV5,
+        )
+        .unwrap();
+
+        assert!(dir.path().join("profiles/nai_v5.yaml").is_file());
+        assert!(dir.path().join("profiles/nai_v5_icon.yaml").is_file());
+
+        let manifest = load_manifest(dir.path()).unwrap();
+        assert_eq!(
+            manifest.default_profile.as_deref(),
+            Some("profiles/nai_v5.yaml")
+        );
+
+        let raw_plan = resolve_slot_plan(&manifest).unwrap();
+        assert_eq!(raw_plan.total_slots, 9);
+
+        let main_prof = load_profile(dir.path(), "profiles/nai_v5.yaml").unwrap();
+        let icon_prof = load_profile(dir.path(), "profiles/nai_v5_icon.yaml").unwrap();
+
+        let home_default = raw_plan
+            .slots
+            .iter()
+            .find(|s| s.id == "Char_Home_default")
+            .unwrap();
+        assert_eq!(home_default.role, SlotRole::Inline);
+        assert_eq!(
+            home_default.output_rel_path,
+            "assets/other/image/Char_Home_default.webp"
+        );
+        assert_eq!(estimate_slot_anlas(&main_prof, home_default).unwrap(), 0);
+
+        let RenderProfile::Novelai(ref nai_main) = main_prof else {
+            panic!("expected NovelAI profile");
+        };
+        let resolved_main = resolve_novelai_spec(nai_main, home_default).unwrap();
+        assert_eq!(resolved_main.model, "nai-diffusion-5-full");
+        assert_eq!(resolved_main.width, 832);
+        assert_eq!(resolved_main.height, 1216);
+        assert_eq!(resolved_main.steps, 28);
+        assert!((resolved_main.scale - 5.2).abs() < 1e-6);
+        assert_eq!(resolved_main.jitter_min_ms, 1500);
+        assert_eq!(resolved_main.jitter_max_ms, 3000);
+        assert!(resolved_main.base_caption.contains("1girl, solo"));
+        assert!(!resolved_main.base_caption.contains("cardigan"));
+        assert_eq!(resolved_main.characters.len(), 1);
+        assert!(resolved_main.characters[0].prompt.starts_with("girl,"));
+        assert!(!resolved_main.characters[0].prompt.contains("1girl"));
+        assert!(resolved_main.characters[0].prompt.contains("cardigan"));
+        let pos = resolved_main.characters[0].position.as_ref().unwrap();
+        assert!((pos.x - 0.5).abs() < 1e-6);
+        assert!((pos.y - 0.52).abs() < 1e-6);
+
+        let icon_slot = raw_plan
+            .slots
+            .iter()
+            .find(|s| s.id == "Icon_Main")
+            .unwrap();
+        assert_eq!(icon_slot.role, SlotRole::Icon);
+        assert_eq!(
+            icon_slot.profile.as_deref(),
+            Some("profiles/nai_v5_icon.yaml")
+        );
+        assert_eq!(icon_slot.output_rel_path, "assets/icon/image/main.png");
+        assert_eq!(estimate_slot_anlas(&icon_prof, icon_slot).unwrap(), 0);
+        let RenderProfile::Novelai(ref nai_icon) = icon_prof else {
+            panic!("expected NovelAI icon profile");
+        };
+        let resolved_icon = resolve_novelai_spec(nai_icon, icon_slot).unwrap();
+        assert_eq!(resolved_icon.width, 1024);
+        assert_eq!(resolved_icon.height, 1024);
+        assert!(resolved_icon.characters.is_empty());
+        assert!(resolved_icon.base_caption.contains("no humans"));
+
+        let plan = handle_plan(&PlanRequest {
+            workspace_dir: dir.path().to_string_lossy().to_string(),
+            profile: None,
+            slot_filter: None,
+            preflight: true,
+        })
+        .unwrap();
+        assert_eq!(plan.total_slots, 9);
+        assert_eq!(plan.estimated_anlas_total, 0);
+        assert!(plan.preflight_issues.is_empty());
+        assert!(plan.slots.iter().all(|s| s.estimated_anlas == 0));
     }
 }

@@ -36,6 +36,9 @@ function Verify-McpBinary([string]$ExePath, [string]$ExpectedVersion) {
   if ($ExpectedVersion -and $verOut -ne "$AppId $ExpectedVersion") {
     throw "Version mismatch for ${ExePath}: expected '$AppId $ExpectedVersion', got '$verOut'"
   }
+  [Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false)
+  [Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false)
+  $OutputEncoding = [System.Text.UTF8Encoding]::new($false)
   $initReq = '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"release-verify","version":"1.0"}}}'
   $resp = ($initReq | & $ExePath mcp) | ConvertFrom-Json
   if ($LASTEXITCODE -ne 0) { throw "MCP initialize failed for $ExePath" }
