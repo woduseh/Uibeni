@@ -246,7 +246,7 @@ for fname in ('package.json', 'package-lock.json'):
     $rawNotes = [System.IO.File]::ReadAllText($NotesFile, [System.Text.Encoding]::UTF8)
     $finalNotes = $rawNotes.Replace('{{SHA256_TABLE}}', $table)
     $finalNotesPath = Join-Path $pkgDir 'release-notes.md'
-    [System.IO.File]::WriteAllText($finalNotesPath, $finalNotes, (New-Object System.Text.Encoding($false)))
+    [System.IO.File]::WriteAllText($finalNotesPath, $finalNotes, (New-Object System.Text.UTF8Encoding($false)))
 
     Run-Step "Publish GitHub Release $AppTitle $tag" {
       gh release create $tag $zipPath $sumsPath --title "$AppTitle $tag" --notes-file $finalNotesPath
