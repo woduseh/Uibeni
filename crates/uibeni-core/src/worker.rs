@@ -7,8 +7,8 @@ use crate::{
     live_stream::{LiveEventServer, LivePreviewEvent},
     manifest::{load_manifest, MANIFEST_FILENAME},
     novelai::{
-        build_novelai_request, encode_image_as_png, normalize_nai_reference_canvas_for_model,
-        NovelAiClient,
+        build_novelai_request, encode_image_as_png,
+        normalize_nai_reference_canvas_for_model_with_crop, NovelAiClient,
     },
     planner::{resolve_slot_plan, ResolvedSlot, SlotPlanSummary},
     profile::{
@@ -17,8 +17,8 @@ use crate::{
         ResolvedComfyUiSpec, ResolvedComfyValue, NOVELAI_DEFAULT_JITTER_MIN_MS,
     },
     store::{
-        now_epoch_ms, runtime_dir, AtelierStore, CandidateRecord, JobParamsOverride, JobRecord,
-        JobStatus, DEFAULT_LEASE_TTL_MS,
+        now_epoch_ms, runtime_dir, AtelierStore, CandidateRecord, CropRect, JobParamsOverride,
+        JobRecord, JobStatus, DEFAULT_LEASE_TTL_MS,
     },
     write_atomic,
 };
@@ -298,13 +298,15 @@ fn resolve_uibeni_cli_bin() -> Result<PathBuf> {
 
 type CachedProfileEntry = (Vec<(PathBuf, Option<FileStamp>)>, RenderProfile);
 
+type NaiRefCacheKey = (PathBuf, Option<FileStamp>, bool, Option<[u64; 4]>);
+
 #[derive(Default)]
 struct WorkerSessionCache {
     plan_entry: Option<(Option<FileStamp>, SlotPlanSummary)>,
     profiles: HashMap<String, CachedProfileEntry>,
     comfy_workflows: HashMap<String, (Option<FileStamp>, BTreeMap<String, Value>)>,
     comfy_uploads: HashMap<(String, PathBuf, Option<FileStamp>), String>,
-    nai_ref_canvases: HashMap<(PathBuf, Option<FileStamp>, bool), Arc<Vec<u8>>>,
+    nai_ref_canvases: HashMap<NaiRefCacheKey, Arc<Vec<u8>>>,
     nai_img2img_pngs: HashMap<(PathBuf, Option<FileStamp>), Arc<Vec<u8>>>,
 }
 
@@ -391,15 +393,23 @@ impl WorkerSessionCache {
         self.comfy_uploads.retain(|(url, _, _), _| url != base_url);
     }
 
-    fn get_or_normalize_nai_ref(&mut self, model: &str, path: &Path) -> Result<Arc<Vec<u8>>> {
+    fn get_or_normalize_nai_ref(
+        &mut self,
+        model: &str,
+        path: &Path,
+        crop: Option<&CropRect>,
+    ) -> Result<Arc<Vec<u8>>> {
         let stamp = file_stamp(path);
         let is_v5 = novelai_is_v5_precise_reference_model(model);
-        let key = (path.to_path_buf(), stamp, is_v5);
+        let crop_bits = crop.map(|c| [c.x.to_bits(), c.y.to_bits(), c.w.to_bits(), c.h.to_bits()]);
+        let key = (path.to_path_buf(), stamp, is_v5, crop_bits);
         if let Some(cached) = self.nai_ref_canvases.get(&key) {
             return Ok(Arc::clone(cached));
         }
         let raw_bytes = fs::read(path)?;
-        let canvas_png = Arc::new(normalize_nai_reference_canvas_for_model(model, &raw_bytes)?);
+        let canvas_png = Arc::new(normalize_nai_reference_canvas_for_model_with_crop(
+            model, &raw_bytes, crop,
+        )?);
         self.nai_ref_canvases.insert(key, Arc::clone(&canvas_png));
         Ok(canvas_png)
     }
@@ -1253,7 +1263,11 @@ fn execute_novelai_job(
     let mut normalized_refs = Vec::with_capacity(spec.references.len());
     for r in &spec.references {
         let path = resolve_image_binding_path(workspace_dir, store, &r.source, job)?;
-        normalized_refs.push(cache.get_or_normalize_nai_ref(&spec.model, &path)?);
+        normalized_refs.push(cache.get_or_normalize_nai_ref(
+            &spec.model,
+            &path,
+            r.crop.as_ref(),
+        )?);
     }
 
     let img2img_png = if let Some(ref i2i) = spec.img2img {

@@ -2,6 +2,7 @@ use crate::{
     error::{Result, UibeniError},
     manifest::{sanitize_workspace_rel_path, validate_identifier, StudioManifest},
     planner::{extract_winner_refs, ResolvedSlot},
+    store::CropRect,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -100,6 +101,26 @@ pub struct NovelAiCharacterSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum CropRectInput {
+    Object(CropRect),
+    Tuple([f64; 4]),
+}
+
+fn deserialize_optional_crop_rect<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<CropRect>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<CropRectInput>::deserialize(deserializer)?;
+    Ok(opt.map(|input| match input {
+        CropRectInput::Object(rect) => rect,
+        CropRectInput::Tuple([x, y, w, h]) => CropRect { x, y, w, h },
+    }))
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NovelAiReferenceSpec {
     pub source: String,
     #[serde(default = "default_ref_strength")]
@@ -114,6 +135,8 @@ pub struct NovelAiReferenceSpec {
     pub prefer_same_outfit: Option<bool>,
     #[serde(default)]
     pub optional: Option<bool>,
+    #[serde(default, deserialize_with = "deserialize_optional_crop_rect")]
+    pub crop: Option<CropRect>,
 }
 
 fn default_ref_strength() -> f64 {
@@ -284,6 +307,7 @@ pub struct ResolvedNovelAiRef {
     pub secondary_strength: f64,
     pub information_extracted: f64,
     pub description: String,
+    pub crop: Option<CropRect>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -714,6 +738,14 @@ pub fn validate_profile_structure(profile: &RenderProfile) -> Result<()> {
                     &r.description,
                     r.prefer_same_outfit,
                 )?;
+                if let Some(ref crop) = r.crop {
+                    crop.validate().map_err(|_| {
+                        UibeniError::Profile(format!(
+                            "invalid reference crop rect {:?} (expected normalized x, y, w, h in 0..=1 with x+w<=1, y+h<=1)",
+                            crop
+                        ))
+                    })?;
+                }
             }
             if let Some(i2i) = &nai.img2img {
                 if !i2i.strength.is_finite() || !(0.01..=0.99).contains(&i2i.strength) {
@@ -1438,6 +1470,7 @@ pub fn resolve_novelai_spec(
                 spec.information_extracted
             },
             description: caption,
+            crop: spec.crop.clone(),
         });
     }
 
@@ -2046,9 +2079,11 @@ reference_images:
     secondary_strength: 0.4
     description: character
     prefer_same_outfit: true
+    crop: { x: 0.1, y: 0.05, w: 0.6, h: 0.5 }
   - source: "{{anchor}}"
     strength: 1.0
     description: outfit
+    crop: [0.2, 0.3, 0.5, 0.6]
   - source: "{{anchor}}"
     strength: 1.5
     description: "character&style"
@@ -2065,11 +2100,43 @@ reference_images:
         assert_eq!(resolved_v5.references[0].description, "character_mainoutfit");
         assert_eq!(resolved_v5.references[0].strength, 2.5);
         assert_eq!(resolved_v5.references[0].secondary_strength, 0.0);
+        assert_eq!(
+            resolved_v5.references[0].crop,
+            Some(CropRect {
+                x: 0.1,
+                y: 0.05,
+                w: 0.6,
+                h: 0.5,
+            })
+        );
         assert_eq!(resolved_v5.references[1].description, "costume");
+        assert_eq!(
+            resolved_v5.references[1].crop,
+            Some(CropRect {
+                x: 0.2,
+                y: 0.3,
+                w: 0.5,
+                h: 0.6,
+            })
+        );
         assert_eq!(
             resolved_v5.references[2].description,
             "character&style_anyoutfit"
         );
+        assert_eq!(resolved_v5.references[2].crop, None);
+
+        let bad_crop_yaml = r#"
+backend: novelai
+model: nai-diffusion-5-full
+width: 832
+height: 1216
+steps: 28
+base_caption: "1girl"
+reference_images:
+  - source: "@image(refs/a.png)"
+    crop: [0.6, 0.0, 0.5, 1.0]
+"#;
+        assert!(parse_profile_str(bad_crop_yaml).is_err());
 
         let v5_medium_yaml = r#"
 backend: novelai

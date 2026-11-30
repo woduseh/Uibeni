@@ -13,7 +13,8 @@ use uibeni_core::{
     config::{clear_novelai_token, resolve_novelai_token, set_novelai_token, RuntimeConfig},
     export::{export_workspace, ExportOptions},
     ingest::{ingest_candidates, IngestItem},
-    init_workspace_with_options,
+    init_workspace_from_image, init_workspace_with_options,
+    meta::inspect_image_metadata_path,
     service::{
         gc_workspace, handle_plan, resolve_candidate_id_or_badge, PlanRequest, WorkerLauncher,
     },
@@ -42,8 +43,19 @@ enum Command {
         #[arg(long)]
         target: Option<String>,
         /// 시작 프리셋 (hybrid | nai-v45 | nai-v5 | nai-v5-spicy | comfy-anima-ilxl)
-        #[arg(long, default_value = "hybrid")]
-        preset: String,
+        #[arg(long)]
+        preset: Option<String>,
+        /// 기존 NovelAI/PNG 레퍼런스 이미지에서 화풍·파라미터를 역추출해 공방을 부트스트랩
+        #[arg(long)]
+        from_image: Option<PathBuf>,
+    },
+    /// 이미지의 PNG 청크·EXIF·NovelAI stealth_pngcomp 메타데이터를 역추출합니다.
+    InspectMeta {
+        /// 검사할 이미지 파일 경로 (PNG / WebP / JPEG)
+        image_path: PathBuf,
+        /// JSON 형식으로 출력
+        #[arg(long)]
+        json: bool,
     },
     /// 매니페스트 검증, 슬롯 전개, @winner DAG, 예상 Anlas를 확인합니다.
     Plan {
@@ -206,12 +218,97 @@ fn run(cli: Cli) -> Result<(), String> {
             name,
             target,
             preset,
+            from_image,
         } => {
-            let parsed_preset = InitPreset::parse(&preset).map_err(|e| e.to_string())?;
-            let manifest_path =
-                init_workspace_with_options(&dir, &name, target.as_deref(), parsed_preset)
+            if let Some(image_path) = from_image {
+                let parsed_preset = preset
+                    .as_deref()
+                    .map(InitPreset::parse)
+                    .transpose()
                     .map_err(|e| e.to_string())?;
-            println!("initialized uibeni atelier: {}", manifest_path.display());
+                let report = init_workspace_from_image(
+                    &dir,
+                    &name,
+                    target.as_deref(),
+                    parsed_preset,
+                    &image_path,
+                )
+                .map_err(|e| e.to_string())?;
+                println!(
+                    "initialized uibeni atelier: {}",
+                    report.manifest_path.display()
+                );
+                println!(
+                    "  copied reference: {} | profile: {} | metadata source: {} | artists: {}",
+                    report.copied_ref_rel_path,
+                    report.imported_profile_rel_path,
+                    report.metadata.source_kind,
+                    report.metadata.artist_tags.len()
+                );
+            } else {
+                let parsed_preset =
+                    InitPreset::parse(preset.as_deref().unwrap_or("hybrid"))
+                        .map_err(|e| e.to_string())?;
+                let manifest_path =
+                    init_workspace_with_options(&dir, &name, target.as_deref(), parsed_preset)
+                        .map_err(|e| e.to_string())?;
+                println!("initialized uibeni atelier: {}", manifest_path.display());
+            }
+            Ok(())
+        }
+        Command::InspectMeta { image_path, json } => {
+            let report = inspect_image_metadata_path(&image_path).map_err(|e| e.to_string())?;
+            if json {
+                let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+                println!("{text}");
+            } else {
+                println!(
+                    "Format: {} ({}x{}) | Source: {} | Generator: {}",
+                    report.format,
+                    report.width.map_or_else(|| "?".into(), |v| v.to_string()),
+                    report.height.map_or_else(|| "?".into(), |v| v.to_string()),
+                    report.source_kind,
+                    report.generator.as_deref().unwrap_or("unknown")
+                );
+                if let Some(ref model) = report.inferred_model {
+                    println!(
+                        "Model: {model} (source: {})",
+                        report.model_source.as_deref().unwrap_or("-")
+                    );
+                } else if let Some(ref model_src) = report.model_source {
+                    println!("Model: {model_src}");
+                }
+                if report.seed.is_some() || report.steps.is_some() || report.scale.is_some() {
+                    println!(
+                        "Params: seed={} steps={} scale={} cfg_rescale={} sampler={} schedule={} variety+={}",
+                        report.seed.map_or_else(|| "-".into(), |v| v.to_string()),
+                        report.steps.map_or_else(|| "-".into(), |v| v.to_string()),
+                        report.scale.map_or_else(|| "-".into(), |v| format!("{v:.2}")),
+                        report.cfg_rescale.map_or_else(|| "-".into(), |v| format!("{v:.2}")),
+                        report.sampler.as_deref().unwrap_or("-"),
+                        report.noise_schedule.as_deref().unwrap_or("-"),
+                        report.variety_plus.map_or_else(|| "-".into(), |v| v.to_string()),
+                    );
+                }
+                if !report.artist_tags.is_empty() {
+                    println!("Artists: {}", report.artist_tags.join(", "));
+                }
+                if !report.style_tags.is_empty() {
+                    println!("Style:   {}", report.style_tags.join(", "));
+                }
+                if let Some(ref prompt) = report.prompt {
+                    println!("Prompt:  {prompt}");
+                }
+                for (idx, ch) in report.characters.iter().enumerate() {
+                    println!("Char #{}: {}", idx + 1, ch.prompt);
+                    if !ch.negative_prompt.is_empty() {
+                        println!("  Neg:   {}", ch.negative_prompt);
+                    }
+                }
+                if let Some(ref neg) = report.negative_prompt {
+                    println!("Neg:     {neg}");
+                }
+            }
             Ok(())
         }
         Command::Plan {

@@ -9,7 +9,7 @@
 - **`crates/uibeni-core/`**: CLI·MCP·워커·Tauri 스튜디오가 공유하는 유일한 도메인 엔진.
   - `manifest.rs` · `planner.rs` · `presets.rs`: `uibeni.yaml` 파싱(YAML 1.2 strict booleans), 내장 감정·에치(`spicy`)·복장상태·프레이밍 프리셋 확장, 5부위 복장 가시성 선택(`@visible_outfit`), 자유 비정형 슬롯(`slots:`) 및 다중 규칙 슬롯 전개·`@winner` DAG 검증.
   - `profile.rs`: NovelAI/ComfyUI 네이티브 프로필, `extends` 상속 병합, 인라인 음수 태그 소거(`-tag`), 선택적 다중 캐릭터 슬롯(`optional`), ComfyUI UI 그래프 JSON → API JSON 자동 컴파일러.
-  - `novelai.rs` · `comfyui.rs`: 백엔드 HTTP/WebSocket 클라이언트(레인별 HTTP `Agent` Keep-Alive 재사용), V4.5/V5 Precise Reference 캔버스·버킷 정규화 및 V5 multipart 전송(`director_reference_images_cached`), `/upload/image` 캐싱, `/object_info/{class}` 선택 조회 + TTL 캐시, ComfyUI WS 바이너리 latent 프리뷰 파싱.
+  - `novelai.rs` · `comfyui.rs` · `meta.rs`: 백엔드 HTTP/WebSocket 클라이언트(레인별 HTTP `Agent` Keep-Alive 재사용), V4.5/V5 Precise Reference 비파괴 입력 `crop`·캔버스/버킷 정규화 및 V5 multipart 전송(`director_reference_images_cached`), PNG 청크(`tEXt`/`zTXt`/`iTXt`)·EXIF `UserComment`·NovelAI 알파 `stealth_pngcomp`/`stealth_pnginfo` 메타데이터 역추출, `/upload/image` 캐싱, `/object_info/{class}` 선택 조회 + TTL 캐시, ComfyUI WS 바이너리 latent 프리뷰 파싱.
   - `store.rs` · `worker.rs` · `live_stream.rs`: SQLite WAL(v3, `PRAGMA user_version = 3`) 큐·후보·선별·`export_ledger`·`upload_cache` 저장소(읽기 전용 경로 분리, 전 쓰기 `BEGIN IMMEDIATE`, 단조 `studio_rev` O(1) 지문, 후보 `dhash`/`sharpness`/Provenance `recipe_json`·계보 저장), 영속 멀티-레인 Lease 워커, 로컬 루프백 SSE 이벤트 스트림(`LiveEventServer`, 토큰 인증).
   - `cache.rs` · `ts_bindings.rs`: 매니페스트/프로필/워크플로/읽기 전용 DB 및 `RuntimeConfig` 상주 캐시, `ts-rs` 기반 Rust↔TS 타입 동기화(`web/generated/types.ts`).
   - `sheet.rs` · `imgops.rs`: 360px 콘텐츠 주소 썸네일(`.uibeni/thumbs/`), `thread_local` SIMD 리사이저 + 단일 패스 썸네일·`dhash`·`sharpness` 계산, 단건/메가 컨택트 시트(`inspect_roi`, DB 캐시 기반 `SAME?`/`BLUR?` 힌트).
@@ -17,7 +17,7 @@
   - `export.rs`: 크롭·리사이즈(불투명 RGB 직통 경로)·메타데이터 제거·알파 보존 WebP/PNG 증분 배포, 고아 정리, `uifumi_lorebook_block` 카탈로그 및 우이모리 실시간 삽화 엔진 호환 `illustration-profiles.json`(5부위 의상 `outer`+`top` 병합 포함) 자동 내보내기.
   - `service.rs` · `rpc.rs` · `config.rs` · `danbooru.rs` · `lib.rs`: 유스케이스 진입점(`unreject`, 시드/파라미터 변형 리롤, 병렬 `env status`), 스튜디오 RPC, Windows 파일 잠금 백오프 원자 쓰기(`write_atomic`), WinCred/환경변수 시크릿, 오프라인 Danbooru 사전, 공방 초기화 프리셋.
 - **`crates/uibeni-cli/` (`uibeni.exe`)**:
-  - `main.rs`: `init`, `plan`, `call`, `worker`, `auth`, `lock`/`unlock`, `ingest`, `gc`, `mcp` 서브커맨드.
+  - `main.rs`: `init` (`--from-image` 메타데이터 부트스트랩 포함), `inspect-meta`, `plan`, `call`, `worker`, `auth`, `lock`/`unlock`, `ingest`, `gc`, `mcp` 서브커맨드.
   - `mcp.rs`: 무토큰 stdio JSON-RPC MCP 서버(세션 단위 `RuntimeConfigCache` 보유, `SERVER_INSTRUCTIONS` + 6-Tool 스키마 정의의 단일 원본).
 - **`src-tauri/` (`uibeni-studio.exe`) + `web/`**:
   - 프롬프트 저작기가 아닌 **시각 비교·선별·크롭·실시간 프리뷰/큐 모니터·원클릭 배포** 전용 Tauri v2 + React 19 스튜디오(`StudioClient` 추상화로 Tauri/Demo 완전 분리, 오프라인 Pretendard 번들링, Vitest 회귀 테스트).
@@ -109,7 +109,7 @@ submitting ──▶ running (ComfyUI prompt_id 수신 / NAI 응답 대기)
 | 도구 | 목적 |
 | --- | --- |
 | `uibeni_env` | NovelAI 계정·Anlas·V5 게이지와 ComfyUI 연결·설치 모델·노드 스키마 확인 |
-| `uibeni_plan` | 매니페스트 검증, 슬롯 전개, DAG·예상 비용 확인 및 선택적 `preflight` 사전 점검 |
+| `uibeni_plan` | 매니페스트 검증, 슬롯 전개, DAG·예상 비용 확인, 선택적 `preflight` 사전 점검, 내장 프리셋 조회(`list_presets`), PNG/`stealth_pngcomp` 메타데이터 역추출(`inspect_meta`) |
 | `uibeni_batch` | 슬롯 생성(`enqueue`), 2단계 리파인(`refine`), 큐 제어, `uncertain` 회수(`recover`) |
 | `uibeni_review` | 후보 조회, 단건/메가 시트(`inspect_roi`, `inline_image`, `SAME?`/`BLUR?`), 일괄 판정(`decide`), 외부 보정(`prepare_edit`/`ingest`) |
 | `uibeni_export` | 크롭·메타 제거·증분 WebP/PNG 배포, 고아 정리(`prune_orphans`), 로어북 카탈로그 반환 |
