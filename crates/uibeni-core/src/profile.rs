@@ -19,6 +19,10 @@ pub const NOVELAI_SAMPLERS: &[&str] = &[
     "k_dpmpp_2m",
     "k_dpmpp_sde",
 ];
+pub const NOVELAI_EFFORTS: &[&str] = &["high", "medium"];
+pub const NOVELAI_MEDIUM_EFFORT_MODEL: &str = "nai-diffusion-5-full-medium";
+pub const NOVELAI_VARIETY_BASE_SIGMA: f64 = 58.0;
+pub const NOVELAI_VARIETY_SIGMA_1MP: f64 = 59.04722600415217;
 
 // https://docs.novelai.net/en/subscription (2026-11-20): Opus free tier caps at 28 steps and 1024x1024 area.
 pub const NOVELAI_FREE_MAX_STEPS: u32 = 28;
@@ -61,11 +65,35 @@ pub struct Position2D {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(untagged)]
+enum CharacterPositionInput {
+    Auto(String),
+    Fixed(Position2D),
+}
+
+fn deserialize_optional_position<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<Position2D>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::<CharacterPositionInput>::deserialize(deserializer)?;
+    match opt {
+        None => Ok(None),
+        Some(CharacterPositionInput::Fixed(pos)) => Ok(Some(pos)),
+        Some(CharacterPositionInput::Auto(s)) if s.trim().eq_ignore_ascii_case("auto") => Ok(None),
+        Some(CharacterPositionInput::Auto(other)) => Err(serde::de::Error::custom(format!(
+            "invalid character position '{other}' (expected {{ x, y }} or 'auto')"
+        ))),
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct NovelAiCharacterSpec {
     pub prompt: String,
     #[serde(default)]
     pub negative_prompt: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_optional_position")]
     pub position: Option<Position2D>,
     #[serde(default)]
     pub optional: Option<bool>,
@@ -131,8 +159,16 @@ pub struct NovelAiProfile {
     pub sampler: String,
     #[serde(default = "default_nai_noise_schedule")]
     pub noise_schedule: String,
-    #[serde(default)]
+    #[serde(default = "default_nai_cfg_rescale")]
     pub cfg_rescale: f64,
+    #[serde(default = "default_nai_quality_toggle")]
+    pub quality_toggle: bool,
+    #[serde(default)]
+    pub uc_preset: u8,
+    #[serde(default)]
+    pub variety_plus: bool,
+    #[serde(default)]
+    pub effort: Option<String>,
     #[serde(default = "default_nai_timeout_ms")]
     pub timeout_ms: u64,
     #[serde(default = "default_nai_jitter_min_ms")]
@@ -153,7 +189,7 @@ pub struct NovelAiProfile {
 }
 
 fn default_nai_model() -> String {
-    "nai-diffusion-4-5-full".to_string()
+    "nai-diffusion-5-full".to_string()
 }
 fn default_nai_width() -> u32 {
     832
@@ -165,13 +201,19 @@ fn default_nai_steps() -> u32 {
     28
 }
 fn default_nai_scale() -> f64 {
-    5.0
+    5.2
 }
 fn default_nai_sampler() -> String {
     "k_euler_ancestral".to_string()
 }
 fn default_nai_noise_schedule() -> String {
     "karras".to_string()
+}
+fn default_nai_cfg_rescale() -> f64 {
+    0.3
+}
+fn default_nai_quality_toggle() -> bool {
+    true
 }
 fn default_nai_timeout_ms() -> u64 {
     120_000
@@ -268,6 +310,10 @@ pub struct ResolvedNovelAiSpec {
     pub sampler: String,
     pub noise_schedule: String,
     pub cfg_rescale: f64,
+    pub quality_toggle: bool,
+    pub uc_preset: u8,
+    pub variety_plus: bool,
+    pub effort: Option<String>,
     pub timeout_ms: u64,
     pub jitter_min_ms: u64,
     pub jitter_max_ms: u64,
@@ -311,11 +357,37 @@ pub struct ResolvedComfyUiSpec {
 }
 
 pub fn novelai_is_v5_precise_reference_model(model: &str) -> bool {
-    matches!(model, "nai-diffusion-5-full" | "nai-diffusion-5-curated")
+    matches!(
+        model.trim(),
+        "nai-diffusion-5-full" | "nai-diffusion-5-curated" | NOVELAI_MEDIUM_EFFORT_MODEL
+    )
 }
 
 pub fn novelai_supports_precise_reference(model: &str) -> bool {
     model.starts_with("nai-diffusion-4-5") || novelai_is_v5_precise_reference_model(model)
+}
+
+pub fn novelai_is_medium_effort(model: &str, effort: Option<&str>) -> bool {
+    let trimmed = model.trim();
+    trimmed == NOVELAI_MEDIUM_EFFORT_MODEL
+        || (trimmed == "nai-diffusion-5-full" && effort == Some("medium"))
+}
+
+pub fn novelai_effective_model(model: &str, effort: Option<&str>) -> String {
+    if novelai_is_medium_effort(model, effort) {
+        NOVELAI_MEDIUM_EFFORT_MODEL.to_string()
+    } else {
+        model.trim().to_string()
+    }
+}
+
+pub fn novelai_variety_sigma(width: u32, height: u32) -> f64 {
+    let area = (u64::from(width) * u64::from(height)).max(64 * 64);
+    if area == 1024 * 1024 {
+        return NOVELAI_VARIETY_SIGMA_1MP;
+    }
+    let raw = NOVELAI_VARIETY_BASE_SIGMA * ((area as f64) / (832.0 * 1216.0)).sqrt();
+    (raw * 1e12).round() / 1e12
 }
 
 pub fn resolve_novelai_reference_caption(
@@ -566,6 +638,37 @@ pub fn validate_profile_structure(profile: &RenderProfile) -> Result<()> {
                     "unsupported NovelAI sampler '{}'",
                     nai.sampler
                 )));
+            }
+            if !nai.cfg_rescale.is_finite() || !(0.0..=1.0).contains(&nai.cfg_rescale) {
+                return Err(UibeniError::Profile(format!(
+                    "NovelAI cfg_rescale must be 0.0..=1.0, got {}",
+                    nai.cfg_rescale
+                )));
+            }
+            if nai.uc_preset > 2 {
+                return Err(UibeniError::Profile(format!(
+                    "NovelAI uc_preset must be 0..=2, got {}",
+                    nai.uc_preset
+                )));
+            }
+            if let Some(ref effort) = nai.effort {
+                if !NOVELAI_EFFORTS.contains(&effort.as_str()) {
+                    return Err(UibeniError::Profile(format!(
+                        "unsupported NovelAI effort '{}' (expected 'high' or 'medium')",
+                        effort
+                    )));
+                }
+                if effort == "medium"
+                    && !matches!(
+                        nai.model.trim(),
+                        "nai-diffusion-5-full" | NOVELAI_MEDIUM_EFFORT_MODEL
+                    )
+                {
+                    return Err(UibeniError::Profile(format!(
+                        "NovelAI effort 'medium' requires model 'nai-diffusion-5-full', got '{}'",
+                        nai.model
+                    )));
+                }
             }
             if nai.jitter_max_ms < nai.jitter_min_ms {
                 return Err(UibeniError::Profile(format!(
@@ -1373,11 +1476,17 @@ pub fn resolve_novelai_spec(
         None
     };
 
+    let effective_model = novelai_effective_model(&nai.model, nai.effort.as_deref());
+    let effective_steps = if novelai_is_medium_effort(&nai.model, nai.effort.as_deref()) {
+        14
+    } else {
+        nai.steps
+    };
     let estimated_anlas = estimate_novelai_anlas(
-        &nai.model,
+        &effective_model,
         nai.width,
         nai.height,
-        nai.steps,
+        effective_steps,
         references.len(),
     )?;
 
@@ -1390,6 +1499,10 @@ pub fn resolve_novelai_spec(
         sampler: nai.sampler.clone(),
         noise_schedule: nai.noise_schedule.clone(),
         cfg_rescale: nai.cfg_rescale,
+        quality_toggle: nai.quality_toggle,
+        uc_preset: nai.uc_preset,
+        variety_plus: nai.variety_plus,
+        effort: nai.effort.clone(),
         timeout_ms: nai.timeout_ms,
         jitter_min_ms: nai.jitter_min_ms,
         jitter_max_ms: nai.jitter_max_ms,

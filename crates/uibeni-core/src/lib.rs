@@ -93,14 +93,17 @@ steps: 28
 scale: 5.2
 sampler: k_euler_ancestral
 noise_schedule: karras
-cfg_rescale: 0.0
+cfg_rescale: 0.3
+quality_toggle: true
+uc_preset: 0
+variety_plus: true
 jitter_min_ms: 1500
 jitter_max_ms: 3000
-base_caption: "ultra complexity, year 2025, 0.8::yoneyama mai ::, 0.65::kadeart ::, 0.45::rhasta ::, 1.15::taut ultra-fine colored ink lineart, nuanced desaturated shadow tones, crisp rim lighting, satin and dewy specular highlights, rich layered anime coloring ::, {{cast_tags | 1girl, solo}}, {{framing_tags}}. {{scene_prose}}"
-negative_prompt: "lowres, artistic error, worst quality, bad quality, jpeg artifacts, blurry, bad anatomy, bad hands, extra digits, fewer digits, extra arms, watermark, signature, text, logo, username, speech bubble, multiple views, comic panels, realistic, photorealistic, 3d, western comic, realistic nose shading, muddy grey skin, flat lighting, simple cel shading, {{scene_neg}}"
+base_caption: "{{cast_tags | 1girl, solo}}, {{framing_tags}}, high complexity, year 2025, 0.65::artist:yoneyama mai ::, 0.5::artist:kadeart ::, delicate colored lineart, soft directional lighting, refined anime coloring. {{scene_prose}}"
+negative_prompt: "lowres, artistic error, worst quality, bad quality, very displeasing, jpeg artifacts, blurry, bad anatomy, bad hands, extra digits, fewer digits, extra arms, watermark, signature, text, logo, username, speech bubble, multiple views, comic panels, chromatic aberration, dithering, halftone, screentone, mismatched pupils, realistic, photorealistic, 3d, western comic, flat lighting, {{scene_neg}}"
 characters:
-  - prompt: "girl, 1.12::delicate anime face, lush upper eyelashes, minimal nose line, small dainty lips ::, {{char_tags}}. {{char_prose}}"
-    negative_prompt: "realistic, photorealistic, 3d, western comic, thick lips, realistic nose bridge, rough muddy skin, asymmetrical eyes, bad hands, extra fingers, extra arms, {{char_neg}}, {{emotion_neg}}"
+  - prompt: "{{char_subject | girl}}, {{char_tags}}. {{char_prose}}"
+    negative_prompt: "realistic, photorealistic, 3d, bad hands, extra fingers, extra arms, asymmetrical eyes, {{char_neg}}, {{emotion_neg}}"
     position:
       x: 0.5
       y: 0.52
@@ -120,14 +123,17 @@ steps: 28
 scale: 5.3
 sampler: k_euler_ancestral
 noise_schedule: karras
-cfg_rescale: 0.0
+cfg_rescale: 0.3
+quality_toggle: true
+uc_preset: 0
+variety_plus: true
 jitter_min_ms: 1500
 jitter_max_ms: 3000
-base_caption: "ultra complexity, year 2025, 0.75::yoneyama mai ::, 0.7::kadeart ::, 0.5::rhasta ::, 1.16::luminous dewy skin, soft subsurface blush, delicate collarbone and supple body contours, translucent satin fabric highlights, intimate atmospheric rim lighting ::, {{cast_tags | 1girl, solo}}, {{framing_tags}}. {{scene_prose}}"
-negative_prompt: "lowres, artistic error, worst quality, bad quality, jpeg artifacts, blurry, bad anatomy, bad hands, extra digits, fewer digits, extra arms, watermark, signature, text, logo, username, speech bubble, multiple views, comic panels, realistic, photorealistic, 3d, western comic, harsh plastic skin, muddy grey skin, flat lighting, {{scene_neg}}"
+base_caption: "{{cast_tags | 1girl, solo}}, {{framing_tags}}, high complexity, year 2025, 0.6::artist:fkey ::, 0.5::artist:ningen mame ::, taut colored lineart, soft subsurface blush, warm intimate rim lighting, satin fabric sheen. {{scene_prose}}"
+negative_prompt: "lowres, artistic error, worst quality, bad quality, very displeasing, jpeg artifacts, blurry, bad anatomy, bad hands, extra digits, fewer digits, extra arms, watermark, signature, text, logo, username, speech bubble, multiple views, comic panels, chromatic aberration, dithering, halftone, screentone, mismatched pupils, realistic, photorealistic, 3d, western comic, harsh plastic skin, flat lighting, {{scene_neg}}"
 characters:
-  - prompt: "girl, 1.12::delicate alluring anime face, lush dewy eyelashes, glossy lips, soft skin sheen ::, {{char_tags}}. {{char_prose}}"
-    negative_prompt: "realistic, photorealistic, 3d, western comic, thick lips, realistic nose bridge, rough muddy skin, asymmetrical eyes, bad hands, extra fingers, extra arms, {{char_neg}}, {{emotion_neg}}"
+  - prompt: "{{char_subject | girl}}, {{char_tags}}. {{char_prose}}"
+    negative_prompt: "realistic, photorealistic, 3d, bad hands, extra fingers, extra arms, asymmetrical eyes, {{char_neg}}, {{emotion_neg}}"
     position:
       x: 0.5
       y: 0.53
@@ -147,11 +153,14 @@ steps: 28
 scale: 5.2
 sampler: k_euler_ancestral
 noise_schedule: karras
-cfg_rescale: 0.0
+cfg_rescale: 0.3
+quality_toggle: true
+uc_preset: 0
+variety_plus: true
 jitter_min_ms: 1500
 jitter_max_ms: 3000
-base_caption: "ultra complexity, year 2025, 0.8::yoneyama mai ::, 0.65::kadeart ::, 0.45::rhasta ::, 1.15::taut ultra-fine colored ink lineart, nuanced desaturated shadow tones, crisp rim lighting, satin and dewy specular highlights, rich layered anime coloring ::, {{cast_tags}}, {{framing_tags}}. {{scene_prose}}"
-negative_prompt: "lowres, artistic error, worst quality, bad quality, jpeg artifacts, blurry, bad anatomy, bad hands, extra digits, fewer digits, extra arms, watermark, signature, text, logo, username, speech bubble, multiple views, comic panels, realistic, photorealistic, 3d, western comic, muddy grey skin, flat lighting, {{scene_neg}}"
+base_caption: "{{cast_tags}}, {{framing_tags}}, high complexity, year 2025, 0.65::artist:yoneyama mai ::, 0.5::artist:kadeart ::, delicate colored lineart, soft directional lighting, refined anime coloring. {{scene_prose}}"
+negative_prompt: "lowres, artistic error, worst quality, bad quality, very displeasing, jpeg artifacts, blurry, bad anatomy, bad hands, extra digits, fewer digits, extra arms, watermark, signature, text, logo, username, speech bubble, multiple views, comic panels, chromatic aberration, dithering, halftone, screentone, mismatched pupils, realistic, photorealistic, 3d, western comic, flat lighting, {{scene_neg}}"
 characters:
   - prompt: "{{char1_prompt}}"
     negative_prompt: "realistic, 3d, bad hands, extra fingers, {{char1_neg}}"
@@ -175,11 +184,14 @@ steps: 28
 scale: 5.2
 sampler: k_euler_ancestral
 noise_schedule: karras
-cfg_rescale: 0.0
+cfg_rescale: 0.3
+quality_toggle: true
+uc_preset: 0
+variety_plus: true
 jitter_min_ms: 1500
 jitter_max_ms: 3000
-base_caption: "ultra complexity, year 2025, 0.8::yoneyama mai ::, 0.65::kadeart ::, 0.45::rhasta ::, 1.15::taut ultra-fine colored ink lineart, nuanced desaturated shadow tones, crisp rim lighting, satin and dewy specular highlights, rich layered anime coloring ::, {{framing_tags}}. {{scene_prose}}"
-negative_prompt: "lowres, artistic error, worst quality, bad quality, jpeg artifacts, blurry, watermark, signature, text, logo, username, speech bubble, multiple views, comic panels, realistic, photorealistic, 3d, western comic, flat lighting, simple cel shading"
+base_caption: "{{framing_tags}}, high complexity, year 2025, 0.65::artist:yoneyama mai ::, 0.5::artist:kadeart ::, delicate colored lineart, crisp rim lighting, refined anime coloring. {{scene_prose}}"
+negative_prompt: "lowres, artistic error, worst quality, bad quality, very displeasing, jpeg artifacts, blurry, watermark, signature, text, logo, username, speech bubble, multiple views, comic panels, chromatic aberration, dithering, halftone, screentone, realistic, photorealistic, 3d, western comic, flat lighting"
 characters: []
 "#;
 
