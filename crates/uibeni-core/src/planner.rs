@@ -1,9 +1,10 @@
 use crate::{
     error::{Result, UibeniError},
     manifest::{
-        validate_identifier, validate_manifest, AxisItem, AxisSelector, ExportFormat,
+        validate_identifier, validate_manifest, AxisItem, AxisSelector, CustomSlot, ExportFormat,
         SelectionState, SlotRole, SlotRule, StudioManifest,
     },
+    presets::select_visible_outfit,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -31,6 +32,8 @@ pub struct ResolvedSlot {
     pub export_format: Option<ExportFormat>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_dimension: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when_to_use: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub axis_values: BTreeMap<String, String>,
     pub vars: BTreeMap<String, String>,
@@ -135,34 +138,20 @@ pub fn resolve_slot_plan(manifest: &StudioManifest) -> Result<SlotPlanSummary> {
 
             let output_rel_path = resolve_output_path(
                 manifest,
-                rule,
+                rule.role,
                 effective_output_template.as_deref(),
                 slot_export_format.as_ref(),
                 &slot_id,
                 &combo,
             )?;
-            let mut vars = BTreeMap::new();
-            let mut deps = BTreeSet::new();
-
-            for (key, raw_template) in &raw_vars {
-                let rendered = render_template(raw_template, &combo)?;
-                let mut winners = extract_winner_refs(&rendered);
-                let mut cleaned = rendered.clone();
-
-                for target_id in winners.drain(..) {
-                    if target_id == slot_id {
-                        let self_token = format!("@winner({target_id})");
-                        cleaned = cleaned.replace(&self_token, "").trim().to_string();
-                    } else {
-                        validate_identifier(&target_id)?;
-                        deps.insert(target_id);
-                    }
-                }
-
-                if !cleaned.is_empty() {
-                    vars.insert(key.clone(), cleaned);
-                }
-            }
+            let when_to_use = if let Some(ref w_tpl) = rule.when_to_use_template {
+                let rendered = render_template(w_tpl, &combo)?;
+                let trimmed = rendered.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            } else {
+                infer_combo_when_to_use(&combo)
+            };
+            let (vars, deps) = resolve_vars_and_deps(&slot_id, &raw_vars, Some(&combo))?;
 
             let axis_values: BTreeMap<String, String> = combo
                 .iter()
@@ -179,9 +168,10 @@ pub fn resolve_slot_plan(manifest: &StudioManifest) -> Result<SlotPlanSummary> {
                     output_rel_path,
                     export_format: slot_export_format,
                     max_dimension: slot_max_dimension,
+                    when_to_use,
                     axis_values,
                     vars,
-                    depends_on: deps.into_iter().collect(),
+                    depends_on: deps,
                     depth: 0,
                     is_anchor: false,
                     selection: SelectionState::Empty,
@@ -190,6 +180,14 @@ pub fn resolve_slot_plan(manifest: &StudioManifest) -> Result<SlotPlanSummary> {
                 },
             );
         }
+    }
+
+    for custom in &manifest.slots {
+        let slot = expand_custom_slot(manifest, custom)?;
+        if slots_by_id.contains_key(&slot.id) {
+            return Err(UibeniError::DuplicateSlot(slot.id));
+        }
+        slots_by_id.insert(slot.id.clone(), slot);
     }
 
     let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -395,9 +393,103 @@ fn select_axis_items<'a>(
     }
 }
 
+fn infer_combo_when_to_use(combo: &BTreeMap<String, &AxisItem>) -> Option<String> {
+    let mut parts = Vec::new();
+    for item in combo.values() {
+        if let Some(w) = item.fields.get("when_to_use") {
+            let trimmed = w.trim();
+            if !trimmed.is_empty() {
+                parts.push(trimmed);
+            }
+        }
+    }
+    (!parts.is_empty()).then(|| parts.join(" / "))
+}
+
+fn resolve_vars_and_deps(
+    slot_id: &str,
+    raw_vars: &BTreeMap<String, String>,
+    combo: Option<&BTreeMap<String, &AxisItem>>,
+) -> Result<(BTreeMap<String, String>, Vec<String>)> {
+    let mut vars = BTreeMap::new();
+    let mut deps = BTreeSet::new();
+
+    for (key, raw_template) in raw_vars {
+        let rendered = match combo {
+            Some(c) => render_template(raw_template, c)?,
+            None => raw_template.clone(),
+        };
+        let mut winners = extract_winner_refs(&rendered);
+        let mut cleaned = rendered.clone();
+
+        for target_id in winners.drain(..) {
+            if target_id == slot_id {
+                let self_token = format!("@winner({target_id})");
+                cleaned = cleaned.replace(&self_token, "").trim().to_string();
+            } else {
+                validate_identifier(&target_id)?;
+                deps.insert(target_id);
+            }
+        }
+
+        if !cleaned.is_empty() {
+            vars.insert(key.clone(), cleaned);
+        }
+    }
+
+    Ok((vars, deps.into_iter().collect()))
+}
+
+fn expand_custom_slot(manifest: &StudioManifest, custom: &CustomSlot) -> Result<ResolvedSlot> {
+    let slot_id = custom.id.trim().to_string();
+    validate_identifier(&slot_id)?;
+
+    let empty_combo = BTreeMap::new();
+    let output_rel_path = resolve_output_path(
+        manifest,
+        custom.role,
+        custom.output_path.as_deref(),
+        custom.export_format.as_ref(),
+        &slot_id,
+        &empty_combo,
+    )?;
+    let (vars, depends_on) = resolve_vars_and_deps(&slot_id, &custom.vars, None)?;
+    let when_to_use = custom
+        .when_to_use
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(String::from);
+
+    Ok(ResolvedSlot {
+        id: slot_id,
+        role: custom.role,
+        profile: custom
+            .profile
+            .clone()
+            .or_else(|| manifest.default_profile.clone()),
+        refine_profile: custom
+            .refine_profile
+            .clone()
+            .or_else(|| manifest.default_refine_profile.clone()),
+        output_rel_path,
+        export_format: custom.export_format.clone(),
+        max_dimension: custom.max_dimension,
+        when_to_use,
+        axis_values: BTreeMap::new(),
+        vars,
+        depends_on,
+        depth: 0,
+        is_anchor: false,
+        selection: SelectionState::Empty,
+        candidate_count: 0,
+        estimated_anlas: 0,
+    })
+}
+
 fn resolve_output_path(
     manifest: &StudioManifest,
-    rule: &SlotRule,
+    role: SlotRole,
     output_template_override: Option<&str>,
     export_format_override: Option<&ExportFormat>,
     slot_id: &str,
@@ -410,7 +502,7 @@ fn resolve_output_path(
     let format = export_format_override
         .or_else(|| manifest.target.as_ref().map(|target| &target.format))
         .unwrap_or(&default_fmt);
-    match rule.role {
+    match role {
         SlotRole::Icon => Ok(manifest
             .target
             .as_ref()
@@ -428,7 +520,7 @@ fn resolve_output_path(
     }
 }
 
-fn render_template(template: &str, combo: &BTreeMap<String, &AxisItem>) -> Result<String> {
+fn render_placeholders(template: &str, combo: &BTreeMap<String, &AxisItem>) -> Result<String> {
     let mut output = String::with_capacity(template.len());
     let mut rest = template;
 
@@ -440,36 +532,85 @@ fn render_template(template: &str, combo: &BTreeMap<String, &AxisItem>) -> Resul
                 "unclosed template placeholder in '{template}'"
             )));
         };
-        let expr = after_open[..end].trim();
+        let raw_expr = after_open[..end].trim();
+        let (expr, optional) = match raw_expr.strip_suffix('?') {
+            Some(stripped) => (stripped.trim(), true),
+            None => (raw_expr, false),
+        };
         let Some((axis_name, field_name)) = expr.split_once('.') else {
             return Err(UibeniError::Manifest(format!(
-                "invalid template placeholder '{{{{{expr}}}}}' (expected axis.field)"
+                "invalid template placeholder '{{{{{raw_expr}}}}}' (expected axis.field or axis.field?)"
             )));
         };
-        let item = combo.get(axis_name).ok_or_else(|| {
-            UibeniError::Manifest(format!(
-                "template placeholder '{{{{{expr}}}}}' references axis '{axis_name}' not bound by rule"
-            ))
-        })?;
-        let value = if field_name == "id" {
-            item.id.as_str()
-        } else {
-            item.fields
-                .get(field_name)
-                .map(String::as_str)
-                .ok_or_else(|| {
-                    UibeniError::Manifest(format!(
-                        "axis '{axis_name}' item '{}' has no field '{field_name}'",
-                        item.id
-                    ))
-                })?
+        let Some(item) = combo.get(axis_name) else {
+            if optional {
+                rest = &after_open[end + 2..];
+                continue;
+            }
+            return Err(UibeniError::Manifest(format!(
+                "template placeholder '{{{{{raw_expr}}}}}' references axis '{axis_name}' not bound by rule"
+            )));
         };
-        output.push_str(value);
+        let value = if field_name == "id" {
+            Some(item.id.as_str())
+        } else {
+            item.fields.get(field_name).map(String::as_str)
+        };
+        match value {
+            Some(val) => output.push_str(val),
+            None if optional => {}
+            None => {
+                return Err(UibeniError::Manifest(format!(
+                    "axis '{axis_name}' item '{}' has no field '{field_name}'",
+                    item.id
+                )));
+            }
+        }
         rest = &after_open[end + 2..];
     }
 
     output.push_str(rest);
     Ok(output)
+}
+
+fn render_template(template: &str, combo: &BTreeMap<String, &AxisItem>) -> Result<String> {
+    let expanded = render_placeholders(template, combo)?;
+    render_visible_outfit_calls(&expanded, combo)
+}
+
+fn render_visible_outfit_calls(
+    input: &str,
+    combo: &BTreeMap<String, &AxisItem>,
+) -> Result<String> {
+    const PREFIX: &str = "@visible_outfit(";
+    if !input.contains(PREFIX) {
+        return Ok(input.to_string());
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(start) = rest.find(PREFIX) {
+        out.push_str(&rest[..start]);
+        let after = &rest[start + PREFIX.len()..];
+        let Some(end) = after.find(')') else {
+            return Err(UibeniError::Manifest(format!(
+                "unclosed @visible_outfit(...) in '{input}'"
+            )));
+        };
+        let inner = after[..end].trim();
+        let (axis_name, framing_hint) = match inner.split_once(',') {
+            Some((a, f)) => (a.trim(), f.trim()),
+            None => (inner, "upper body"),
+        };
+        let item = combo.get(axis_name).ok_or_else(|| {
+            UibeniError::Manifest(format!(
+                "@visible_outfit references axis '{axis_name}' not bound by rule"
+            ))
+        })?;
+        out.push_str(select_visible_outfit(item, framing_hint));
+        rest = &after[end + 1..];
+    }
+    out.push_str(rest);
+    Ok(out)
 }
 
 pub(crate) fn extract_winner_refs(value: &str) -> Vec<String> {
@@ -732,5 +873,138 @@ rules:
             sleep_def.vars.get("emotion_tags").map(String::as_str),
             Some("sleepy drowsy")
         );
+    }
+
+    #[test]
+    fn presets_five_part_visible_outfit_optional_fields_and_freeform_slots_work_together() {
+        let yaml = r#"
+version: 1
+name: preset-and-bespoke-test
+default_profile: profiles/nai_v5_spicy.yaml
+target:
+  uifumi_bot_dir: ../bot
+axes:
+  outfit:
+    - id: KnightUniform
+      fields:
+        head: "hair ribbon"
+        outer: "white capelet"
+        top: "navy tunic, gold trim"
+        bottom: "pleated skirt"
+        legs: "black thighhighs"
+        feet: "armored boots"
+  emotion:
+    presets: [core6, spicy]
+    exclude: [Surprised]
+    items:
+      - id: Default
+        fields:
+          tags: "calm expression, noble poise"
+      - id: CustomBlush
+        fields:
+          framing: "full body"
+          tags: "shy smile, blush"
+          when_to_use: "전신 수줍음 연출"
+rules:
+  - name: knight-cuts
+    role: inline
+    id_template: "Char_{{outfit.id}}_{{emotion.id}}"
+    matrix:
+      outfit: [KnightUniform]
+      emotion: [Default, Blush, WetCling, CustomBlush]
+    vars:
+      framing_tags: "{{emotion.framing}}"
+      outfit_vis: "@visible_outfit(outfit, {{emotion.framing}})"
+      extra_opt: "{{outfit.nonexistent?}}{{unbound_axis.foo?}}"
+slots:
+  - id: Duo_Campfire_Event
+    role: inline
+    profile: profiles/nai_v5_duo.yaml
+    when_to_use: "모닥불 야영 중 두 검의 정령이 나란히 기대어 쉬는 특별 이벤트"
+    vars:
+      anchor_ref: "@winner(Char_KnightUniform_Default)"
+      scene_prose: "Warm campfire sparks under starry night sky."
+"#;
+        let manifest = parse_manifest(yaml).unwrap();
+        let emotion_ids: Vec<&str> = manifest.axes["emotion"]
+            .iter()
+            .map(|i| i.id.as_str())
+            .collect();
+        assert!(emotion_ids.contains(&"Default"));
+        assert!(emotion_ids.contains(&"AllureTease"));
+        assert!(emotion_ids.contains(&"WetCling"));
+        assert!(emotion_ids.contains(&"CustomBlush"));
+        assert!(!emotion_ids.contains(&"Surprised"));
+
+        let plan = resolve_slot_plan(&manifest).unwrap();
+        assert_eq!(plan.total_slots, 5);
+        assert_eq!(plan.anchor_slots, 1);
+        assert_eq!(plan.max_depth, 1);
+
+        let default_slot = plan
+            .slots
+            .iter()
+            .find(|s| s.id == "Char_KnightUniform_Default")
+            .unwrap();
+        assert!(default_slot.is_anchor);
+        assert_eq!(
+            default_slot.vars.get("outfit_vis").map(String::as_str),
+            Some("hair ribbon, white capelet, navy tunic, gold trim")
+        );
+        assert!(!default_slot.vars.contains_key("extra_opt"));
+        assert_eq!(
+            default_slot.when_to_use.as_deref(),
+            Some("평시 기본 대화 및 자연스러운 대면")
+        );
+
+        let blush_slot = plan
+            .slots
+            .iter()
+            .find(|s| s.id == "Char_KnightUniform_Blush")
+            .unwrap();
+        let blush_vis = blush_slot.vars.get("outfit_vis").unwrap();
+        assert!(blush_vis.contains("hair ribbon"));
+        assert!(blush_vis.contains("navy tunic"));
+        assert!(!blush_vis.contains("white capelet"));
+        assert!(!blush_vis.contains("pleated skirt"));
+        assert!(!blush_vis.contains("armored boots"));
+
+        let wet_slot = plan
+            .slots
+            .iter()
+            .find(|s| s.id == "Char_KnightUniform_WetCling")
+            .unwrap();
+        let wet_vis = wet_slot.vars.get("outfit_vis").unwrap();
+        assert!(wet_vis.contains("pleated skirt"));
+        assert!(wet_vis.contains("black thighhighs"));
+        assert!(!wet_vis.contains("armored boots"));
+
+        let full_slot = plan
+            .slots
+            .iter()
+            .find(|s| s.id == "Char_KnightUniform_CustomBlush")
+            .unwrap();
+        assert!(full_slot
+            .vars
+            .get("outfit_vis")
+            .unwrap()
+            .contains("armored boots"));
+
+        let bespoke = plan
+            .slots
+            .iter()
+            .find(|s| s.id == "Duo_Campfire_Event")
+            .unwrap();
+        assert_eq!(bespoke.depth, 1);
+        assert_eq!(bespoke.depends_on, vec!["Char_KnightUniform_Default"]);
+        assert_eq!(
+            bespoke.profile.as_deref(),
+            Some("profiles/nai_v5_duo.yaml")
+        );
+        assert!(bespoke
+            .when_to_use
+            .as_deref()
+            .unwrap()
+            .contains("모닥불 야영"));
     }
 }

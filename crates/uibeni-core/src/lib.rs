@@ -10,6 +10,7 @@ pub mod live_stream;
 pub mod manifest;
 pub mod novelai;
 pub mod planner;
+pub mod presets;
 pub mod profile;
 pub mod rpc;
 pub mod service;
@@ -36,6 +37,7 @@ pub enum InitPreset {
     Hybrid,
     NaiV45,
     NaiV5,
+    NaiV5Spicy,
     ComfyAnimaIlxl,
 }
 
@@ -45,9 +47,12 @@ impl InitPreset {
             "hybrid" | "" => Ok(Self::Hybrid),
             "nai-v45" | "nai_v45" | "v45" => Ok(Self::NaiV45),
             "nai-v5" | "nai_v5" | "v5" => Ok(Self::NaiV5),
+            "nai-v5-spicy" | "nai_v5_spicy" | "v5-spicy" | "v5_spicy" | "spicy" => {
+                Ok(Self::NaiV5Spicy)
+            }
             "comfy-anima-ilxl" | "comfy_anima_ilxl" | "comfy" => Ok(Self::ComfyAnimaIlxl),
             other => Err(UibeniError::Manifest(format!(
-                "unknown init preset '{other}' (expected hybrid|nai-v45|nai-v5|comfy-anima-ilxl)"
+                "unknown init preset '{other}' (expected hybrid|nai-v45|nai-v5|nai-v5-spicy|comfy-anima-ilxl)"
             ))),
         }
     }
@@ -92,13 +97,68 @@ cfg_rescale: 0.0
 jitter_min_ms: 1500
 jitter_max_ms: 3000
 base_caption: "ultra complexity, year 2025, 0.8::yoneyama mai ::, 0.65::kadeart ::, 0.45::rhasta ::, 1.15::taut ultra-fine colored ink lineart, nuanced desaturated shadow tones, crisp rim lighting, satin and dewy specular highlights, rich layered anime coloring ::, 1girl, solo, {{framing_tags}}. {{scene_prose}}"
-negative_prompt: "lowres, artistic error, worst quality, bad quality, jpeg artifacts, blurry, bad anatomy, bad hands, extra digits, fewer digits, extra arms, watermark, signature, text, logo, username, speech bubble, multiple views, comic panels, realistic, photorealistic, 3d, western comic, realistic nose shading, muddy grey skin, flat lighting, simple cel shading"
+negative_prompt: "lowres, artistic error, worst quality, bad quality, jpeg artifacts, blurry, bad anatomy, bad hands, extra digits, fewer digits, extra arms, watermark, signature, text, logo, username, speech bubble, multiple views, comic panels, realistic, photorealistic, 3d, western comic, realistic nose shading, muddy grey skin, flat lighting, simple cel shading, {{scene_neg}}"
 characters:
-  - prompt: "girl, 1.12::delicate anime face, lush upper eyelashes, minimal nose line, small dainty lips ::. {{char_prose}}"
-    negative_prompt: "realistic, photorealistic, 3d, western comic, thick lips, realistic nose bridge, rough muddy skin, asymmetrical eyes, bad hands, extra fingers, extra arms"
+  - prompt: "girl, 1.12::delicate anime face, lush upper eyelashes, minimal nose line, small dainty lips ::, {{char_tags}}. {{char_prose}}"
+    negative_prompt: "realistic, photorealistic, 3d, western comic, thick lips, realistic nose bridge, rough muddy skin, asymmetrical eyes, bad hands, extra fingers, extra arms, {{char_neg}}, {{emotion_neg}}"
     position:
       x: 0.5
       y: 0.52
+"#;
+
+const STARTER_NAI_V5_SPICY_PROFILE: &str = r#"backend: novelai
+model: nai-diffusion-5-full
+width: 832
+height: 1216
+steps: 28
+scale: 5.3
+sampler: k_euler_ancestral
+noise_schedule: karras
+cfg_rescale: 0.0
+jitter_min_ms: 1500
+jitter_max_ms: 3000
+base_caption: "ultra complexity, year 2025, 0.75::yoneyama mai ::, 0.7::kadeart ::, 0.5::rhasta ::, 1.16::luminous dewy skin, soft subsurface blush, delicate collarbone and supple body contours, translucent satin fabric highlights, intimate atmospheric rim lighting ::, {{cast_tags}}, {{framing_tags}}. {{scene_prose}}"
+negative_prompt: "lowres, artistic error, worst quality, bad quality, jpeg artifacts, blurry, bad anatomy, bad hands, extra digits, fewer digits, extra arms, watermark, signature, text, logo, username, speech bubble, multiple views, comic panels, realistic, photorealistic, 3d, western comic, harsh plastic skin, muddy grey skin, flat lighting, {{scene_neg}}"
+characters:
+  - prompt: "girl, 1.12::delicate alluring anime face, lush dewy eyelashes, glossy lips, soft skin sheen ::, {{char_tags}}. {{char_prose}}"
+    negative_prompt: "realistic, photorealistic, 3d, western comic, thick lips, realistic nose bridge, rough muddy skin, asymmetrical eyes, bad hands, extra fingers, extra arms, {{char_neg}}, {{emotion_neg}}"
+    position:
+      x: 0.5
+      y: 0.53
+  - prompt: "{{char2_prompt}}"
+    negative_prompt: "bad anatomy, bad hands, extra fingers, {{char2_neg}}"
+    optional: true
+    position:
+      x: 0.68
+      y: 0.55
+"#;
+
+const STARTER_NAI_V5_DUO_PROFILE: &str = r#"backend: novelai
+model: nai-diffusion-5-full
+width: 1216
+height: 832
+steps: 28
+scale: 5.2
+sampler: k_euler_ancestral
+noise_schedule: karras
+cfg_rescale: 0.0
+jitter_min_ms: 1500
+jitter_max_ms: 3000
+base_caption: "ultra complexity, year 2025, 0.8::yoneyama mai ::, 0.65::kadeart ::, 0.45::rhasta ::, 1.15::taut ultra-fine colored ink lineart, nuanced desaturated shadow tones, crisp rim lighting, satin and dewy specular highlights, rich layered anime coloring ::, {{cast_tags}}, {{framing_tags}}. {{scene_prose}}"
+negative_prompt: "lowres, artistic error, worst quality, bad quality, jpeg artifacts, blurry, bad anatomy, bad hands, extra digits, fewer digits, extra arms, watermark, signature, text, logo, username, speech bubble, multiple views, comic panels, realistic, photorealistic, 3d, western comic, muddy grey skin, flat lighting, {{scene_neg}}"
+characters:
+  - prompt: "{{char1_prompt}}"
+    negative_prompt: "realistic, 3d, bad hands, extra fingers, {{char1_neg}}"
+    optional: true
+    position:
+      x: 0.34
+      y: 0.54
+  - prompt: "{{char2_prompt}}"
+    negative_prompt: "realistic, 3d, bad hands, extra fingers, {{char2_neg}}"
+    optional: true
+    position:
+      x: 0.68
+      y: 0.54
 "#;
 
 const STARTER_NAI_V5_ICON_PROFILE: &str = r#"backend: novelai
@@ -897,6 +957,25 @@ pub fn init_workspace_with_options(
         scene: "Soft warm glow."
         char: "Deep blush across cheeks, averting gaze shyly, flustered expression.""#;
 
+    let v5_spicy_axes_yaml = r#"axes:
+  outfit:
+    - id: Daywear
+      fields:
+        top: "off-shoulder knit sweater, delicate choker"
+        bottom: "pleated mini skirt"
+        legs: "sheer black thighhighs"
+        feet: "loafers"
+        scene: "Sunlit private studio apartment with warm wood tones and sheer curtains."
+    - id: Boudoir
+      fields:
+        top: "sheer black lace negligee camisole, thin straps"
+        bottom: "matching lace shorts"
+        legs: "bare legs"
+        scene: "Dimly lit bedroom at night, warm bedside lamp glow across rumpled satin sheets."
+  emotion:
+    presets: [core6, spicy]
+    exclude: [Sad, Surprised]"#;
+
     let (default_profile, axes_yaml, rules_yaml) = match preset {
         InitPreset::ComfyAnimaIlxl => (
             "profiles/comfy-emotion.yaml",
@@ -966,6 +1045,59 @@ pub fn init_workspace_with_options(
       scene_prose: "A ribbon-tied school notebook and a warm teacup resting on a sunlit wooden desk by the window, soft bokeh, delicate specular highlights."
 "#,
         ),
+        InitPreset::NaiV5Spicy => (
+            "profiles/nai_v5_spicy.yaml",
+            v5_spicy_axes_yaml,
+            r#"rules:
+  - name: daywear-variations
+    role: inline
+    profile: profiles/nai_v5_spicy.yaml
+    id_template: "Char_Daywear_{{emotion.id}}"
+    matrix:
+      outfit: [Daywear]
+      emotion: [Default, Smile, Blush, Angry, AllureTease, FlusteredHeat]
+    vars:
+      cast_tags: "1girl, solo"
+      framing_tags: "{{emotion.framing}}"
+      scene_prose: "{{outfit.scene}}"
+      char_tags: "long dark hair, amber eyes, @visible_outfit(outfit, {{emotion.framing}}), {{emotion.tags}}"
+      char_prose: "{{emotion.pose_hint}}"
+      emotion_neg: "{{emotion.neg}}"
+
+  - name: boudoir-spicy
+    role: inline
+    profile: profiles/nai_v5_spicy.yaml
+    id_template: "Char_Boudoir_{{emotion.id}}"
+    matrix:
+      outfit: [Boudoir]
+      emotion: [AllureTease, ShyCover, Afterglow, WetCling]
+    vars:
+      cast_tags: "1girl, solo"
+      framing_tags: "{{emotion.framing}}"
+      scene_prose: "{{outfit.scene}}"
+      char_tags: "long dark hair, amber eyes, @visible_outfit(outfit, {{emotion.framing}}), {{emotion.tags}}"
+      char_prose: "{{emotion.pose_hint}}"
+      emotion_neg: "{{emotion.neg}}"
+
+slots:
+  - id: Icon_Main
+    role: icon
+    profile: profiles/nai_v5_icon.yaml
+    vars:
+      framing_tags: "no humans, centered composition, emblem still life, depth of field"
+      scene_prose: "A silk choker ribbon and a crystal perfume bottle glowing in warm evening candlelight on a vanity table."
+  - id: Bespoke_Midnight_Toast
+    role: inline
+    profile: profiles/nai_v5_spicy.yaml
+    when_to_use: "심야 독대·와인잔을 기울이며 은밀하게 유혹하는 특별 연출"
+    vars:
+      cast_tags: "1girl, solo"
+      framing_tags: "pov, upper body, close-up, depth of field"
+      scene_prose: "Dimly lit balcony overlooking city night lights, warm indoor glow reflecting on a wine glass."
+      char_tags: "long dark hair, amber eyes, off-shoulder black dress, bare shoulders, seductive smile, half-closed eyes, blush"
+      char_prose: "Swirling a glass of red wine while leaning against the balcony railing and gazing intently into the viewer's eyes."
+"#,
+        ),
         InitPreset::Hybrid | InitPreset::NaiV45 => (
             "profiles/nai-v45-ref.yaml",
             legacy_axes_yaml,
@@ -1018,13 +1150,16 @@ target:
     fs::write(&manifest_path, manifest_yaml)?;
 
     let starter_files: &[(&str, &str)] = match preset {
-        InitPreset::NaiV5 => &[
+        InitPreset::NaiV5 | InitPreset::NaiV5Spicy => &[
             ("profiles/nai_v5.yaml", STARTER_NAI_V5_PROFILE),
+            ("profiles/nai_v5_spicy.yaml", STARTER_NAI_V5_SPICY_PROFILE),
+            ("profiles/nai_v5_duo.yaml", STARTER_NAI_V5_DUO_PROFILE),
             ("profiles/nai_v5_icon.yaml", STARTER_NAI_V5_ICON_PROFILE),
         ],
         _ => &[
             ("profiles/nai-v45-ref.yaml", STARTER_NAI_V45_PROFILE),
             ("profiles/nai-v5.yaml", STARTER_NAI_V5_PROFILE),
+            ("profiles/nai-v5-spicy.yaml", STARTER_NAI_V5_SPICY_PROFILE),
             ("profiles/comfy-anchor.yaml", STARTER_COMFY_ANCHOR_PROFILE),
             ("profiles/comfy-emotion.yaml", STARTER_COMFY_EMOTION_PROFILE),
             ("workflows/anima_ilxl_anchor.json", STARTER_COMFY_ANCHOR_WORKFLOW),
@@ -1191,5 +1326,61 @@ mod tests {
         assert_eq!(plan.estimated_anlas_total, 0);
         assert!(plan.preflight_issues.is_empty());
         assert!(plan.slots.iter().all(|s| s.estimated_anlas == 0));
+    }
+
+    #[test]
+    fn init_workspace_nai_v5_spicy_preset_resolves_spicy_and_freeform_slots_at_zero_anlas() {
+        let dir = tempdir().unwrap();
+        init_workspace_with_options(
+            dir.path(),
+            "V5 Spicy Atelier",
+            Some("../works/bots/spicy-bot"),
+            InitPreset::parse("nai-v5-spicy").unwrap(),
+        )
+        .unwrap();
+
+        assert!(dir.path().join("profiles/nai_v5_spicy.yaml").is_file());
+        assert!(dir.path().join("profiles/nai_v5_duo.yaml").is_file());
+        assert!(dir.path().join("profiles/nai_v5_icon.yaml").is_file());
+
+        let plan = handle_plan(&PlanRequest {
+            workspace_dir: dir.path().to_string_lossy().to_string(),
+            profile: None,
+            slot_filter: None,
+            preflight: true,
+        })
+        .unwrap();
+        assert_eq!(plan.total_slots, 12);
+        assert_eq!(plan.estimated_anlas_total, 0);
+        assert!(plan.preflight_issues.is_empty());
+
+        let spicy_prof = load_profile(dir.path(), "profiles/nai_v5_spicy.yaml").unwrap();
+        let RenderProfile::Novelai(ref nai_spicy) = spicy_prof else {
+            panic!("expected NovelAI spicy profile");
+        };
+
+        let heat_slot = plan
+            .slots
+            .iter()
+            .find(|s| s.id == "Char_Daywear_FlusteredHeat")
+            .unwrap();
+        let resolved_heat = resolve_novelai_spec(nai_spicy, heat_slot).unwrap();
+        assert_eq!(resolved_heat.characters.len(), 1);
+        assert!(resolved_heat.characters[0].prompt.contains("nsfw"));
+        assert!(resolved_heat.characters[0].prompt.contains("full-face blush"));
+        assert!(!resolved_heat.characters[0].prompt.contains("loafers"));
+        assert!(!resolved_heat.characters[0].prompt.contains("pleated mini skirt"));
+        assert!(resolved_heat.characters[0].negative_prompt.contains("calm"));
+
+        let bespoke_slot = plan
+            .slots
+            .iter()
+            .find(|s| s.id == "Bespoke_Midnight_Toast")
+            .unwrap();
+        assert!(bespoke_slot
+            .when_to_use
+            .as_deref()
+            .unwrap_or("")
+            .contains("와인잔"));
     }
 }

@@ -59,6 +59,8 @@ pub struct CatalogInlineAsset {
     pub asset_stem: String,
     pub output_rel_path: String,
     pub img_tag: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub when_to_use: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub axis_values: BTreeMap<String, String>,
     pub vars: BTreeMap<String, String>,
@@ -324,6 +326,7 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
                     asset_stem: asset_stem.clone(),
                     output_rel_path: spec.norm_output.clone(),
                     img_tag: format!("<img src=\"{asset_stem}\">"),
+                    when_to_use: spec.slot.when_to_use.clone(),
                     axis_values: spec.slot.axis_values.clone(),
                     vars: spec.slot.vars.clone(),
                 })
@@ -486,6 +489,16 @@ fn build_uifumi_lorebook_block(
         lines.push(format!("- {axis}: {}", vals.join(", ")));
     }
     lines.push(format!("- Available ({}): {}", stems.len(), stems.join(", ")));
+    let guided: Vec<(&str, &str)> = inline_assets
+        .iter()
+        .filter_map(|a| a.when_to_use.as_deref().map(|w| (a.asset_stem.as_str(), w)))
+        .collect();
+    if !guided.is_empty() {
+        lines.push("- Slot cues:".to_string());
+        for (stem, cue) in guided {
+            lines.push(format!("  - `{stem}`: {cue}"));
+        }
+    }
     lines.push("<!-- uifumi:asset-output:end -->".to_string());
     lines.join("\n")
 }
@@ -945,5 +958,63 @@ rules: []
 
         let gc_res = crate::service::gc_workspace(&ws, false).unwrap();
         assert_eq!(gc_res.removed_rejected_files, 0);
+    }
+
+    #[test]
+    fn export_catalog_emits_when_to_use_cues_for_preset_and_freeform_slots() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("atelier");
+        let bot = dir.path().join("bot");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&bot).unwrap();
+
+        let manifest_yaml = format!(
+            r#"
+version: 1
+name: cue-catalog
+target:
+  uifumi_bot_dir: "{}"
+axes:
+  emotion:
+    presets: [spicy]
+rules:
+  - id_template: "Heroine_{{{{emotion.id}}}}"
+    role: inline
+    matrix:
+      emotion: [AllureTease]
+slots:
+  - id: Special_Duo_Banquet
+    role: inline
+    when_to_use: "연회장 발코니에서 단둘이 마주 서는 특별 이벤트"
+"#,
+            bot.to_string_lossy().replace('\\', "/")
+        );
+        fs::write(ws.join("uibeni.yaml"), manifest_yaml).unwrap();
+
+        let mut store = AtelierStore::open(&ws).unwrap();
+        let raw_png = png_with_secret_text_chunk(32, 32, 200, "none");
+        for (cid, sid) in [
+            ("c1", "Heroine_AllureTease"),
+            ("c2", "Special_Duo_Banquet"),
+        ] {
+            let rel = format!("candidates/{sid}/{cid}.png");
+            write_atomic(&store.runtime_dir().join(&rel), &raw_png).unwrap();
+            store
+                .insert_candidate_standalone(&make_cand(cid, sid, &rel, &raw_png, 32, 32))
+                .unwrap();
+            store.lock_pick(sid, cid).unwrap();
+        }
+
+        let report = export_workspace(&ws, &ExportOptions::default()).unwrap();
+        assert_eq!(report.exported_count, 2);
+        assert!(report.catalog.uifumi_lorebook_block.contains("- Slot cues:"));
+        assert!(report
+            .catalog
+            .uifumi_lorebook_block
+            .contains("`Heroine_AllureTease`: 은근한 유혹"));
+        assert!(report
+            .catalog
+            .uifumi_lorebook_block
+            .contains("`Special_Duo_Banquet`: 연회장 발코니"));
     }
 }
