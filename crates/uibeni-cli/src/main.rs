@@ -40,7 +40,7 @@ enum Command {
         /// 배포 대상 uifumi 봇 폴더 경로
         #[arg(long)]
         target: Option<String>,
-        /// 시작 프리셋 (hybrid | nai-v45 | nai-v5 | comfy-anima-ilxl)
+        /// 시작 프리셋 (hybrid | nai-v45 | nai-v5 | nai-v5-spicy | comfy-anima-ilxl)
         #[arg(long, default_value = "hybrid")]
         preset: String,
     },

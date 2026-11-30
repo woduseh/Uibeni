@@ -67,6 +67,8 @@ pub struct NovelAiCharacterSpec {
     pub negative_prompt: String,
     #[serde(default)]
     pub position: Option<Position2D>,
+    #[serde(default)]
+    pub optional: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -1266,18 +1268,27 @@ pub fn resolve_novelai_spec(
     nai: &NovelAiProfile,
     slot: &ResolvedSlot,
 ) -> Result<ResolvedNovelAiSpec> {
-    let base_caption = normalize_prompt_commas(&render_slot_template(&nai.base_caption, slot)?);
-    let negative_prompt =
-        normalize_prompt_commas(&render_slot_template(&nai.negative_prompt, slot)?);
+    let (base_caption, negative_prompt) = extract_and_apply_inline_negatives(
+        &render_slot_template(&nai.base_caption, slot)?,
+        &render_slot_template(&nai.negative_prompt, slot)?,
+    );
 
     let mut characters = Vec::with_capacity(nai.characters.len());
     for ch in &nai.characters {
+        let rendered_prompt = render_slot_template(&ch.prompt, slot)?;
+        let is_optional = ch.optional.unwrap_or_else(|| ch.prompt.contains("{{"));
+        if rendered_prompt.trim().is_empty() && is_optional {
+            continue;
+        }
+        let rendered_neg = render_slot_template(&ch.negative_prompt, slot)?;
+        let (clean_prompt, clean_neg) =
+            extract_and_apply_inline_negatives(&rendered_prompt, &rendered_neg);
+        if clean_prompt.trim().is_empty() && is_optional {
+            continue;
+        }
         characters.push(ResolvedNovelAiCharacter {
-            prompt: normalize_prompt_commas(&render_slot_template(&ch.prompt, slot)?),
-            negative_prompt: normalize_prompt_commas(&render_slot_template(
-                &ch.negative_prompt,
-                slot,
-            )?),
+            prompt: clean_prompt,
+            negative_prompt: clean_neg,
             position: ch.position.clone(),
         });
     }
@@ -1736,15 +1747,124 @@ pub fn extract_comfy_workflow_preflight_checks(
     out
 }
 
+fn split_top_level_comma_segments(input: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut in_weight_block = false;
+    let bytes = input.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b':' && bytes[i + 1] == b':' {
+            in_weight_block = !in_weight_block;
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b',' && !in_weight_block {
+            out.push(&input[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out.push(&input[start..]);
+    out
+}
+
+fn clean_prompt_segment(raw: &str) -> &str {
+    let mut s = raw.trim();
+    if let Some(after_dot) = s.strip_prefix('.') {
+        if !after_dot.starts_with('.') && !after_dot.starts_with(|c: char| c.is_ascii_digit()) {
+            s = after_dot.trim_start();
+        }
+    }
+    s
+}
+
 fn normalize_prompt_commas(input: &str) -> String {
     let mut parts = Vec::new();
-    for segment in input.split(',') {
-        let trimmed = segment.trim();
+    for segment in split_top_level_comma_segments(input) {
+        let trimmed = clean_prompt_segment(segment);
         if !trimmed.is_empty() {
             parts.push(trimmed);
         }
     }
     parts.join(", ")
+}
+
+pub fn extract_and_apply_inline_negatives(raw_pos: &str, raw_neg: &str) -> (String, String) {
+    let mut raw_positives: Vec<String> = Vec::new();
+    let mut subtracted_lower: BTreeSet<String> = BTreeSet::new();
+    let mut added_negatives: Vec<String> = Vec::new();
+
+    for segment in split_top_level_comma_segments(raw_pos) {
+        let trimmed = clean_prompt_segment(segment);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix('-') {
+            let rest_trimmed = rest.trim_start();
+            if rest_trimmed
+                .chars()
+                .next()
+                .is_some_and(|c| c.is_ascii_alphabetic())
+            {
+                let (neg_part, trailing_prose) = match rest_trimmed.split_once(". ") {
+                    Some((n, prose)) => (n, Some(prose.trim())),
+                    None => (rest_trimmed, None),
+                };
+                let clean_neg = neg_part.trim().trim_end_matches('.').trim();
+                if !clean_neg.is_empty() {
+                    let lower = clean_neg.to_ascii_lowercase();
+                    if subtracted_lower.insert(lower) {
+                        added_negatives.push(clean_neg.to_string());
+                    }
+                }
+                if let Some(prose) = trailing_prose.filter(|s| !s.is_empty()) {
+                    raw_positives.push(prose.to_string());
+                }
+                continue;
+            }
+        }
+        raw_positives.push(trimmed.to_string());
+    }
+
+    let kept_positives: Vec<String> = if subtracted_lower.is_empty() {
+        raw_positives
+    } else {
+        let mut filtered = Vec::with_capacity(raw_positives.len());
+        for seg in raw_positives {
+            if let Some((first_clause, rest_prose)) = seg.split_once(". ") {
+                let norm = first_clause.trim().to_ascii_lowercase();
+                if subtracted_lower.contains(&norm) {
+                    let trimmed_prose = rest_prose.trim();
+                    if !trimmed_prose.is_empty() {
+                        filtered.push(trimmed_prose.to_string());
+                    }
+                    continue;
+                }
+            }
+            let norm = seg.trim().trim_end_matches('.').trim().to_ascii_lowercase();
+            if !subtracted_lower.contains(&norm) {
+                filtered.push(seg);
+            }
+        }
+        filtered
+    };
+
+    let mut neg_parts: Vec<String> = Vec::new();
+    let mut seen_neg: BTreeSet<String> = BTreeSet::new();
+    for seg in split_top_level_comma_segments(raw_neg) {
+        let t = seg.trim();
+        if !t.is_empty() && seen_neg.insert(t.to_ascii_lowercase()) {
+            neg_parts.push(t.to_string());
+        }
+    }
+    for neg in added_negatives {
+        if seen_neg.insert(neg.to_ascii_lowercase()) {
+            neg_parts.push(neg);
+        }
+    }
+
+    (kept_positives.join(", "), neg_parts.join(", "))
 }
 
 #[cfg(test)]
@@ -2098,6 +2218,7 @@ bindings:
             output_rel_path: "assets/other/image/Riha_default.webp".into(),
             export_format: None,
             max_dimension: None,
+            when_to_use: None,
             axis_values: BTreeMap::new(),
             vars: ui_vars,
             depends_on: vec![],
@@ -2176,6 +2297,7 @@ bindings:
             output_rel_path: "assets/other/image/Char_default.webp".into(),
             export_format: None,
             max_dimension: None,
+            when_to_use: None,
             axis_values: BTreeMap::new(),
             vars: vars_anchor,
             depends_on: vec![],
@@ -2271,5 +2393,83 @@ bindings:
         .unwrap();
         let err = load_profile(dir.path(), "profiles/cyc_a.yaml").unwrap_err();
         assert!(err.to_string().contains("cyclic profile inheritance"));
+    }
+
+    #[test]
+    fn inline_negative_subtraction_and_optional_characters_resolve_cleanly() {
+        let (pos, neg) = extract_and_apply_inline_negatives(
+            "girl, silver-grey hair, gentle smile, v-shaped eyebrows, full-face blush, -1.0::hat ::, -smile, -gentle smile, angry, . Standing poised.",
+            "lowres, smile, bad hands",
+        );
+        assert!(pos.contains("silver-grey hair"));
+        assert!(pos.contains("v-shaped eyebrows"));
+        assert!(pos.contains("full-face blush"));
+        assert!(pos.contains("-1.0::hat ::"));
+        assert!(pos.contains("angry"));
+        assert!(pos.contains("Standing poised."));
+        assert!(!pos.contains("gentle smile"));
+        assert!(!pos.contains("-smile"));
+        assert!(!pos.contains(", ."));
+        assert_eq!(neg, "lowres, smile, bad hands, gentle smile");
+
+        let duo_yaml = r#"
+backend: novelai
+model: nai-diffusion-5-full
+width: 1216
+height: 832
+steps: 28
+base_caption: "{{cast_tags}}, upper body"
+negative_prompt: "lowres"
+characters:
+  - prompt: "{{char1_prompt}}"
+    negative_prompt: "bad hands"
+    optional: true
+    position: { x: 0.35, y: 0.5 }
+  - prompt: "{{char2_prompt}}"
+    negative_prompt: "bad hands"
+    optional: true
+    position: { x: 0.68, y: 0.5 }
+"#;
+        let RenderProfile::Novelai(nai) = parse_profile_str(duo_yaml).unwrap() else {
+            panic!("expected novelai");
+        };
+
+        let mut solo_vars = BTreeMap::new();
+        solo_vars.insert("cast_tags".into(), "1girl, solo".into());
+        solo_vars.insert("char1_prompt".into(), "girl, silver hair, gentle smile, -gentle smile, angry".into());
+        let solo_slot = ResolvedSlot {
+            id: "Solo_Cut".into(),
+            role: crate::manifest::SlotRole::Inline,
+            profile: None,
+            refine_profile: None,
+            output_rel_path: "assets/other/image/Solo_Cut.webp".into(),
+            export_format: None,
+            max_dimension: None,
+            when_to_use: None,
+            axis_values: BTreeMap::new(),
+            vars: solo_vars,
+            depends_on: vec![],
+            depth: 0,
+            is_anchor: false,
+            selection: crate::manifest::SelectionState::Empty,
+            candidate_count: 0,
+            estimated_anlas: 0,
+        };
+        let resolved_solo = resolve_novelai_spec(&nai, &solo_slot).unwrap();
+        assert_eq!(resolved_solo.characters.len(), 1);
+        assert_eq!(resolved_solo.characters[0].prompt, "girl, silver hair, angry");
+        assert_eq!(
+            resolved_solo.characters[0].negative_prompt,
+            "bad hands, gentle smile"
+        );
+
+        let mut duo_vars = solo_slot.vars.clone();
+        duo_vars.insert("cast_tags".into(), "2girls".into());
+        duo_vars.insert("char2_prompt".into(), "girl, crimson hair, smirk".into());
+        let mut duo_slot = solo_slot;
+        duo_slot.vars = duo_vars;
+        let resolved_duo = resolve_novelai_spec(&nai, &duo_slot).unwrap();
+        assert_eq!(resolved_duo.characters.len(), 2);
+        assert!(resolved_duo.characters[1].prompt.contains("crimson hair"));
     }
 }

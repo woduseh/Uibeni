@@ -1,4 +1,7 @@
-use crate::error::{Result, UibeniError};
+use crate::{
+    error::{Result, UibeniError},
+    presets::{enrich_outfit_virtual_fields, expand_axis_spec_items},
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, path::Path};
 
@@ -16,10 +19,12 @@ pub struct StudioManifest {
     pub default_refine_profile: Option<String>,
     #[serde(default)]
     pub target: Option<ExportTarget>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_axes_map")]
     pub axes: BTreeMap<String, Vec<AxisItem>>,
     #[serde(default)]
     pub rules: Vec<SlotRule>,
+    #[serde(default)]
+    pub slots: Vec<CustomSlot>,
 }
 
 fn default_version() -> u32 {
@@ -71,6 +76,49 @@ pub struct AxisItem {
     pub id: String,
     #[serde(default)]
     pub fields: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Default, Deserialize)]
+struct AxisPresetSpec {
+    #[serde(default)]
+    presets: Vec<String>,
+    #[serde(default)]
+    exclude: Vec<String>,
+    #[serde(default)]
+    items: Vec<AxisItem>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+enum RawAxisDefinition {
+    List(Vec<AxisItem>),
+    Spec(AxisPresetSpec),
+}
+
+fn deserialize_axes_map<'de, D>(
+    deserializer: D,
+) -> std::result::Result<BTreeMap<String, Vec<AxisItem>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw_map: BTreeMap<String, RawAxisDefinition> = BTreeMap::deserialize(deserializer)?;
+    let mut expanded = BTreeMap::new();
+    for (axis_name, def) in raw_map {
+        let items = match def {
+            RawAxisDefinition::List(mut list) => {
+                for item in &mut list {
+                    enrich_outfit_virtual_fields(item);
+                }
+                list
+            }
+            RawAxisDefinition::Spec(spec) => {
+                expand_axis_spec_items(&axis_name, &spec.presets, &spec.exclude, spec.items)
+                    .map_err(serde::de::Error::custom)?
+            }
+        };
+        expanded.insert(axis_name, items);
+    }
+    Ok(expanded)
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -153,11 +201,34 @@ pub struct SlotRule {
     #[serde(default)]
     pub output_template: Option<String>,
     #[serde(default)]
+    pub when_to_use_template: Option<String>,
+    #[serde(default)]
     pub matrix: BTreeMap<String, AxisSelector>,
     #[serde(default)]
     pub exclude_combos: Vec<BTreeMap<String, String>>,
     #[serde(default)]
     pub overrides: Vec<SlotOverride>,
+    #[serde(default)]
+    pub vars: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomSlot {
+    pub id: String,
+    #[serde(default)]
+    pub role: SlotRole,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub refine_profile: Option<String>,
+    #[serde(default)]
+    pub output_path: Option<String>,
+    #[serde(default)]
+    pub export_format: Option<ExportFormat>,
+    #[serde(default)]
+    pub max_dimension: Option<u32>,
+    #[serde(default)]
+    pub when_to_use: Option<String>,
     #[serde(default)]
     pub vars: BTreeMap<String, String>,
 }
@@ -222,6 +293,11 @@ pub fn validate_manifest(manifest: &StudioManifest) -> Result<()> {
             if let Some(fmt) = &ov.export_format {
                 validate_export_format(fmt)?;
             }
+        }
+    }
+    for custom in &manifest.slots {
+        if let Some(fmt) = &custom.export_format {
+            validate_export_format(fmt)?;
         }
     }
     Ok(())

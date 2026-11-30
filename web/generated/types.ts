@@ -30,7 +30,7 @@ export type StudioSnapshot = { workspace_dir: string, workspace_name: string, de
 
 export type ExportedAssetItem = { slot_id: string, role: SlotRole, selection_state: string, candidate_id: string, output_rel_path: string, asset_stem: string, format: string, width: number, height: number, bytes: number, status: string, };
 
-export type CatalogInlineAsset = { slot_id: string, asset_stem: string, output_rel_path: string, img_tag: string, axis_values?: { [key in string]: string }, vars: { [key in string]: string }, };
+export type CatalogInlineAsset = { slot_id: string, asset_stem: string, output_rel_path: string, img_tag: string, when_to_use?: string | null, axis_values?: { [key in string]: string }, vars: { [key in string]: string }, };
 
 export type SlotCatalog = { workspace_name: string, inline_assets: Array<CatalogInlineAsset>, icon_asset: string | null, missing_slots: Array<string>, axes_summary: { [key in string]: Array<string> }, uifumi_lorebook_block: string, };
 

@@ -7,8 +7,8 @@
 ## 1. 크레이트 및 모듈 소유 지도
 
 - **`crates/uibeni-core/`**: CLI·MCP·워커·Tauri 스튜디오가 공유하는 유일한 도메인 엔진.
-  - `manifest.rs` · `planner.rs`: `uibeni.yaml` 파싱(YAML 1.2 strict booleans)과 다중 규칙 슬롯 전개·`@winner` DAG 검증.
-  - `profile.rs`: NovelAI/ComfyUI 네이티브 프로필, `extends` 상속 병합, ComfyUI UI 그래프 JSON → API JSON 자동 컴파일러.
+  - `manifest.rs` · `planner.rs` · `presets.rs`: `uibeni.yaml` 파싱(YAML 1.2 strict booleans), 내장 감정·에치(`spicy`)·복장상태·프레이밍 프리셋 확장, 5부위 복장 가시성 선택(`@visible_outfit`), 자유 비정형 슬롯(`slots:`) 및 다중 규칙 슬롯 전개·`@winner` DAG 검증.
+  - `profile.rs`: NovelAI/ComfyUI 네이티브 프로필, `extends` 상속 병합, 인라인 음수 태그 소거(`-tag`), 선택적 다중 캐릭터 슬롯(`optional`), ComfyUI UI 그래프 JSON → API JSON 자동 컴파일러.
   - `novelai.rs` · `comfyui.rs`: 백엔드 HTTP/WebSocket 클라이언트(레인별 HTTP `Agent` Keep-Alive 재사용), V4.5/V5 Precise Reference 캔버스·버킷 정규화 및 V5 multipart 전송(`director_reference_images_cached`), `/upload/image` 캐싱, `/object_info/{class}` 선택 조회 + TTL 캐시, ComfyUI WS 바이너리 latent 프리뷰 파싱.
   - `store.rs` · `worker.rs` · `live_stream.rs`: SQLite WAL(v3, `PRAGMA user_version = 3`) 큐·후보·선별·`export_ledger`·`upload_cache` 저장소(읽기 전용 경로 분리, 전 쓰기 `BEGIN IMMEDIATE`, 단조 `studio_rev` O(1) 지문, 후보 `dhash`/`sharpness`/Provenance `recipe_json`·계보 저장), 영속 멀티-레인 Lease 워커, 로컬 루프백 SSE 이벤트 스트림(`LiveEventServer`, 토큰 인증).
   - `cache.rs` · `ts_bindings.rs`: 매니페스트/프로필/워크플로/읽기 전용 DB 및 `RuntimeConfig` 상주 캐시, `ts-rs` 기반 Rust↔TS 타입 동기화(`web/generated/types.ts`).
