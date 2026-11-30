@@ -5,6 +5,7 @@ use crate::{
         novelai_effective_model, novelai_is_medium_effort, novelai_is_v5_precise_reference_model,
         novelai_variety_sigma, ResolvedNovelAiCharacter, ResolvedNovelAiSpec,
     },
+    store::CropRect,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use image::{DynamicImage, GenericImageView, ImageFormat, ImageReader, Rgb, RgbImage};
@@ -368,9 +369,24 @@ fn build_char_captions(
         .collect()
 }
 
-pub fn normalize_nai_reference_canvas(bytes: &[u8]) -> Result<Vec<u8>> {
-    let img = image::load_from_memory(bytes)
-        .map_err(|err| UibeniError::Codec(format!("failed to decode reference image: {err}")))?;
+fn crop_reference_image(img: DynamicImage, crop: &CropRect) -> Result<DynamicImage> {
+    crop.validate()?;
+    let (src_w, src_h) = img.dimensions();
+    if src_w == 0 || src_h == 0 {
+        return Err(UibeniError::Codec(
+            "reference image has zero dimensions".to_string(),
+        ));
+    }
+    let px_x = ((crop.x * f64::from(src_w)).round() as u32).min(src_w.saturating_sub(1));
+    let px_y = ((crop.y * f64::from(src_h)).round() as u32).min(src_h.saturating_sub(1));
+    let max_w = src_w.saturating_sub(px_x).max(1);
+    let max_h = src_h.saturating_sub(px_y).max(1);
+    let px_w = ((crop.w * f64::from(src_w)).round() as u32).clamp(1, max_w);
+    let px_h = ((crop.h * f64::from(src_h)).round() as u32).clamp(1, max_h);
+    Ok(img.crop_imm(px_x, px_y, px_w, px_h))
+}
+
+fn normalize_nai_reference_image(img: &DynamicImage) -> Result<Vec<u8>> {
     let (src_w, src_h) = img.dimensions();
     if src_w == 0 || src_h == 0 {
         return Err(UibeniError::Codec("reference image has zero dimensions".to_string()));
@@ -425,9 +441,16 @@ pub fn normalize_nai_reference_canvas(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(out.into_inner())
 }
 
-pub fn normalize_nai_v5_reference_canvas(bytes: &[u8]) -> Result<Vec<u8>> {
+pub fn normalize_nai_reference_canvas(bytes: &[u8]) -> Result<Vec<u8>> {
     let img = image::load_from_memory(bytes)
         .map_err(|err| UibeniError::Codec(format!("failed to decode reference image: {err}")))?;
+    normalize_nai_reference_image(&img)
+}
+
+fn normalize_nai_v5_reference_image(
+    img: &DynamicImage,
+    passthrough_bytes: Option<&[u8]>,
+) -> Result<Vec<u8>> {
     let (src_w, src_h) = img.dimensions();
     if src_w == 0 || src_h == 0 {
         return Err(UibeniError::Codec("reference image has zero dimensions".to_string()));
@@ -443,14 +466,16 @@ pub fn normalize_nai_v5_reference_canvas(bytes: &[u8]) -> Result<Vec<u8>> {
         })
         .unwrap_or((1024, 1024));
 
-    if src_w == bucket_w
-        && src_h == bucket_h
-        && detect_image_ext(bytes) == Some("png")
-        && ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png)
-            .into_dimensions()
-            .is_ok()
-    {
-        return Ok(bytes.to_vec());
+    if let Some(bytes) = passthrough_bytes {
+        if src_w == bucket_w
+            && src_h == bucket_h
+            && detect_image_ext(bytes) == Some("png")
+            && ImageReader::with_format(Cursor::new(bytes), ImageFormat::Png)
+                .into_dimensions()
+                .is_ok()
+        {
+            return Ok(bytes.to_vec());
+        }
     }
 
     let resized = if src_w == bucket_w && src_h == bucket_h {
@@ -494,11 +519,36 @@ pub fn normalize_nai_v5_reference_canvas(bytes: &[u8]) -> Result<Vec<u8>> {
     Ok(out.into_inner())
 }
 
+pub fn normalize_nai_v5_reference_canvas(bytes: &[u8]) -> Result<Vec<u8>> {
+    let img = image::load_from_memory(bytes)
+        .map_err(|err| UibeniError::Codec(format!("failed to decode reference image: {err}")))?;
+    normalize_nai_v5_reference_image(&img, Some(bytes))
+}
+
 pub fn normalize_nai_reference_canvas_for_model(model: &str, bytes: &[u8]) -> Result<Vec<u8>> {
-    if novelai_is_v5_precise_reference_model(model) {
-        normalize_nai_v5_reference_canvas(bytes)
+    normalize_nai_reference_canvas_for_model_with_crop(model, bytes, None)
+}
+
+pub fn normalize_nai_reference_canvas_for_model_with_crop(
+    model: &str,
+    bytes: &[u8],
+    crop: Option<&CropRect>,
+) -> Result<Vec<u8>> {
+    let is_v5 = novelai_is_v5_precise_reference_model(model);
+    let Some(rect) = crop else {
+        return if is_v5 {
+            normalize_nai_v5_reference_canvas(bytes)
+        } else {
+            normalize_nai_reference_canvas(bytes)
+        };
+    };
+    let img = image::load_from_memory(bytes)
+        .map_err(|err| UibeniError::Codec(format!("failed to decode reference image: {err}")))?;
+    let cropped = crop_reference_image(img, rect)?;
+    if is_v5 {
+        normalize_nai_v5_reference_image(&cropped, None)
     } else {
-        normalize_nai_reference_canvas(bytes)
+        normalize_nai_reference_image(&cropped)
     }
 }
 
@@ -914,6 +964,47 @@ mod tests {
         let rgb = decoded.to_rgb8();
         assert_eq!(rgb.get_pixel(0, 0).0, [0, 0, 255]);
         assert_eq!(rgb.get_pixel(4095, 0).0, [0, 0, 255]);
+    }
+
+    #[test]
+    fn crops_reference_before_bucket_normalization_for_v5_and_v45() {
+        let mut img = image::RgbImage::from_pixel(100, 100, Rgb([255, 0, 0]));
+        for y in 0..100 {
+            for x in 50..100 {
+                img.put_pixel(x, y, Rgb([0, 200, 80]));
+            }
+        }
+        let mut raw = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(img)
+            .write_to(&mut raw, ImageFormat::Png)
+            .unwrap();
+        let bytes = raw.into_inner();
+        let right_half = CropRect {
+            x: 0.5,
+            y: 0.0,
+            w: 0.5,
+            h: 1.0,
+        };
+
+        let v5_out = normalize_nai_reference_canvas_for_model_with_crop(
+            "nai-diffusion-5-full",
+            &bytes,
+            Some(&right_half),
+        )
+        .unwrap();
+        let v5_dec = image::load_from_memory(&v5_out).unwrap();
+        assert_eq!(v5_dec.dimensions(), (704, 1408));
+        assert_eq!(v5_dec.to_rgb8().get_pixel(352, 704).0, [0, 200, 80]);
+
+        let v45_out = normalize_nai_reference_canvas_for_model_with_crop(
+            "nai-diffusion-4-5-full",
+            &bytes,
+            Some(&right_half),
+        )
+        .unwrap();
+        let v45_dec = image::load_from_memory(&v45_out).unwrap();
+        assert_eq!(v45_dec.dimensions(), (1024, 1536));
+        assert_eq!(v45_dec.to_rgb8().get_pixel(512, 768).0, [0, 200, 80]);
     }
 
     #[test]

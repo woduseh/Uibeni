@@ -24,7 +24,7 @@ Uibeni는 평문 에셋 공방(uibeni.yaml, profiles/, workflows/, refs/)으로 
 - 자동 안전망: 유료 Anlas 기본 차단(max_anlas=0), 배치 상한(기본 64), 중복 과금 방지(uncertain 격리), 사용자 최종 잠금(locked)은 코어가 자동으로 보호합니다. 잠기지 않은 슬롯의 생성·가승인(staged)·크롭·리롤·리파인·외부 보정 편입(ingest)은 걱정 없이 자유롭게 시도하세요.
 - 목적별 도구:
   - uibeni_env: NovelAI 계정·Anlas·V5 게이지와 ComfyUI 연결·설치 모델·노드 스키마 확인
-  - uibeni_plan: 슬롯 전개·@winner 의존성·예상 Anlas 확인(preflight=true로 실존 검증, action=\"list_presets\"로 내장 감정/에치/복장상태 프리셋 조회)
+  - uibeni_plan: 슬롯 전개·@winner 의존성·예상 Anlas 확인(preflight=true로 실존 검증, action=\"list_presets\"로 내장 감정/에치/복장상태 프리셋 조회, action=\"inspect_meta\"로 PNG/stealth_pngcomp 메타데이터 역추출)
   - uibeni_batch: 생성(enqueue)·2단계 리파인(refine)·큐 제어·uncertain 회수(recover). slot_ids 생략 시 enqueue는 empty 슬롯, refine은 staged 슬롯을 대상으로 하며 wait_ms 생략 시 백그라운드 워커가 비동기 처리합니다.
   - uibeni_review: 후보 조회·시트 비교(contact_sheet)·일괄 판정(decide)·외부 보정 연동(prepare_edit/ingest). 여러 슬롯은 메가 시트와 decide 1회 호출로 처리하는 편이 간결합니다.
   - uibeni_export: 크롭·리사이즈·메타 제거 후 증분 배포 및 로어북 카탈로그 반환(기본은 locked만 배포, 가승인 포함 시 include_staged=true).
@@ -214,8 +214,21 @@ fn dispatch_tool_with_cache(
             handle_env(&req, &runtime).map_err(|e| e.to_string())
         }
         "uibeni_plan" => {
-            if args.get("action").and_then(Value::as_str) == Some("list_presets") {
+            let action = args.get("action").and_then(Value::as_str);
+            if action == Some("list_presets") {
                 return Ok(uibeni_core::presets::preset_catalog_json());
+            }
+            if action == Some("inspect_meta") {
+                let image_path = args
+                    .get("image_path")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .ok_or_else(|| "inspect_meta requires non-empty 'image_path'".to_string())?;
+                let report =
+                    uibeni_core::meta::inspect_image_metadata_path(std::path::Path::new(image_path))
+                        .map_err(|e| e.to_string())?;
+                return serde_json::to_value(report).map_err(|e| e.to_string());
             }
             let req: PlanRequest = serde_json::from_value(args).map_err(|e| e.to_string())?;
             let cached_rt = if req.preflight && runtime_override.is_none() {
@@ -275,16 +288,17 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "uibeni_plan",
-            "description": "공방의 목표 슬롯 구성, @winner 의존성, 선별 현황, 예상 유료 Anlas를 확인하거나(기본 plan), 내장 감정·에치(spicy)·복장상태·프레이밍 바리에이션 프리셋 목록(list_presets)을 조회합니다.",
+            "description": "공방의 목표 슬롯 구성, @winner 의존성, 선별 현황, 예상 유료 Anlas를 확인하거나(기본 plan), 내장 감정·에치(spicy)·복장상태·프레이밍 프리셋 목록(list_presets), PNG/stealth_pngcomp 메타데이터 역추출(inspect_meta)을 수행합니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["plan", "list_presets"],
-                        "description": "plan(기본): 공방 슬롯·예상 비용 점검, list_presets: 내장 바리에이션 프리셋(core6, gap_moe, combat, spicy, standard_states, standard5) 및 문법 헬퍼 조회"
+                        "enum": ["plan", "list_presets", "inspect_meta"],
+                        "description": "plan(기본): 공방 슬롯·예상 비용 점검, list_presets: 내장 바리에이션 프리셋 조회, inspect_meta: PNG/EXIF/NovelAI stealth_pngcomp 메타데이터 역추출"
                     },
-                    "workspace_dir": { "type": "string", "description": "에셋 공방 폴더 절대 경로 (action=list_presets 시 생략 가능)" },
+                    "workspace_dir": { "type": "string", "description": "에셋 공방 폴더 절대 경로 (action=list_presets|inspect_meta 시 생략 가능)" },
+                    "image_path": { "type": "string", "description": "action=inspect_meta 전용: 메타데이터를 검사할 PNG/WebP/JPEG 이미지 경로" },
                     "profile": { "type": "string", "description": "선택적 렌더 프로필 상대 경로 오버라이드" },
                     "slot_filter": { "type": "string", "description": "선택적 슬롯 ID 부분 문자열 필터" },
                     "preflight": { "type": "boolean", "description": "true 시 정적 @image 파일과 ComfyUI 설치 노드·체크포인트·LoRA·VAE 실존 여부를 사전 점검" }
@@ -527,6 +541,15 @@ mod tests {
         let dir = tempdir().unwrap();
         init_workspace(dir.path(), "McpSmoke").unwrap();
 
+        let sample_img_path = dir.path().join("refs/sample.png");
+        let tiny_png = [
+            137u8, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0,
+            1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 8, 215, 99, 248,
+            207, 192, 0, 0, 3, 1, 1, 0, 24, 221, 141, 176, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66,
+            96, 130,
+        ];
+        fs::write(&sample_img_path, tiny_png).unwrap();
+
         let requests = [
             json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {} }),
             json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
@@ -566,6 +589,18 @@ mod tests {
                     "arguments": { "action": "list_presets" }
                 }
             }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "tools/call",
+                "params": {
+                    "name": "uibeni_plan",
+                    "arguments": {
+                        "action": "inspect_meta",
+                        "image_path": sample_img_path.to_string_lossy()
+                    }
+                }
+            }),
         ];
 
         let input = requests
@@ -581,7 +616,7 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(lines.len(), 6);
+        assert_eq!(lines.len(), 7);
 
         let instructions = lines[0]["result"]["instructions"].as_str().unwrap_or("");
         assert!(instructions.contains("max_anlas=0"));
@@ -626,5 +661,13 @@ mod tests {
             vec!["core6", "gap_moe", "combat", "spicy", "standard_states", "standard5"]
         );
         assert!(presets_val["syntax_helpers"]["freeform_slots"].is_string());
+
+        assert_eq!(lines[6]["result"]["isError"], json!(false));
+        let meta_text = lines[6]["result"]["content"][0]["text"].as_str().unwrap();
+        let meta_val: Value = serde_json::from_str(meta_text).unwrap();
+        assert_eq!(meta_val["format"], json!("png"));
+        assert_eq!(meta_val["width"], json!(1));
+        assert_eq!(meta_val["height"], json!(1));
+        assert_eq!(meta_val["source_kind"], json!("none"));
     }
 }

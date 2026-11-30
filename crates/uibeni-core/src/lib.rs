@@ -8,6 +8,7 @@ pub mod imgops;
 pub mod ingest;
 pub mod live_stream;
 pub mod manifest;
+pub mod meta;
 pub mod novelai;
 pub mod planner;
 pub mod presets;
@@ -1210,6 +1211,55 @@ target:
     Ok(manifest_path)
 }
 
+#[derive(Debug, Clone)]
+pub struct InitFromImageReport {
+    pub manifest_path: PathBuf,
+    pub copied_ref_rel_path: String,
+    pub imported_profile_rel_path: String,
+    pub metadata: meta::ImageMetadataReport,
+}
+
+pub fn init_workspace_from_image(
+    dir: &Path,
+    name: &str,
+    target_bot_dir: Option<&str>,
+    preset: Option<InitPreset>,
+    image_path: &Path,
+) -> Result<InitFromImageReport> {
+    let report = meta::inspect_image_metadata_path(image_path)?;
+    let effective_preset = preset.unwrap_or(InitPreset::NaiV5);
+    let manifest_path = init_workspace_with_options(dir, name, target_bot_dir, effective_preset)?;
+
+    let ext = match report.format.as_str() {
+        "png" => "png",
+        "webp" => "webp",
+        "jpeg" => "jpg",
+        _ => image_path
+            .extension()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty() && s.len() <= 8)
+            .unwrap_or("png"),
+    };
+    let copied_ref_rel_path = format!("refs/source.{ext}");
+    fs::copy(image_path, dir.join(&copied_ref_rel_path))?;
+
+    let imported_profile_rel_path = match effective_preset {
+        InitPreset::NaiV5Spicy => "profiles/nai_v5_spicy.yaml",
+        _ => "profiles/nai_v5.yaml",
+    }
+    .to_string();
+    let profile_yaml = meta::build_imported_nai_v5_profile_yaml(&report, &copied_ref_rel_path);
+    fs::write(dir.join(&imported_profile_rel_path), &profile_yaml)?;
+    profile::load_profile(dir, &imported_profile_rel_path)?;
+
+    Ok(InitFromImageReport {
+        manifest_path,
+        copied_ref_rel_path,
+        imported_profile_rel_path,
+        metadata: report,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1411,5 +1461,109 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("와인잔"));
+    }
+
+    #[test]
+    fn init_workspace_from_image_copies_ref_and_imports_nai_v5_style_profile() {
+        let src_dir = tempdir().unwrap();
+        let src_png_path = src_dir.path().join("seed_sample.png");
+        let img = image::RgbaImage::from_pixel(64, 64, image::Rgba([80, 100, 140, 255]));
+        let mut base = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(&mut base, image::ImageFormat::Png)
+            .unwrap();
+        let base_bytes = base.into_inner();
+        let comment = serde_json::json!({
+            "width": 832,
+            "height": 1216,
+            "steps": 28,
+            "scale": 5.4,
+            "cfg_rescale": 0.28,
+            "sampler": "k_euler_ancestral",
+            "noise_schedule": "karras",
+            "qualityToggle": true,
+            "ucPreset": 0,
+            "skip_cfg_above_sigma": 58.0,
+            "v4_prompt": {
+                "caption": {
+                    "base_caption": "1girl, upper body, high complexity, year 2025, 0.55::artist:atie1225 ::, 0.45::artist:anmi ::, sunlit room",
+                    "char_captions": []
+                }
+            },
+            "v4_negative_prompt": {
+                "caption": {
+                    "base_caption": "lowres, worst quality, blurry",
+                    "char_captions": []
+                }
+            }
+        });
+        let make_text_chunk = |k: &str, v: &str| -> Vec<u8> {
+            let mut data = k.as_bytes().to_vec();
+            data.push(0);
+            data.extend_from_slice(v.as_bytes());
+            let mut out = Vec::new();
+            out.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            out.extend_from_slice(b"tEXt");
+            out.extend_from_slice(&data);
+            let mut crc = 0xffff_ffffu32;
+            for &b in b"tEXt".iter().chain(data.iter()) {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                }
+            }
+            out.extend_from_slice(&(!crc).to_be_bytes());
+            out
+        };
+        let iend = base_bytes.windows(4).rposition(|w| w == b"IEND").unwrap() - 4;
+        let mut with_meta = Vec::new();
+        with_meta.extend_from_slice(&base_bytes[..iend]);
+        with_meta.extend_from_slice(&make_text_chunk("Software", "NovelAI"));
+        with_meta.extend_from_slice(&make_text_chunk("Source", "NovelAI Diffusion V5 Full"));
+        with_meta.extend_from_slice(&make_text_chunk("Comment", &comment.to_string()));
+        with_meta.extend_from_slice(&base_bytes[iend..]);
+        fs::write(&src_png_path, &with_meta).unwrap();
+
+        let atelier_dir = tempdir().unwrap();
+        let init_report = init_workspace_from_image(
+            atelier_dir.path(),
+            "Imported Atelier",
+            None,
+            None,
+            &src_png_path,
+        )
+        .unwrap();
+
+        assert!(atelier_dir.path().join(&init_report.copied_ref_rel_path).is_file());
+        assert_eq!(init_report.metadata.source_kind, "png_chunks");
+        assert_eq!(
+            init_report.metadata.artist_tags,
+            vec![
+                "0.55::artist:atie1225 ::".to_string(),
+                "0.45::artist:anmi ::".to_string()
+            ]
+        );
+
+        let prof = load_profile(atelier_dir.path(), &init_report.imported_profile_rel_path).unwrap();
+        let RenderProfile::Novelai(nai) = prof else {
+            panic!("expected novelai profile");
+        };
+        assert_eq!(nai.model, "nai-diffusion-5-full");
+        assert!((nai.scale - 5.4).abs() < 1e-6);
+        assert!((nai.cfg_rescale - 0.28).abs() < 1e-6);
+        assert!(nai.base_caption.contains("0.55::artist:atie1225 ::"));
+        assert!(nai.base_caption.contains("0.45::artist:anmi ::"));
+        assert!(nai.negative_prompt.contains("lowres, worst quality, blurry"));
+
+        let plan = handle_plan(&PlanRequest {
+            workspace_dir: atelier_dir.path().to_string_lossy().to_string(),
+            profile: None,
+            slot_filter: None,
+            preflight: true,
+        })
+        .unwrap();
+        assert_eq!(plan.estimated_anlas_total, 0);
+        assert!(plan.preflight_issues.is_empty());
     }
 }
