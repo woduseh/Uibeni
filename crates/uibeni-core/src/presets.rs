@@ -426,6 +426,8 @@ pub fn enrich_outfit_virtual_fields(item: &mut AxisItem) {
     let upper = join_non_empty(&[head, outer, top]);
     let cowboy = join_non_empty(&[head, outer, top, bottom, legs]);
     let full = join_non_empty(&[head, outer, top, bottom, legs, feet]);
+    let lower = join_non_empty(&[bottom, legs, feet]);
+    let foot_focus = join_non_empty(&[legs, feet]);
     let relaxed = join_non_empty(&[head, top, bottom, legs, Some("unbuttoned collar")]);
     let spicy = join_non_empty(&[
         head,
@@ -438,6 +440,10 @@ pub fn enrich_outfit_virtual_fields(item: &mut AxisItem) {
     item.fields.entry("upper".to_string()).or_insert(upper);
     item.fields.entry("cowboy".to_string()).or_insert(cowboy);
     item.fields.entry("full".to_string()).or_insert(full.clone());
+    item.fields.entry("lower".to_string()).or_insert(lower);
+    item.fields
+        .entry("foot_focus".to_string())
+        .or_insert(foot_focus);
     item.fields.entry("relaxed".to_string()).or_insert(relaxed);
     item.fields.entry("spicy".to_string()).or_insert(spicy);
     item.fields.entry("tags".to_string()).or_insert(full);
@@ -445,16 +451,47 @@ pub fn enrich_outfit_virtual_fields(item: &mut AxisItem) {
 
 pub fn select_visible_outfit<'a>(item: &'a AxisItem, framing_hint: &str) -> &'a str {
     let lower = framing_hint.to_ascii_lowercase();
-    let preferred_key = if lower.contains("full body") || lower.contains("full_body") {
+    let has_anatomical_parts = ["head", "outer", "top", "bottom", "legs", "feet"]
+        .iter()
+        .any(|k| item.fields.contains_key(*k));
+
+    if has_anatomical_parts && (lower.contains("hand focus") || lower.contains("hand_focus")) {
+        return item
+            .fields
+            .get("hand_focus")
+            .map(String::as_str)
+            .unwrap_or("");
+    }
+
+    let preferred_key = if lower.contains("foot focus") || lower.contains("foot_focus") {
+        "foot_focus"
+    } else if lower.contains("lower body") || lower.contains("lower_body") {
+        "lower"
+    } else if lower.contains("full body") || lower.contains("full_body") {
         "full"
-    } else if lower.contains("cowboy") || lower.contains("lower body") {
+    } else if lower.contains("cowboy")
+        || lower.contains("feet out of frame")
+        || lower.contains("feet_out_of_frame")
+    {
         "cowboy"
-    } else if lower.contains("portrait") || lower.contains("close-up") || lower.contains("closeup")
+    } else if lower.contains("portrait")
+        || lower.contains("eye focus")
+        || lower.contains("eye_focus")
+        || lower.contains("close-up")
+        || lower.contains("closeup")
     {
         "portrait"
     } else {
         "upper"
     };
+
+    if has_anatomical_parts && matches!(preferred_key, "lower" | "foot_focus") {
+        return item
+            .fields
+            .get(preferred_key)
+            .map(String::as_str)
+            .unwrap_or("");
+    }
 
     item.fields
         .get(preferred_key)
@@ -495,8 +532,8 @@ pub fn preset_catalog_json() -> Value {
         ],
         "syntax_helpers": {
             "axis_presets": "axes.<name>: { presets: [core6, spicy], exclude: [Surprised], items: [...] }",
-            "five_part_outfit": "outfit 항목에 head/outer/top/bottom/legs/feet 작성 시 portrait/upper/cowboy/full/relaxed/spicy 가상 필드 자동 생성",
-            "visible_outfit_fn": "@visible_outfit(outfit, {{emotion.framing}}) — 컷 프레이밍에 보이는 의상 부위만 자동 선택해 카메라 풀백 방지",
+            "five_part_outfit": "outfit 항목에 head/outer/top/bottom/legs/feet 작성 시 portrait/upper/cowboy/full/lower/foot_focus/relaxed/spicy 가상 필드 자동 생성",
+            "visible_outfit_fn": "@visible_outfit(outfit, {{emotion.framing}}) — 9종 카메라 프레이밍(portrait/eye_focus/upper_body/cowboy_shot/feet_out_of_frame/full_body/lower_body/foot_focus/hand_focus)에 보이는 의상 부위만 자동 선택",
             "optional_field": "{{axis.field?}} — 해당 필드가 비어 있거나 생략된 항목에서도 오류 없이 빈 문자열로 치환",
             "profile_default_var": "{{var_name | default_value}} — 프로필 템플릿에서 슬롯 변수가 비어 있을 때 기본값 사용 (예: {{cast_tags | 1girl, solo}})",
             "characters_bridge": "characters: [{ id, name, gender, appearance, outfits_axis, reference_image_id }] 선언 시 {{char.<id>.appearance}}로 재사용하고 uibeni_export가 봇 폴더에 우이모리 호환 illustration-profiles.json을 자동 생성",
@@ -504,4 +541,53 @@ pub fn preset_catalog_json() -> Value {
             "freeform_slots": "uibeni.yaml 최상위 'slots:' 배열로 축 규칙에 구애받지 않는 재량 비정형 컷(다인 CG, 특수 소품, 전용 에치 씬 등)을 자유 추가",
         }
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn select_visible_outfit_matches_all_nine_uimori_framings() {
+        let mut item = AxisItem {
+            id: "School".to_string(),
+            fields: BTreeMap::from([
+                ("head".to_string(), "beret".to_string()),
+                ("outer".to_string(), "navy capelet".to_string()),
+                ("top".to_string(), "white blouse".to_string()),
+                ("bottom".to_string(), "pleated skirt".to_string()),
+                ("legs".to_string(), "black thighhighs".to_string()),
+                ("feet".to_string(), "brown loafers".to_string()),
+            ]),
+        };
+        enrich_outfit_virtual_fields(&mut item);
+
+        assert_eq!(select_visible_outfit(&item, "portrait, close-up"), "beret, white blouse");
+        assert_eq!(select_visible_outfit(&item, "eye_focus"), "beret, white blouse");
+        assert_eq!(
+            select_visible_outfit(&item, "upper body"),
+            "beret, navy capelet, white blouse"
+        );
+        assert_eq!(
+            select_visible_outfit(&item, "cowboy shot"),
+            "beret, navy capelet, white blouse, pleated skirt, black thighhighs"
+        );
+        assert_eq!(
+            select_visible_outfit(&item, "feet_out_of_frame"),
+            "beret, navy capelet, white blouse, pleated skirt, black thighhighs"
+        );
+        assert_eq!(
+            select_visible_outfit(&item, "full body"),
+            "beret, navy capelet, white blouse, pleated skirt, black thighhighs, brown loafers"
+        );
+        assert_eq!(
+            select_visible_outfit(&item, "lower body"),
+            "pleated skirt, black thighhighs, brown loafers"
+        );
+        assert_eq!(
+            select_visible_outfit(&item, "foot_focus"),
+            "black thighhighs, brown loafers"
+        );
+        assert_eq!(select_visible_outfit(&item, "hand_focus"), "");
+    }
 }
