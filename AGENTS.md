@@ -10,9 +10,14 @@ NovelAI(V4.5/V5)와 ComfyUI를 연결해 Uimori·Uifumi 챗봇용 캐릭터·감
 - **단일 역할과 외부 위임**: Uibeni는 에셋 생성 오케스트레이션·비교 선별·경량 후처리(크롭·리사이즈·메타 제거·WebP/PNG 증분 배포)와 봇 카탈로그 출력에 집중한다. 터미널 에뮬레이터·로컬 ML 추론(누끼/업스케일)·수동 브러시 인페인트는 내장하지 않고(필요 시 ComfyUI 워크플로나 외부 편집 브리지로 위임), `.charx`·로어북·CBS 편집은 `uifumi` 영역으로 둔다.
 - **시크릿 격리**: API 토큰과 원격 인증은 Windows 자격 증명 관리자(WinCred) 또는 환경변수에만 둔다.
 
+## 릴리스 권한과 자율 병합 게이트
+
+- 버전 변경(`Cargo.toml`·`package.json`), 태그 푸시, GitHub Release 발행, 로컬 설치 바이너리(`%LOCALAPPDATA%\Uisuite\bin\`) 교체는 **재연님의 명시적 지시가 있을 때만** 수행한다.
+- 일반 개발 변경은 로컬 검증 통과 후 브랜치 생성 → 커밋 → 푸시 → PR 생성 → `quality` 필수 CI 통과 → 스쿼시 자동 병합(`--delete-branch`)까지 자율적으로 완주한다. (CI 설정·린트 규칙·브랜치 보호·지침 파일 변경은 재연님의 승인을 받는다.)
+
 ## 코드 지도 및 검증
 
 - 아키텍처·불변식·소유 모듈 안내는 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)를 따른다.
-- 프론트엔드 검사·빌드 (네이티브 빌드 전 필수): `npm.cmd run check && npm.cmd run build:web`
+- 프론트엔드 검사·테스트·빌드 (네이티브 빌드 전 필수): `npm.cmd run check && npm.cmd run test:web && npm.cmd run build:web`
 - Rust 정적 검사·테스트: `cargo clippy --workspace --all-targets -- -D warnings && cargo test --workspace`
 - 전체 네이티브 릴리스 빌드: `cargo build --workspace --release`
