@@ -19,8 +19,8 @@ use crate::{
         resolve_slot_refine_profile_path, RenderProfile,
     },
     sheet::{
-        build_contact_sheet_with_options, build_mega_contact_sheets_with_options,
-        ContactSheetOptions,
+        build_contact_sheet_with_options, build_lookbook, build_mega_contact_sheets_with_options,
+        build_stage_preview, ContactSheetOptions, LookbookOptions, StagePreviewOptions,
     },
     store::{
         AtelierStore, CandidateRecord, CropRect, JobParamsOverride, JobRecord, JobStatus,
@@ -50,9 +50,11 @@ pub enum WorkerLauncher {
     None,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct EnvRequest {
     pub action: String,
+    #[serde(default)]
+    pub target: Option<String>,
     #[serde(default)]
     pub comfyui_url: Option<String>,
     #[serde(default)]
@@ -94,6 +96,8 @@ pub struct BatchRequest {
     pub stage: Option<String>,
     #[serde(default)]
     pub seed: Option<u64>,
+    #[serde(default)]
+    pub slot_seeds: Option<BTreeMap<String, u64>>,
     #[serde(default)]
     pub params_override: Option<JobParamsOverride>,
 }
@@ -163,7 +167,27 @@ pub struct ReviewRequest {
     #[serde(default)]
     pub seed: Option<u64>,
     #[serde(default)]
+    pub slot_seeds: Option<BTreeMap<String, u64>>,
+    #[serde(default)]
     pub params_override: Option<JobParamsOverride>,
+    #[serde(default)]
+    pub columns: Option<u32>,
+    #[serde(default)]
+    pub title: Option<String>,
+    #[serde(default)]
+    pub output_path: Option<String>,
+    #[serde(default)]
+    pub copy_originals_dir: Option<String>,
+    #[serde(default)]
+    pub bg_path: Option<String>,
+    #[serde(default)]
+    pub sprite_paths: Option<Vec<String>>,
+    #[serde(default)]
+    pub labels: Option<Vec<String>>,
+    #[serde(default)]
+    pub mode: Option<String>,
+    #[serde(default)]
+    pub dialogue_bar: Option<bool>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -194,6 +218,64 @@ pub struct DanbooruRequest {
     pub limit: Option<usize>,
 }
 
+fn probe_novelai_status(runtime: &RuntimeConfig) -> Value {
+    if let Some(ref token) = runtime.novelai_token {
+        let client = NovelAiClient::new_with_connect_timeout(
+            runtime.novelai_url.clone(),
+            token.clone(),
+            2_500,
+            15_000,
+        );
+        match client.fetch_subscription() {
+            Ok(account) => json!({
+                "configured": true,
+                "source": runtime.novelai_token_source,
+                "reachable": true,
+                "account": account,
+                "error": Value::Null,
+            }),
+            Err(err) => json!({
+                "configured": true,
+                "source": runtime.novelai_token_source,
+                "reachable": false,
+                "account": Value::Null,
+                "error": err.to_string(),
+            }),
+        }
+    } else {
+        json!({
+            "configured": false,
+            "source": TokenSource::None,
+            "reachable": false,
+            "account": Value::Null,
+            "error": Value::Null,
+        })
+    }
+}
+
+fn probe_comfyui_status(comfy_url: &str, runtime: &RuntimeConfig) -> Value {
+    let comfy_client = ComfyUiClient::new_with_connect_timeout(
+        comfy_url.to_string(),
+        runtime.comfyui_auth_header.clone(),
+        2_500,
+        10_000,
+    );
+    match comfy_client.system_stats() {
+        Ok(stats) => json!({
+            "url": comfy_url,
+            "reachable": true,
+            "system": stats,
+            "error": Value::Null,
+        }),
+        Err(err) => json!({
+            "url": comfy_url,
+            "reachable": false,
+            "system": Value::Null,
+            "error": err.to_string(),
+        }),
+    }
+}
+
 pub fn handle_env(req: &EnvRequest, runtime: &RuntimeConfig) -> Result<Value> {
     let comfy_url = match req.comfyui_url.as_deref() {
         Some(raw) if !raw.trim().is_empty() => validate_http_base_url(raw)?,
@@ -202,84 +284,52 @@ pub fn handle_env(req: &EnvRequest, runtime: &RuntimeConfig) -> Result<Value> {
 
     match req.action.as_str() {
         "status" => {
-            let (nai_json, comfy_json) = thread::scope(|scope| {
-                let nai_handle = scope.spawn(|| {
-                    if let Some(ref token) = runtime.novelai_token {
-                        let client = NovelAiClient::new_with_connect_timeout(
-                            runtime.novelai_url.clone(),
-                            token.clone(),
-                            2_500,
-                            15_000,
-                        );
-                        match client.fetch_subscription() {
-                            Ok(account) => json!({
-                                "configured": true,
-                                "source": runtime.novelai_token_source,
-                                "reachable": true,
-                                "account": account,
-                                "error": Value::Null,
-                            }),
-                            Err(err) => json!({
-                                "configured": true,
-                                "source": runtime.novelai_token_source,
-                                "reachable": false,
-                                "account": Value::Null,
-                                "error": err.to_string(),
-                            }),
-                        }
-                    } else {
+            let target = req
+                .target
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase)
+                .unwrap_or_else(|| "all".to_string());
+            let (probe_nai, probe_comfy) = match target.as_str() {
+                "all" => (true, true),
+                "novelai" => (true, false),
+                "comfyui" => (false, true),
+                other => {
+                    return Err(UibeniError::Manifest(format!(
+                        "unsupported uibeni_env target '{other}' (expected 'all', 'novelai', or 'comfyui')"
+                    )));
+                }
+            };
+
+            let (nai_json, comfy_json) = match (probe_nai, probe_comfy) {
+                (true, true) => thread::scope(|scope| {
+                    let nai_handle = scope.spawn(|| probe_novelai_status(runtime));
+                    let comfy_handle = scope.spawn(|| probe_comfyui_status(&comfy_url, runtime));
+
+                    let nai = nai_handle.join().unwrap_or_else(|_| {
                         json!({
-                            "configured": false,
-                            "source": TokenSource::None,
+                            "configured": runtime.novelai_token.is_some(),
+                            "source": runtime.novelai_token_source,
                             "reachable": false,
                             "account": Value::Null,
-                            "error": Value::Null,
+                            "error": "novelai probe thread panicked",
                         })
-                    }
-                });
-
-                let comfy_handle = scope.spawn(|| {
-                    let comfy_client = ComfyUiClient::new_with_connect_timeout(
-                        comfy_url.clone(),
-                        runtime.comfyui_auth_header.clone(),
-                        2_500,
-                        10_000,
-                    );
-                    match comfy_client.system_stats() {
-                        Ok(stats) => json!({
-                            "url": comfy_url,
-                            "reachable": true,
-                            "system": stats,
-                            "error": Value::Null,
-                        }),
-                        Err(err) => json!({
+                    });
+                    let comfy = comfy_handle.join().unwrap_or_else(|_| {
+                        json!({
                             "url": comfy_url,
                             "reachable": false,
                             "system": Value::Null,
-                            "error": err.to_string(),
-                        }),
-                    }
-                });
-
-                let nai = nai_handle.join().unwrap_or_else(|_| {
-                    json!({
-                        "configured": runtime.novelai_token.is_some(),
-                        "source": runtime.novelai_token_source,
-                        "reachable": false,
-                        "account": Value::Null,
-                        "error": "novelai probe thread panicked",
-                    })
-                });
-                let comfy = comfy_handle.join().unwrap_or_else(|_| {
-                    json!({
-                        "url": comfy_url,
-                        "reachable": false,
-                        "system": Value::Null,
-                        "error": "comfyui probe thread panicked",
-                    })
-                });
-                (nai, comfy)
-            });
+                            "error": "comfyui probe thread panicked",
+                        })
+                    });
+                    (nai, comfy)
+                }),
+                (true, false) => (probe_novelai_status(runtime), json!({ "skipped": true })),
+                (false, true) => (json!({ "skipped": true }), probe_comfyui_status(&comfy_url, runtime)),
+                (false, false) => unreachable!(),
+            };
 
             Ok(json!({
                 "novelai": nai_json,
@@ -655,6 +705,18 @@ fn normalize_params_override(
     Ok(Some(ov.clone()))
 }
 
+fn resolve_job_base_seed(
+    slot_id: &str,
+    slot_manifest_seed: Option<u64>,
+    req_seed: Option<u64>,
+    req_slot_seeds: Option<&BTreeMap<String, u64>>,
+) -> Option<u64> {
+    req_slot_seeds
+        .and_then(|map| map.get(slot_id).copied())
+        .or(req_seed)
+        .or(slot_manifest_seed)
+}
+
 struct PreparedBatch {
     batch_id: String,
     jobs: Vec<NewJobInput>,
@@ -769,7 +831,12 @@ fn prepare_batch_jobs(
         let mut next_sample_idx = 1usize;
         while remaining > 0 {
             let chunk = remaining.min(native_chunk);
-            let job_seed = match req.seed {
+            let job_seed = match resolve_job_base_seed(
+                &slot.id,
+                slot.seed,
+                req.seed,
+                req.slot_seeds.as_ref(),
+            ) {
                 Some(base) => base.saturating_add((next_sample_idx - 1) as u64),
                 None => random_seed_u64(),
             };
@@ -1015,7 +1082,12 @@ fn batch_refine(
         let mut next_sample_idx = 1usize;
         while remaining > 0 {
             let chunk = remaining.min(native_chunk);
-            let job_seed = match req.seed {
+            let job_seed = match resolve_job_base_seed(
+                &slot.id,
+                slot.seed,
+                req.seed,
+                req.slot_seeds.as_ref(),
+            ) {
                 Some(base) => base.saturating_add((next_sample_idx - 1) as u64),
                 None => random_seed_u64(),
             };
@@ -1196,6 +1268,10 @@ pub fn handle_review(
                 Some(s) => s.queue_counts(None)?,
                 None => QueueCounts::default(),
             };
+            let last_errors = match &store_opt {
+                Some(s) => s.latest_error_jobs_by_slot(req.slot_id.as_deref())?,
+                None => BTreeMap::new(),
+            };
             let include_rejected = req.include_rejected.unwrap_or(false);
             let mut all_cands = if req.slot_id.is_none() {
                 match &store_opt {
@@ -1205,12 +1281,33 @@ pub fn handle_review(
             } else {
                 None
             };
+            let slot_ids_filter: Option<BTreeSet<&str>> = req
+                .slot_ids
+                .as_ref()
+                .filter(|ids| !ids.is_empty())
+                .map(|ids| ids.iter().map(String::as_str).collect());
+            let slot_needle = req
+                .slot_filter
+                .as_deref()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
 
             let mut slots_json = Vec::new();
             for slot in &plan.slots {
                 if let Some(ref target_id) = req.slot_id {
                     if &slot.id != target_id {
                         continue;
+                    }
+                } else {
+                    if let Some(ref set) = slot_ids_filter {
+                        if !set.contains(slot.id.as_str()) {
+                            continue;
+                        }
+                    }
+                    if let Some(ref needle) = slot_needle {
+                        if !slot.id.to_ascii_lowercase().contains(needle) {
+                            continue;
+                        }
                     }
                 }
                 let sel = selections
@@ -1240,6 +1337,22 @@ pub fn handle_review(
                         .unwrap_or(Value::Null),
                     None => Value::Null,
                 };
+                let latest_cand = cands
+                    .iter()
+                    .rev()
+                    .find(|c| !c.rejected)
+                    .or_else(|| cands.last());
+                let latest_candidate_id = latest_cand
+                    .map(|c| Value::String(c.id.clone()))
+                    .unwrap_or(Value::Null);
+                let latest_candidate_path = latest_cand
+                    .map(|c| Value::String(join_clean_path(&rt_clean_path, &c.file_rel_path)))
+                    .unwrap_or(Value::Null);
+                let last_error = last_errors
+                    .get(&slot.id)
+                    .map(serde_json::to_value)
+                    .transpose()?
+                    .unwrap_or(Value::Null);
                 slots_json.push(json!({
                     "slot_id": slot.id,
                     "role": slot.role,
@@ -1248,6 +1361,9 @@ pub fn handle_review(
                     "depends_on": slot.depends_on,
                     "selection": sel,
                     "selected_image_path": selected_image_path,
+                    "latest_candidate_id": latest_candidate_id,
+                    "latest_candidate_path": latest_candidate_path,
+                    "last_error": last_error,
                     "candidate_count": cands.len(),
                     "candidates": cands,
                 }));
@@ -1476,6 +1592,7 @@ pub fn handle_review(
                 acknowledge_discard: None,
                 stage: None,
                 seed: req.seed,
+                slot_seeds: req.slot_seeds.clone(),
                 params_override: req.params_override.clone(),
             };
             let mut store = AtelierStore::open(ws)?;
@@ -1503,8 +1620,62 @@ pub fn handle_review(
                 launcher,
             )
         }
+        "lookbook" => {
+            let effective_slot_ids = req.slot_ids.clone().or_else(|| {
+                req.slot_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| vec![s.to_string()])
+            });
+            let report = build_lookbook(
+                ws,
+                &LookbookOptions {
+                    slot_ids: effective_slot_ids,
+                    slot_filter: req.slot_filter.clone(),
+                    columns: req.columns,
+                    title: req.title.clone(),
+                    output_path: req.output_path.clone(),
+                    copy_originals_dir: req.copy_originals_dir.clone(),
+                },
+            )?;
+            Ok(serde_json::to_value(report)?)
+        }
+        "stage_preview" => {
+            let bg_path = req
+                .bg_path
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    UibeniError::Manifest("stage_preview requires 'bg_path'".to_string())
+                })?
+                .to_string();
+            let effective_slot_ids = req.slot_ids.clone().or_else(|| {
+                req.slot_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| vec![s.to_string()])
+            });
+            let report = build_stage_preview(
+                ws,
+                &StagePreviewOptions {
+                    bg_path,
+                    slot_ids: effective_slot_ids,
+                    sprite_paths: req.sprite_paths.clone(),
+                    labels: req.labels.clone(),
+                    mode: req.mode.clone(),
+                    dialogue_bar: req.dialogue_bar,
+                    columns: req.columns,
+                    title: req.title.clone(),
+                    output_path: req.output_path.clone(),
+                },
+            )?;
+            Ok(serde_json::to_value(report)?)
+        }
         other => Err(UibeniError::Manifest(format!(
-            "unsupported uibeni_review action '{other}' (expected summary|contact_sheet|stage_pick|reject|unreject|reroll|decide|prepare_edit|ingest)"
+            "unsupported uibeni_review action '{other}' (expected summary|contact_sheet|lookbook|stage_preview|stage_pick|reject|unreject|reroll|decide|prepare_edit|ingest)"
         ))),
     }
 }
@@ -1540,6 +1711,7 @@ fn handle_review_decide(
             acknowledge_discard: None,
             stage: None,
             seed: req.seed,
+            slot_seeds: req.slot_seeds.clone(),
             params_override: req.params_override.clone(),
         };
         prepare_batch_jobs(ws, &batch_req, &current_selections)?
@@ -2440,6 +2612,750 @@ mod tests {
         assert_eq!(
             locked_single["slots"][0]["selected_image_path"].as_str(),
             Some(selected_path)
+        );
+        assert_eq!(
+            locked_single["slots"][0]["latest_candidate_id"].as_str(),
+            Some("cand_win")
+        );
+        assert_eq!(
+            locked_single["slots"][0]["latest_candidate_path"].as_str(),
+            Some(selected_path)
+        );
+        assert!(locked_single["slots"][0]["last_error"].is_null());
+    }
+
+    #[test]
+    fn env_status_target_filter_skips_other_backend_cleanly() {
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+        use tiny_http::{Header, Response, Server};
+
+        let nai_server = Server::http("127.0.0.1:0").unwrap();
+        let nai_url = format!("http://{}", nai_server.server_addr());
+        let nai_hits = Arc::new(AtomicUsize::new(0));
+        let nai_hits_bg = Arc::clone(&nai_hits);
+        let nai_thread = thread::spawn(move || {
+            if let Ok(Some(req)) = nai_server.recv_timeout(Duration::from_secs(5)) {
+                nai_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let body = r#"{"tier":3,"active":true,"trainingStepsLeft":{"fixedTrainingStepsLeft":10000,"purchasedTrainingSteps":0}}"#;
+                let resp = Response::from_string(body).with_header(
+                    Header::from_bytes("Content-Type", "application/json").unwrap(),
+                );
+                let _ = req.respond(resp);
+            }
+        });
+
+        let comfy_server = Server::http("127.0.0.1:0").unwrap();
+        let comfy_url = format!("http://{}", comfy_server.server_addr());
+        let comfy_hits = Arc::new(AtomicUsize::new(0));
+        let comfy_hits_bg = Arc::clone(&comfy_hits);
+        let comfy_thread = thread::spawn(move || {
+            if let Ok(Some(req)) = comfy_server.recv_timeout(Duration::from_secs(5)) {
+                comfy_hits_bg.fetch_add(1, Ordering::SeqCst);
+                let body = r#"{"system":{"os":"windows","comfyui_version":"0.3.0"},"devices":[]}"#;
+                let resp = Response::from_string(body).with_header(
+                    Header::from_bytes("Content-Type", "application/json").unwrap(),
+                );
+                let _ = req.respond(resp);
+            }
+        });
+
+        let runtime = RuntimeConfig::for_tests(
+            nai_url,
+            Some("pst-test-token".into()),
+            comfy_url,
+        );
+
+        let nai_only = handle_env(
+            &EnvRequest {
+                action: "status".into(),
+                target: Some("novelai".into()),
+                comfyui_url: None,
+                node_classes: None,
+            },
+            &runtime,
+        )
+        .unwrap();
+        assert_eq!(nai_only["novelai"]["reachable"], json!(true));
+        assert_eq!(nai_only["comfyui"], json!({ "skipped": true }));
+        assert_eq!(nai_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(comfy_hits.load(Ordering::SeqCst), 0);
+
+        let comfy_only = handle_env(
+            &EnvRequest {
+                action: "status".into(),
+                target: Some("comfyui".into()),
+                comfyui_url: None,
+                node_classes: None,
+            },
+            &runtime,
+        )
+        .unwrap();
+        assert_eq!(comfy_only["novelai"], json!({ "skipped": true }));
+        assert_eq!(comfy_only["comfyui"]["reachable"], json!(true));
+        assert_eq!(nai_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(comfy_hits.load(Ordering::SeqCst), 1);
+
+        let bad_target = handle_env(
+            &EnvRequest {
+                action: "status".into(),
+                target: Some("unknown".into()),
+                comfyui_url: None,
+                node_classes: None,
+            },
+            &runtime,
+        )
+        .unwrap_err();
+        assert!(bad_target.to_string().contains("unsupported uibeni_env target"));
+
+        let _ = nai_thread.join();
+        let _ = comfy_thread.join();
+    }
+
+    #[test]
+    fn batch_and_review_seed_precedence_respects_slot_seeds_request_seed_and_manifest_seed() {
+        let dir = tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("profiles")).unwrap();
+        std::fs::write(
+            dir.path().join("profiles/nai.yaml"),
+            r#"backend: novelai
+model: nai-diffusion-5-full
+width: 832
+height: 1216
+steps: 28
+base_caption: "1girl, {{scene_tags}}"
+negative_prompt: "lowres"
+"#,
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("uibeni.yaml"),
+            r#"version: 1
+name: seed-precedence
+default_profile: profiles/nai.yaml
+default_refine_profile: profiles/nai.yaml
+axes:
+  scene:
+    - id: S1
+      seed: 1001
+      fields: { tags: "forest" }
+    - id: S2
+      seed: 2002
+      fields: { tags: "city" }
+    - id: S3
+      fields: { tags: "room" }
+rules:
+  - id_template: "Bench_{{scene.id}}"
+    matrix:
+      scene: all
+    vars:
+      scene_tags: "{{scene.tags}}"
+"#,
+        )
+        .unwrap();
+
+        let ws_str = dir.path().to_string_lossy().to_string();
+        let runtime = RuntimeConfig::for_tests(
+            "http://127.0.0.1:1".into(),
+            None,
+            "http://127.0.0.1:1".into(),
+        );
+
+        // 1) No request seed/slot_seeds -> manifest slot.seed applies (and increments + sample_index - 1)
+        let res_manifest = handle_batch(
+            &BatchRequest {
+                workspace_dir: ws_str.clone(),
+                action: "enqueue".into(),
+                slot_ids: Some(vec!["Bench_S1".into(), "Bench_S2".into()]),
+                samples_per_slot: Some(2),
+                ..Default::default()
+            },
+            &runtime,
+            &WorkerLauncher::None,
+        )
+        .unwrap();
+        let jobs1 = res_manifest["jobs"].as_array().unwrap();
+        let s1_seeds: Vec<u64> = jobs1
+            .iter()
+            .filter(|j| j["slot_id"] == json!("Bench_S1"))
+            .map(|j| j["seed"].as_u64().unwrap())
+            .collect();
+        let s2_seeds: Vec<u64> = jobs1
+            .iter()
+            .filter(|j| j["slot_id"] == json!("Bench_S2"))
+            .map(|j| j["seed"].as_u64().unwrap())
+            .collect();
+        assert_eq!(s1_seeds, vec![1001, 1002]);
+        assert_eq!(s2_seeds, vec![2002, 2003]);
+
+        // 2) slot_seeds[slot_id] > req.seed > manifest slot.seed
+        let res_override = handle_batch(
+            &BatchRequest {
+                workspace_dir: ws_str.clone(),
+                action: "enqueue".into(),
+                slot_ids: Some(vec![
+                    "Bench_S1".into(),
+                    "Bench_S2".into(),
+                    "Bench_S3".into(),
+                ]),
+                samples_per_slot: Some(1),
+                seed: Some(5000),
+                slot_seeds: Some(BTreeMap::from([("Bench_S1".into(), 9001)])),
+                ..Default::default()
+            },
+            &runtime,
+            &WorkerLauncher::None,
+        )
+        .unwrap();
+        let jobs2 = res_override["jobs"].as_array().unwrap();
+        let seed_for = |jobs: &[Value], slot: &str| {
+            jobs.iter()
+                .find(|j| j["slot_id"] == json!(slot))
+                .unwrap()["seed"]
+                .as_u64()
+                .unwrap()
+        };
+        assert_eq!(seed_for(jobs2, "Bench_S1"), 9001);
+        assert_eq!(seed_for(jobs2, "Bench_S2"), 5000);
+        assert_eq!(seed_for(jobs2, "Bench_S3"), 5000);
+
+        // 3) review reroll & decide(reroll_slots) respect slot_seeds > seed > manifest slot.seed
+        let reroll_res = handle_review(
+            &ReviewRequest {
+                workspace_dir: ws_str.clone(),
+                action: "reroll".into(),
+                slot_id: Some("Bench_S2".into()),
+                samples_per_slot: Some(2),
+                slot_seeds: Some(BTreeMap::from([("Bench_S2".into(), 7770)])),
+                ..Default::default()
+            },
+            &runtime,
+            &WorkerLauncher::None,
+        )
+        .unwrap();
+        let reroll_seeds: Vec<u64> = reroll_res["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|j| j["seed"].as_u64().unwrap())
+            .collect();
+        assert_eq!(reroll_seeds, vec![7770, 7771]);
+
+        let decide_res = handle_review(
+            &ReviewRequest {
+                workspace_dir: ws_str.clone(),
+                action: "decide".into(),
+                reroll_slots: Some(vec!["Bench_S1".into(), "Bench_S2".into()]),
+                slot_seeds: Some(BTreeMap::from([("Bench_S1".into(), 8888)])),
+                ..Default::default()
+            },
+            &runtime,
+            &WorkerLauncher::None,
+        )
+        .unwrap();
+        let decide_jobs = decide_res["reroll_batch"]["jobs"].as_array().unwrap();
+        assert_eq!(seed_for(decide_jobs, "Bench_S1"), 8888);
+        assert_eq!(seed_for(decide_jobs, "Bench_S2"), 2002);
+
+        // 4) refine respects slot_seeds > req.seed > manifest slot.seed
+        let mut store = AtelierStore::open(dir.path()).unwrap();
+        for (slot_id, cid) in [("Bench_S1", "c_s1"), ("Bench_S2", "c_s2")] {
+            let rel = format!("candidates/{slot_id}/{cid}.png");
+            write_atomic(&store.runtime_dir().join(&rel), b"dummy").unwrap();
+            store
+                .insert_candidate_standalone(&CandidateRecord {
+                    id: cid.into(),
+                    slot_id: slot_id.into(),
+                    job_id: None,
+                    backend: "novelai".into(),
+                    profile_path: "profiles/nai.yaml".into(),
+                    file_rel_path: rel,
+                    sha256: sha256_hex(b"dummy"),
+                    width: 832,
+                    height: 1216,
+                    seed: 1,
+                    rejected: false,
+                    meta: json!({}),
+                    created_at: now_epoch_ms(),
+                    dhash: None,
+                    sharpness: None,
+                    stage: "draft".into(),
+                    parent_candidate_id: None,
+                    generation_hop: 0,
+                    recipe: None,
+                })
+                .unwrap();
+            store.stage_pick(slot_id, cid).unwrap();
+        }
+        drop(store);
+
+        let refine_res = handle_batch(
+            &BatchRequest {
+                workspace_dir: ws_str,
+                action: "refine".into(),
+                slot_ids: Some(vec!["Bench_S1".into(), "Bench_S2".into()]),
+                slot_seeds: Some(BTreeMap::from([("Bench_S1".into(), 3333)])),
+                ..Default::default()
+            },
+            &runtime,
+            &WorkerLauncher::None,
+        )
+        .unwrap();
+        let refine_jobs = refine_res["jobs"].as_array().unwrap();
+        assert_eq!(seed_for(refine_jobs, "Bench_S1"), 3333);
+        assert_eq!(seed_for(refine_jobs, "Bench_S2"), 2002);
+    }
+
+    #[test]
+    fn review_summary_reports_latest_candidate_path_and_last_error() {
+        let dir = tempdir().unwrap();
+        init_workspace_with_options(dir.path(), "SummaryErrTest", None, InitPreset::NaiV5).unwrap();
+        let ws_str = dir.path().to_string_lossy().to_string();
+        let runtime = RuntimeConfig::for_tests(
+            "http://127.0.0.1:1".into(),
+            None,
+            "http://127.0.0.1:1".into(),
+        );
+
+        let mut store = AtelierStore::open(dir.path()).unwrap();
+        let t0 = now_epoch_ms();
+        for (cid, rel, ts) in [
+            ("cand_old", "candidates/Char_Home_default/cand_old.png", t0),
+            (
+                "cand_new",
+                "candidates/Char_Home_default/cand_new.png",
+                t0 + 100,
+            ),
+        ] {
+            write_atomic(&store.runtime_dir().join(rel), cid.as_bytes()).unwrap();
+            store
+                .insert_candidate_standalone(&CandidateRecord {
+                    id: cid.into(),
+                    slot_id: "Char_Home_default".into(),
+                    job_id: None,
+                    backend: "novelai".into(),
+                    profile_path: "profiles/nai_v5.yaml".into(),
+                    file_rel_path: rel.into(),
+                    sha256: sha256_hex(cid.as_bytes()),
+                    width: 832,
+                    height: 1216,
+                    seed: 42,
+                    rejected: false,
+                    meta: json!({}),
+                    created_at: ts,
+                    dhash: None,
+                    sharpness: None,
+                    stage: "final".into(),
+                    parent_candidate_id: None,
+                    generation_hop: 0,
+                    recipe: None,
+                })
+                .unwrap();
+        }
+        store
+            .enqueue_batch(&[
+                NewJobInput {
+                    id: "job_fail_1".into(),
+                    batch_id: "b1".into(),
+                    slot_id: "Char_Home_default".into(),
+                    profile_path: "profiles/nai_v5.yaml".into(),
+                    backend: "novelai".into(),
+                    sample_index: 1,
+                    seed: 10,
+                    depends_on: vec![],
+                    estimated_anlas: 0,
+                    batch_size: 1,
+                    stage: "final".into(),
+                    parent_candidate_id: None,
+                    params_override: None,
+                },
+                NewJobInput {
+                    id: "job_uncertain_2".into(),
+                    batch_id: "b1".into(),
+                    slot_id: "Char_Home_default".into(),
+                    profile_path: "profiles/nai_v5.yaml".into(),
+                    backend: "novelai".into(),
+                    sample_index: 2,
+                    seed: 11,
+                    depends_on: vec![],
+                    estimated_anlas: 0,
+                    batch_size: 1,
+                    stage: "final".into(),
+                    parent_candidate_id: None,
+                    params_override: None,
+                },
+            ])
+            .unwrap();
+        store
+            .fail_job("job_fail_1", "HTTP_429", "rate limited", None)
+            .unwrap();
+        thread::sleep(Duration::from_millis(5));
+        store.mark_job_submitting("job_uncertain_2").unwrap();
+        store
+            .mark_job_uncertain("job_uncertain_2", "TIMEOUT", "gateway timed out", None)
+            .unwrap();
+        drop(store);
+
+        let summary = handle_review(
+            &ReviewRequest {
+                workspace_dir: ws_str,
+                action: "summary".into(),
+                slot_id: Some("Char_Home_default".into()),
+                ..Default::default()
+            },
+            &runtime,
+            &WorkerLauncher::None,
+        )
+        .unwrap();
+        let slot = &summary["slots"][0];
+        assert!(slot["selected_image_path"].is_null());
+        assert_eq!(slot["latest_candidate_id"], json!("cand_new"));
+        let latest_path = slot["latest_candidate_path"].as_str().unwrap();
+        assert!(Path::new(latest_path).is_file());
+        assert_eq!(std::fs::read(latest_path).unwrap(), b"cand_new");
+        assert_eq!(slot["last_error"]["job_id"], json!("job_uncertain_2"));
+        assert_eq!(slot["last_error"]["status"], json!("uncertain"));
+        assert_eq!(slot["last_error"]["error_code"], json!("TIMEOUT"));
+        assert_eq!(
+            slot["last_error"]["error_message"],
+            json!("gateway timed out")
+        );
+    }
+
+    fn test_crc32(bytes: &[u8]) -> u32 {
+        let mut crc = 0xffff_ffffu32;
+        for &b in bytes {
+            crc ^= u32::from(b);
+            for _ in 0..8 {
+                let mask = (crc & 1).wrapping_neg();
+                crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+            }
+        }
+        !crc
+    }
+
+    fn make_png_with_text_and_alpha(color: [u8; 4], comment: &str) -> Vec<u8> {
+        use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
+        use std::io::Cursor;
+
+        let img = RgbaImage::from_pixel(64, 96, Rgba(color));
+        let mut base = Cursor::new(Vec::new());
+        DynamicImage::ImageRgba8(img)
+            .write_to(&mut base, ImageFormat::Png)
+            .unwrap();
+        let base_bytes = base.into_inner();
+        let iend_pos = base_bytes
+            .windows(4)
+            .rposition(|w| w == b"IEND")
+            .unwrap()
+            - 4;
+
+        let make_chunk = |ctype: &[u8; 4], data: &[u8]| {
+            let mut c = Vec::with_capacity(12 + data.len());
+            c.extend_from_slice(&(data.len() as u32).to_be_bytes());
+            c.extend_from_slice(ctype);
+            c.extend_from_slice(data);
+            let mut crc_in = Vec::with_capacity(4 + data.len());
+            crc_in.extend_from_slice(ctype);
+            crc_in.extend_from_slice(data);
+            c.extend_from_slice(&test_crc32(&crc_in).to_be_bytes());
+            c
+        };
+
+        let mut comment_data = b"Comment\0".to_vec();
+        comment_data.extend_from_slice(comment.as_bytes());
+
+        let mut out = Vec::new();
+        out.extend_from_slice(&base_bytes[..iend_pos]);
+        out.extend_from_slice(&make_chunk(b"tEXt", b"Software\0NovelAI"));
+        out.extend_from_slice(&make_chunk(b"tEXt", &comment_data));
+        out.extend_from_slice(&base_bytes[iend_pos..]);
+        out
+    }
+
+    #[test]
+    fn review_lookbook_renders_png_and_copies_verbatim_originals() {
+        let dir = tempdir().unwrap();
+        init_workspace_with_options(dir.path(), "LookbookTest", None, InitPreset::NaiV5).unwrap();
+        let ws_str = dir.path().to_string_lossy().to_string();
+        let runtime = RuntimeConfig::for_tests(
+            "http://127.0.0.1:1".into(),
+            None,
+            "http://127.0.0.1:1".into(),
+        );
+
+        let png_a = make_png_with_text_and_alpha(
+            [220, 80, 90, 200],
+            r#"{"prompt":"1girl, crimson","seed":111,"steps":28,"scale":5.0}"#,
+        );
+        let png_b = make_png_with_text_and_alpha(
+            [60, 180, 120, 180],
+            r#"{"prompt":"1girl, emerald","seed":222,"steps":28,"scale":5.0}"#,
+        );
+
+        let mut store = AtelierStore::open(dir.path()).unwrap();
+        let rel_a = "candidates/Char_Home_default/cand_a.png";
+        let rel_b = "candidates/Char_Home_smile/cand_b.png";
+        write_atomic(&store.runtime_dir().join(rel_a), &png_a).unwrap();
+        write_atomic(&store.runtime_dir().join(rel_b), &png_b).unwrap();
+        for (cid, slot_id, rel, bytes, seed) in [
+            ("cand_a", "Char_Home_default", rel_a, &png_a, 111u64),
+            ("cand_b", "Char_Home_smile", rel_b, &png_b, 222u64),
+        ] {
+            store
+                .insert_candidate_standalone(&CandidateRecord {
+                    id: cid.into(),
+                    slot_id: slot_id.into(),
+                    job_id: None,
+                    backend: "novelai".into(),
+                    profile_path: "profiles/nai_v5.yaml".into(),
+                    file_rel_path: rel.into(),
+                    sha256: sha256_hex(bytes),
+                    width: 64,
+                    height: 96,
+                    seed,
+                    rejected: false,
+                    meta: json!({}),
+                    created_at: now_epoch_ms(),
+                    dhash: None,
+                    sharpness: None,
+                    stage: "final".into(),
+                    parent_candidate_id: None,
+                    generation_hop: 0,
+                    recipe: None,
+                })
+                .unwrap();
+        }
+        store.stage_pick("Char_Home_default", "cand_a").unwrap();
+        drop(store);
+
+        let copy_dir = dir.path().join("exported_lookbook_originals");
+        let lookbook_out = dir.path().join("custom_lookbook.png");
+
+        let res = handle_review(
+            &ReviewRequest {
+                workspace_dir: ws_str,
+                action: "lookbook".into(),
+                slot_ids: Some(vec![
+                    "Char_Home_default".into(),
+                    "Char_Home_smile".into(),
+                ]),
+                title: Some("Style Lab v1".into()),
+                output_path: Some(lookbook_out.to_string_lossy().to_string()),
+                copy_originals_dir: Some(copy_dir.to_string_lossy().to_string()),
+                ..Default::default()
+            },
+            &runtime,
+            &WorkerLauncher::None,
+        )
+        .unwrap();
+
+        assert_eq!(res["count"], json!(2));
+        assert_eq!(res["columns"], json!(2));
+        let out_path = PathBuf::from(res["output_path"].as_str().unwrap());
+        assert!(out_path.is_file());
+        let decoded = image::open(&out_path).unwrap();
+        assert_eq!(decoded.width(), res["width"].as_u64().unwrap() as u32);
+        assert_eq!(decoded.height(), res["height"].as_u64().unwrap() as u32);
+
+        let copied = res["copied_originals"].as_array().unwrap();
+        assert_eq!(copied.len(), 2);
+
+        let copy_a = copy_dir.join("Char_Home_default.png");
+        let copy_b = copy_dir.join("Char_Home_smile.png");
+        assert_eq!(std::fs::read(&copy_a).unwrap(), png_a);
+        assert_eq!(std::fs::read(&copy_b).unwrap(), png_b);
+
+        let meta_a = crate::meta::inspect_image_metadata_path(&copy_a).unwrap();
+        assert_eq!(meta_a.generator.as_deref(), Some("novelai"));
+        assert_eq!(meta_a.seed, Some(111));
+        let rgba_a = image::open(&copy_a).unwrap().to_rgba8();
+        assert_eq!(rgba_a.get_pixel(0, 0).0, [220, 80, 90, 200]);
+    }
+
+    #[test]
+    fn review_stage_preview_composites_alpha_sprites_in_ensemble_and_grid_modes() {
+        use image::{DynamicImage, ImageFormat, Rgb, RgbImage, Rgba, RgbaImage};
+        use std::io::Cursor;
+
+        let dir = tempdir().unwrap();
+        let ws_str = dir.path().to_string_lossy().to_string();
+        let runtime = RuntimeConfig::for_tests(
+            "http://127.0.0.1:1".into(),
+            None,
+            "http://127.0.0.1:1".into(),
+        );
+
+        let bg_path = dir.path().join("bg.png");
+        let bg = RgbImage::from_pixel(300, 200, Rgb([20, 60, 220]));
+        let mut bg_buf = Cursor::new(Vec::new());
+        DynamicImage::ImageRgb8(bg)
+            .write_to(&mut bg_buf, ImageFormat::Png)
+            .unwrap();
+        write_atomic(&bg_path, &bg_buf.into_inner()).unwrap();
+
+        let make_sprite = |path: &Path, color: [u8; 4]| {
+            // Top half fully transparent, bottom half opaque centered pillar
+            let img = RgbaImage::from_fn(80, 170, |x, y| {
+                if y >= 50 && (15..65).contains(&x) {
+                    Rgba(color)
+                } else {
+                    Rgba([0, 0, 0, 0])
+                }
+            });
+            let mut buf = Cursor::new(Vec::new());
+            DynamicImage::ImageRgba8(img)
+                .write_to(&mut buf, ImageFormat::Png)
+                .unwrap();
+            write_atomic(path, &buf.into_inner()).unwrap();
+        };
+
+        let sp_red = dir.path().join("heroine_a.png");
+        let sp_green = dir.path().join("heroine_b.png");
+        let sp_yellow = dir.path().join("heroine_c.png");
+        let sp_cyan = dir.path().join("heroine_d.png");
+        make_sprite(&sp_red, [230, 30, 30, 255]);
+        make_sprite(&sp_green, [30, 220, 40, 255]);
+        make_sprite(&sp_yellow, [235, 220, 30, 255]);
+        make_sprite(&sp_cyan, [30, 220, 230, 255]);
+
+        // 1) Ensemble mode: 2 sprites evenly spaced at x = 100 and x = 200 on 300x200 BG
+        let ens_out = dir.path().join("ensemble.png");
+        let ens = handle_review(
+            &ReviewRequest {
+                workspace_dir: ws_str.clone(),
+                action: "stage_preview".into(),
+                bg_path: Some(bg_path.to_string_lossy().to_string()),
+                sprite_paths: Some(vec![
+                    sp_red.to_string_lossy().to_string(),
+                    sp_green.to_string_lossy().to_string(),
+                ]),
+                mode: Some("ensemble".into()),
+                output_path: Some(ens_out.to_string_lossy().to_string()),
+                ..Default::default()
+            },
+            &runtime,
+            &WorkerLauncher::None,
+        )
+        .unwrap();
+        assert_eq!(ens["mode"], json!("ensemble"));
+        assert_eq!(ens["count"], json!(2));
+        assert_eq!(ens["dialogue_bar"], json!(false));
+        assert_eq!(ens["width"], json!(300));
+        assert_eq!(ens["height"], json!(200));
+
+        let ens_img = image::open(&ens_out).unwrap().to_rgb8();
+        // Top-left transparent region preserves exact blue background
+        assert_eq!(ens_img.get_pixel(5, 5).0, [20, 60, 220]);
+        // Left sprite center (x=100, y=150) is opaque red
+        let left_px = ens_img.get_pixel(100, 150).0;
+        assert!(left_px[0] > 200 && left_px[1] < 50 && left_px[2] < 50, "left={left_px:?}");
+        // Right sprite center (x=200, y=150) is opaque green
+        let right_px = ens_img.get_pixel(200, 150).0;
+        assert!(right_px[1] > 190 && right_px[0] < 50 && right_px[2] < 60, "right={right_px:?}");
+
+        // 2) Grid mode (4-Image Moodboard Gate) with default dialogue_bar = true
+        let grid_out = dir.path().join("moodboard_grid.png");
+        let grid = handle_review(
+            &ReviewRequest {
+                workspace_dir: ws_str.clone(),
+                action: "stage_preview".into(),
+                bg_path: Some(bg_path.to_string_lossy().to_string()),
+                sprite_paths: Some(vec![
+                    sp_red.to_string_lossy().to_string(),
+                    sp_green.to_string_lossy().to_string(),
+                    sp_yellow.to_string_lossy().to_string(),
+                    sp_cyan.to_string_lossy().to_string(),
+                ]),
+                labels: Some(vec![
+                    "STYLE A".into(),
+                    "STYLE B".into(),
+                    "STYLE C".into(),
+                    "STYLE D".into(),
+                ]),
+                mode: Some("grid".into()),
+                title: Some("MOODBOARD GATE".into()),
+                output_path: Some(grid_out.to_string_lossy().to_string()),
+                ..Default::default()
+            },
+            &runtime,
+            &WorkerLauncher::None,
+        )
+        .unwrap();
+        assert_eq!(grid["mode"], json!("grid"));
+        assert_eq!(grid["count"], json!(4));
+        assert_eq!(grid["dialogue_bar"], json!(true));
+        let grid_img = image::open(&grid_out).unwrap().to_rgb8();
+        assert_eq!(grid_img.width(), grid["width"].as_u64().unwrap() as u32);
+        assert_eq!(grid_img.height(), grid["height"].as_u64().unwrap() as u32);
+        assert!(grid_img.width() > 600);
+        assert!(grid_img.height() > 450);
+
+        // Verify dialogue bar darkened the bottom strip of cell 0 (top-left cell):
+        // cell_x = 12, inner_x = 14, inner_y = 40 + 12 + 2 = 54, frame_y = 54 + 34 = 88
+        // Background pixel near top-left of frame 0 (y=93) is bright blue [20, 60, 220]
+        // Background pixel inside bottom 18% dialogue bar of frame 0 (y=88+190=278, x=20) is darkened!
+        let top_bg = grid_img.get_pixel(20, 93).0;
+        let bar_bg = grid_img.get_pixel(20, 278).0;
+        assert_eq!(top_bg, [20, 60, 220]);
+        assert!(
+            bar_bg[2] < 100 && bar_bg[0] < 40,
+            "expected translucent dark dialogue bar over blue bg, got {bar_bg:?}"
+        );
+
+        // 3) Verify slot_ids resolution + default output_path under .uibeni/sheets/
+        let mut store = AtelierStore::open(dir.path()).unwrap();
+        let sp_bytes = std::fs::read(&sp_red).unwrap();
+        let rel_slot = "candidates/Hero_Stand/c_stand.png";
+        write_atomic(&store.runtime_dir().join(rel_slot), &sp_bytes).unwrap();
+        store
+            .insert_candidate_standalone(&CandidateRecord {
+                id: "c_stand".into(),
+                slot_id: "Hero_Stand".into(),
+                job_id: None,
+                backend: "novelai".into(),
+                profile_path: "profiles/nai_v5.yaml".into(),
+                file_rel_path: rel_slot.into(),
+                sha256: sha256_hex(&sp_bytes),
+                width: 80,
+                height: 170,
+                seed: 7,
+                rejected: false,
+                meta: json!({}),
+                created_at: now_epoch_ms(),
+                dhash: None,
+                sharpness: None,
+                stage: "final".into(),
+                parent_candidate_id: None,
+                generation_hop: 0,
+                recipe: None,
+            })
+            .unwrap();
+        drop(store);
+
+        let from_slot = handle_review(
+            &ReviewRequest {
+                workspace_dir: ws_str,
+                action: "stage_preview".into(),
+                bg_path: Some("bg.png".into()),
+                slot_ids: Some(vec!["Hero_Stand".into()]),
+                ..Default::default()
+            },
+            &runtime,
+            &WorkerLauncher::None,
+        )
+        .unwrap();
+        assert_eq!(from_slot["count"], json!(1));
+        assert_eq!(from_slot["labels"], json!(["Hero_Stand"]));
+        let default_out = PathBuf::from(from_slot["output_path"].as_str().unwrap());
+        assert!(default_out.is_file());
+        let slot_img = image::open(&default_out).unwrap().to_rgb8();
+        let center_px = slot_img.get_pixel(150, 150).0;
+        assert!(
+            center_px[0] > 200 && center_px[1] < 50 && center_px[2] < 50,
+            "expected red slot sprite centered on bg, got {center_px:?}"
         );
     }
 }

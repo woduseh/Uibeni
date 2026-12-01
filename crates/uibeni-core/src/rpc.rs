@@ -32,7 +32,7 @@ pub enum RpcRequest {
         workspace_dir: String,
     },
     Env(EnvRequest),
-    Batch(BatchRequest),
+    Batch(Box<BatchRequest>),
     Review(Box<ReviewRequest>),
     Export(ExportRequest),
     Danbooru(DanbooruRequest),

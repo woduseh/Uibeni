@@ -172,6 +172,7 @@ reference_images:
     let env_status = handle_env(
         &EnvRequest {
             action: "status".into(),
+            target: None,
             comfyui_url: None,
             node_classes: None,
         },
@@ -1000,6 +1001,7 @@ rules:
     let inspected = handle_env(
         &EnvRequest {
             action: "inspect_comfyui".into(),
+            target: None,
             comfyui_url: None,
             node_classes: Some(vec!["KSampler".into(), "MissingNode".into()]),
         },
