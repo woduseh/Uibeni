@@ -3,21 +3,27 @@ use crate::{
     error::{Result, UibeniError},
     imgops::{
         compute_dhash64_rgb, compute_sharpness_rgb, dhash_distance, ensure_thumbnail_from_file,
-        resize_dynamic_to_rgb_fit, resize_rgb_fast, ResizeQuality, THUMB_MAX_SIDE,
+        fit_dimensions, resize_dynamic_to_rgb_fit, resize_rgb_fast, resize_rgba_fast,
+        ResizeQuality, THUMB_MAX_SIDE,
     },
     manifest::{load_manifest, SelectionState, StudioManifest},
     planner::{resolve_slot_plan, ResolvedSlot},
     profile::{
         first_profile_static_ref_image, load_profile, resolve_slot_profile_path, RenderProfile,
     },
-    store::{AtelierStore, CandidateRecord, CropRect, SelectionRecord},
+    store::{
+        now_epoch_ms, runtime_dir, AtelierStore, CandidateRecord, CropRect, SelectionRecord,
+    },
     write_atomic,
 };
-use image::{imageops::crop_imm, GenericImageView, Rgb, RgbImage};
+use image::{
+    codecs::png::PngEncoder, imageops::crop_imm, DynamicImage, ExtendedColorType, GenericImageView,
+    ImageEncoder, Rgb, RgbImage, RgbaImage,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     path::{Path, PathBuf},
     sync::Arc,
@@ -25,6 +31,9 @@ use std::{
 
 const TILE_MAX_SIDE: u32 = 512;
 const MEGA_TILE_MAX_SIDE: u32 = 360;
+const STAGE_GRID_FRAME_MAX_SIDE: u32 = 960;
+const STAGE_BANNER_HEIGHT: u32 = 34;
+const STAGE_BORDER_PX: u32 = 2;
 const TILE_GUTTER: u32 = 12;
 const HEADER_HEIGHT: u32 = 40;
 const MEGA_ROW_HEADER_HEIGHT: u32 = 32;
@@ -103,6 +112,70 @@ pub struct MegaContactSheetReport {
     pub skipped_empty_slots: Vec<String>,
     pub page_count: usize,
     pub sheets: Vec<MegaSheetPage>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct LookbookOptions {
+    pub slot_ids: Option<Vec<String>>,
+    pub slot_filter: Option<String>,
+    pub columns: Option<u32>,
+    pub title: Option<String>,
+    pub output_path: Option<String>,
+    pub copy_originals_dir: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LookbookCopiedOriginal {
+    pub slot_id: String,
+    pub candidate_id: String,
+    pub seed: u64,
+    pub path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LookbookItemSummary {
+    pub slot_id: String,
+    pub candidate_id: String,
+    pub seed: u64,
+    pub selection_state: String,
+    pub source_path: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LookbookReport {
+    pub output_path: String,
+    pub width: u32,
+    pub height: u32,
+    pub count: usize,
+    pub columns: u32,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub skipped_empty_slots: Vec<String>,
+    pub items: Vec<LookbookItemSummary>,
+    pub copied_originals: Vec<LookbookCopiedOriginal>,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct StagePreviewOptions {
+    pub bg_path: String,
+    pub slot_ids: Option<Vec<String>>,
+    pub sprite_paths: Option<Vec<String>>,
+    pub labels: Option<Vec<String>>,
+    pub mode: Option<String>,
+    pub dialogue_bar: Option<bool>,
+    pub columns: Option<u32>,
+    pub title: Option<String>,
+    pub output_path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StagePreviewReport {
+    pub output_path: String,
+    pub width: u32,
+    pub height: u32,
+    pub mode: String,
+    pub count: usize,
+    pub dialogue_bar: bool,
+    pub labels: Vec<String>,
 }
 
 struct SheetTile {
@@ -799,6 +872,793 @@ pub fn build_mega_contact_sheets_with_options(
     })
 }
 
+fn strip_win_verbatim(raw: String) -> String {
+    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_string()
+    } else {
+        raw
+    }
+}
+
+fn resolve_user_path(workspace_dir: &Path, raw: &str) -> PathBuf {
+    let p = PathBuf::from(raw.trim());
+    if p.is_absolute() {
+        p
+    } else {
+        workspace_dir.join(p)
+    }
+}
+
+fn clean_path_string(path: &Path) -> String {
+    strip_win_verbatim(path.to_string_lossy().to_string())
+}
+
+fn encode_rgb_png(canvas: &RgbImage, label: &str) -> Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let encoder = PngEncoder::new(&mut buf);
+    encoder
+        .write_image(
+            canvas.as_raw(),
+            canvas.width(),
+            canvas.height(),
+            ExtendedColorType::Rgb8,
+        )
+        .map_err(|err| UibeniError::Codec(format!("{label} PNG encode failed: {err}")))?;
+    Ok(buf)
+}
+
+fn truncate_label_for_width(text: &str, max_px: u32, scale: u32) -> String {
+    let char_w = (6 * scale).max(1);
+    let max_chars = (max_px / char_w) as usize;
+    if max_chars == 0 {
+        return String::new();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= max_chars {
+        return text.to_string();
+    }
+    if max_chars <= 2 {
+        return chars.into_iter().take(max_chars).collect();
+    }
+    let mut out: String = chars.into_iter().take(max_chars - 2).collect();
+    out.push_str("..");
+    out
+}
+
+fn pick_slot_candidate(
+    store: &AtelierStore,
+    slot_id: &str,
+    selections: &BTreeMap<String, SelectionRecord>,
+    active_by_slot: &BTreeMap<String, Vec<CandidateRecord>>,
+) -> Result<Option<(CandidateRecord, String)>> {
+    if let Some(sel) = selections.get(slot_id) {
+        if let Some(cid) = sel.state.candidate_id() {
+            let state_label = match &sel.state {
+                SelectionState::Locked { .. } => "locked",
+                SelectionState::Staged { .. } => "staged",
+                SelectionState::Empty => "empty",
+            }
+            .to_string();
+            if let Some(found) = active_by_slot
+                .get(slot_id)
+                .and_then(|list| list.iter().find(|c| c.id == cid))
+                .cloned()
+            {
+                return Ok(Some((found, state_label)));
+            }
+            if let Some(found) = store.get_candidate(cid)? {
+                return Ok(Some((found, state_label)));
+            }
+        }
+    }
+    if let Some(latest) = active_by_slot.get(slot_id).and_then(|list| list.last()) {
+        return Ok(Some((latest.clone(), "latest".to_string())));
+    }
+    Ok(None)
+}
+
+pub fn build_lookbook(
+    workspace_dir: &Path,
+    options: &LookbookOptions,
+) -> Result<LookbookReport> {
+    let manifest = load_manifest(workspace_dir)?;
+    let plan = resolve_slot_plan(&manifest)?;
+    let store = AtelierStore::open_read_only(workspace_dir)?.ok_or_else(|| {
+        UibeniError::NotFound("no candidates available to render lookbook".to_string())
+    })?;
+    let selections = store.list_selections()?;
+    let rt_dir = store.runtime_dir();
+
+    let target_ids: Vec<String> = if let Some(ref ids) = options.slot_ids {
+        if ids.is_empty() {
+            return Err(UibeniError::Manifest(
+                "slot_ids must not be empty when specified".to_string(),
+            ));
+        }
+        let mut out = Vec::with_capacity(ids.len());
+        let mut seen = BTreeSet::new();
+        for id in ids {
+            if !seen.insert(id.as_str()) {
+                continue;
+            }
+            if !plan.slots.iter().any(|s| &s.id == id) {
+                return Err(UibeniError::NotFound(format!(
+                    "slot '{id}' not found in manifest"
+                )));
+            }
+            out.push(id.clone());
+        }
+        out
+    } else {
+        let needle = options
+            .slot_filter
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+        plan.slots
+            .iter()
+            .filter(|slot| {
+                needle
+                    .as_ref()
+                    .is_none_or(|f| slot.id.to_ascii_lowercase().contains(f))
+            })
+            .map(|slot| slot.id.clone())
+            .collect()
+    };
+
+    let active_by_slot = store.list_candidates_for_slots(&target_ids, false)?;
+
+    struct ChosenLookbookSlot {
+        slot_id: String,
+        candidate: CandidateRecord,
+        selection_state: String,
+        src_path: PathBuf,
+    }
+
+    let mut chosen = Vec::new();
+    let mut skipped_empty_slots = Vec::new();
+    for slot_id in &target_ids {
+        match pick_slot_candidate(&store, slot_id, &selections, &active_by_slot)? {
+            Some((candidate, selection_state)) => {
+                let src_path = rt_dir.join(&candidate.file_rel_path);
+                if !src_path.is_file() {
+                    return Err(UibeniError::NotFound(format!(
+                        "candidate image missing on disk for slot '{slot_id}': {}",
+                        src_path.display()
+                    )));
+                }
+                chosen.push(ChosenLookbookSlot {
+                    slot_id: slot_id.clone(),
+                    candidate,
+                    selection_state,
+                    src_path,
+                });
+            }
+            None => skipped_empty_slots.push(slot_id.clone()),
+        }
+    }
+
+    if chosen.is_empty() {
+        return Err(UibeniError::NotFound(
+            "none of the requested slots have candidates to render lookbook".to_string(),
+        ));
+    }
+
+    let decoded_tiles: Vec<RgbImage> = chosen
+        .par_iter()
+        .map(|item| -> Result<RgbImage> {
+            let bytes = fs::read(&item.src_path).map_err(|err| {
+                UibeniError::Codec(format!(
+                    "failed to read '{}': {err}",
+                    item.src_path.display()
+                ))
+            })?;
+            let img = image::load_from_memory(&bytes).map_err(|err| {
+                UibeniError::Codec(format!(
+                    "failed to decode '{}': {err}",
+                    item.src_path.display()
+                ))
+            })?;
+            resize_dynamic_to_rgb_fit(&img, TILE_MAX_SIDE, BG_COLOR, ResizeQuality::High)
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let tile_w = decoded_tiles
+        .iter()
+        .map(RgbImage::width)
+        .max()
+        .unwrap_or(256);
+    let tile_h = decoded_tiles
+        .iter()
+        .map(RgbImage::height)
+        .max()
+        .unwrap_or(256);
+    let cell_w = tile_w + BORDER_PX * 2;
+    let cell_h = tile_h + BORDER_PX * 2;
+
+    let count = chosen.len();
+    let cols = match options.columns {
+        Some(c) => c.clamp(1, 8).min((count as u32).max(1)),
+        None => match count {
+            0..=1 => 1,
+            2 => 2,
+            3 => 3,
+            4 => 2,
+            5..=6 => 3,
+            _ => 4,
+        },
+    };
+    let rows = (count as u32).div_ceil(cols);
+
+    let canvas_w = (TILE_GUTTER + cols * (cell_w + TILE_GUTTER)).max(480);
+    let canvas_h = HEADER_HEIGHT + TILE_GUTTER + rows * (cell_h + TILE_GUTTER);
+    let mut canvas = RgbImage::from_pixel(canvas_w, canvas_h, BG_COLOR);
+
+    let header_raw = options
+        .title
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(ToString::to_string)
+        .unwrap_or_else(|| format!("LOOKBOOK: {} ({} SLOTS)", manifest.name, count));
+    let header_text = truncate_label_for_width(
+        &header_raw.to_ascii_uppercase(),
+        canvas_w.saturating_sub(TILE_GUTTER * 2),
+        2,
+    );
+    draw_text(&mut canvas, TILE_GUTTER, 12, &header_text, 2, TEXT_WHITE);
+
+    let pill_scale = 2u32;
+    let pad_x = 6u32;
+    let pad_y = 4u32;
+    let max_label_px = tile_w.saturating_sub(12 + pad_x * 2);
+
+    for (index, (item, tile_img)) in chosen.iter().zip(decoded_tiles.iter()).enumerate() {
+        let col = (index as u32) % cols;
+        let row = (index as u32) / cols;
+        let cell_x = TILE_GUTTER + col * (cell_w + TILE_GUTTER);
+        let cell_y = HEADER_HEIGHT + TILE_GUTTER + row * (cell_h + TILE_GUTTER);
+
+        let is_selected = matches!(item.selection_state.as_str(), "locked" | "staged");
+        let border = if is_selected {
+            BORDER_SELECTED
+        } else {
+            BORDER_NORMAL
+        };
+        let pill_bg = if is_selected { PILL_SEL_BG } else { PILL_BG };
+
+        fill_rect(&mut canvas, cell_x, cell_y, cell_w, cell_h, border);
+        fill_rect(
+            &mut canvas,
+            cell_x + BORDER_PX,
+            cell_y + BORDER_PX,
+            tile_w,
+            tile_h,
+            BG_COLOR,
+        );
+
+        let img_x = cell_x + BORDER_PX + (tile_w - tile_img.width()) / 2;
+        let img_y = cell_y + BORDER_PX + (tile_h - tile_img.height()) / 2;
+        blit_rgb(&mut canvas, tile_img, img_x, img_y);
+
+        let top_label = truncate_label_for_width(&item.slot_id, max_label_px, pill_scale);
+        if !top_label.is_empty() {
+            let text_w = (top_label.chars().count() as u32) * (6 * pill_scale);
+            let text_h = 8 * pill_scale;
+            let pill_x = cell_x + BORDER_PX + 6;
+            let pill_y = cell_y + BORDER_PX + 6;
+            let pill_w = (text_w + pad_x * 2).min(tile_w.saturating_sub(12));
+            let pill_h = text_h + pad_y * 2;
+            fill_rect(&mut canvas, pill_x, pill_y, pill_w, pill_h, pill_bg);
+            draw_text(
+                &mut canvas,
+                pill_x + pad_x,
+                pill_y + pad_y,
+                &top_label,
+                pill_scale,
+                TEXT_WHITE,
+            );
+        }
+
+        let footer_raw = match item.selection_state.as_str() {
+            "locked" => format!("SEED:{} LOCKED", item.candidate.seed),
+            "staged" => format!("SEED:{} STAGED", item.candidate.seed),
+            _ => format!("SEED:{}", item.candidate.seed),
+        };
+        let footer_scale = 1u32;
+        let footer_pad_x = 5u32;
+        let footer_pad_y = 3u32;
+        let footer_label = truncate_label_for_width(
+            &footer_raw,
+            tile_w.saturating_sub(12 + footer_pad_x * 2),
+            footer_scale,
+        );
+        if !footer_label.is_empty() {
+            let fw = (footer_label.chars().count() as u32) * (6 * footer_scale);
+            let fh = 8 * footer_scale;
+            let box_w = (fw + footer_pad_x * 2).min(tile_w.saturating_sub(12));
+            let box_h = fh + footer_pad_y * 2;
+            let fx = cell_x + BORDER_PX + 6;
+            let fy = cell_y + BORDER_PX + tile_h.saturating_sub(box_h + 6);
+            fill_rect_alpha(&mut canvas, fx, fy, box_w, box_h, [15, 18, 24, 210]);
+            draw_text(
+                &mut canvas,
+                fx + footer_pad_x,
+                fy + footer_pad_y,
+                &footer_label,
+                footer_scale,
+                TEXT_MUTED,
+            );
+        }
+    }
+
+    let out_path = match options
+        .output_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => resolve_user_path(workspace_dir, raw),
+        None => rt_dir
+            .join("sheets")
+            .join(format!("lookbook_{}.png", now_epoch_ms())),
+    };
+    let png_bytes = encode_rgb_png(&canvas, "lookbook")?;
+    write_atomic(&out_path, &png_bytes)?;
+
+    let mut copied_originals = Vec::new();
+    if let Some(raw_copy_dir) = options
+        .copy_originals_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        let copy_dir = resolve_user_path(workspace_dir, raw_copy_dir);
+        fs::create_dir_all(&copy_dir)?;
+        for item in &chosen {
+            let ext = item
+                .src_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .filter(|e| !e.is_empty())
+                .unwrap_or("png");
+            let dst_path = copy_dir.join(format!("{}.{ext}", item.slot_id));
+            if item.src_path != dst_path {
+                fs::copy(&item.src_path, &dst_path)?;
+            }
+            copied_originals.push(LookbookCopiedOriginal {
+                slot_id: item.slot_id.clone(),
+                candidate_id: item.candidate.id.clone(),
+                seed: item.candidate.seed,
+                path: clean_path_string(&dst_path),
+            });
+        }
+    }
+
+    let items = chosen
+        .into_iter()
+        .map(|item| LookbookItemSummary {
+            slot_id: item.slot_id,
+            candidate_id: item.candidate.id,
+            seed: item.candidate.seed,
+            selection_state: item.selection_state,
+            source_path: clean_path_string(&item.src_path),
+        })
+        .collect();
+
+    Ok(LookbookReport {
+        output_path: clean_path_string(&out_path),
+        width: canvas_w,
+        height: canvas_h,
+        count,
+        columns: cols,
+        skipped_empty_slots,
+        items,
+        copied_originals,
+    })
+}
+
+fn flatten_dynamic_to_rgb(img: &DynamicImage, bg: Rgb<u8>) -> RgbImage {
+    match img {
+        DynamicImage::ImageRgb8(rgb) => rgb.clone(),
+        _ => {
+            let rgba = img.to_rgba8();
+            let (w, h) = rgba.dimensions();
+            let bg0 = u16::from(bg.0[0]);
+            let bg1 = u16::from(bg.0[1]);
+            let bg2 = u16::from(bg.0[2]);
+            let mut out = Vec::with_capacity((w as usize) * (h as usize) * 3);
+            for px in rgba.as_raw().as_chunks::<4>().0 {
+                let a = u16::from(px[3]);
+                if a == 255 {
+                    out.extend_from_slice(&px[0..3]);
+                } else {
+                    let inv = 255 - a;
+                    out.push(((u16::from(px[0]) * a + bg0 * inv + 127) / 255) as u8);
+                    out.push(((u16::from(px[1]) * a + bg1 * inv + 127) / 255) as u8);
+                    out.push(((u16::from(px[2]) * a + bg2 * inv + 127) / 255) as u8);
+                }
+            }
+            RgbImage::from_raw(w, h, out).expect("valid RGB buffer size")
+        }
+    }
+}
+
+fn premultiply_rgba(src: &RgbaImage) -> RgbaImage {
+    let (w, h) = src.dimensions();
+    let mut raw = Vec::with_capacity(src.as_raw().len());
+    for px in src.as_raw().as_chunks::<4>().0 {
+        let a = u16::from(px[3]);
+        if a == 255 {
+            raw.extend_from_slice(px);
+        } else if a == 0 {
+            raw.extend_from_slice(&[0, 0, 0, 0]);
+        } else {
+            raw.push(((u16::from(px[0]) * a + 127) / 255) as u8);
+            raw.push(((u16::from(px[1]) * a + 127) / 255) as u8);
+            raw.push(((u16::from(px[2]) * a + 127) / 255) as u8);
+            raw.push(px[3]);
+        }
+    }
+    RgbaImage::from_raw(w, h, raw).expect("valid RGBA premul buffer")
+}
+
+fn composite_sprite_over_rgb(
+    canvas: &mut RgbImage,
+    sprite_rgba: &RgbaImage,
+    center_x: i32,
+    bottom_y: i32,
+    target_h: u32,
+    max_w: u32,
+) -> Result<()> {
+    let (sw, sh) = sprite_rgba.dimensions();
+    if sw == 0 || sh == 0 || target_h == 0 || max_w == 0 {
+        return Ok(());
+    }
+    let scale_h = f64::from(target_h) / f64::from(sh);
+    let scale_w = f64::from(max_w) / f64::from(sw);
+    let scale = scale_h.min(scale_w);
+    let dst_w = ((f64::from(sw) * scale).round() as u32).max(1);
+    let dst_h = ((f64::from(sh) * scale).round() as u32).max(1);
+
+    let premul = premultiply_rgba(sprite_rgba);
+    let resized = resize_rgba_fast(&premul, dst_w, dst_h, ResizeQuality::High)?;
+
+    let x0 = center_x - (dst_w as i32) / 2;
+    let y0 = bottom_y - (dst_h as i32);
+    let cw = canvas.width() as i32;
+    let ch = canvas.height() as i32;
+
+    let start_dx = x0.max(0);
+    let end_dx = (x0 + dst_w as i32).min(cw);
+    let start_dy = y0.max(0);
+    let end_dy = (y0 + dst_h as i32).min(ch);
+    if start_dx >= end_dx || start_dy >= end_dy {
+        return Ok(());
+    }
+
+    let dst_stride = (canvas.width() as usize) * 3;
+    let src_stride = (dst_w as usize) * 4;
+    let dst_raw = canvas.as_mut();
+    let src_raw = resized.as_raw();
+
+    for dy in start_dy..end_dy {
+        let sy = (dy - y0) as usize;
+        let dst_row = (dy as usize) * dst_stride;
+        let src_row = sy * src_stride;
+        for dx in start_dx..end_dx {
+            let sx = (dx - x0) as usize;
+            let s_idx = src_row + sx * 4;
+            let a = u16::from(src_raw[s_idx + 3]);
+            if a == 0 {
+                continue;
+            }
+            let d_idx = dst_row + (dx as usize) * 3;
+            if a == 255 {
+                dst_raw[d_idx] = src_raw[s_idx];
+                dst_raw[d_idx + 1] = src_raw[s_idx + 1];
+                dst_raw[d_idx + 2] = src_raw[s_idx + 2];
+            } else {
+                let pr = u16::from(src_raw[s_idx]).min(a);
+                let pg = u16::from(src_raw[s_idx + 1]).min(a);
+                let pb = u16::from(src_raw[s_idx + 2]).min(a);
+                let inv = 255 - a;
+                dst_raw[d_idx] =
+                    (pr + (u16::from(dst_raw[d_idx]) * inv + 127) / 255).min(255) as u8;
+                dst_raw[d_idx + 1] =
+                    (pg + (u16::from(dst_raw[d_idx + 1]) * inv + 127) / 255).min(255) as u8;
+                dst_raw[d_idx + 2] =
+                    (pb + (u16::from(dst_raw[d_idx + 2]) * inv + 127) / 255).min(255) as u8;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn draw_vn_dialogue_bar(frame: &mut RgbImage) {
+    let (fw, fh) = frame.dimensions();
+    if fw == 0 || fh == 0 {
+        return;
+    }
+    let bar_h = ((f64::from(fh) * 0.18).round() as u32).clamp(1, fh);
+    let bar_y = fh.saturating_sub(bar_h);
+    fill_rect_alpha(frame, 0, bar_y, fw, bar_h, [16, 18, 28, 195]);
+    fill_rect_alpha(frame, 0, bar_y, fw, 2.min(bar_h), [148, 163, 184, 110]);
+}
+
+pub fn build_stage_preview(
+    workspace_dir: &Path,
+    options: &StagePreviewOptions,
+) -> Result<StagePreviewReport> {
+    let raw_bg = options.bg_path.trim();
+    if raw_bg.is_empty() {
+        return Err(UibeniError::Manifest(
+            "stage_preview requires non-empty 'bg_path'".to_string(),
+        ));
+    }
+    let bg_abs = resolve_user_path(workspace_dir, raw_bg);
+    if !bg_abs.is_file() {
+        return Err(UibeniError::NotFound(format!(
+            "background image not found: {}",
+            bg_abs.display()
+        )));
+    }
+    let bg_bytes = fs::read(&bg_abs).map_err(|err| {
+        UibeniError::Codec(format!("failed to read '{}': {err}", bg_abs.display()))
+    })?;
+    let bg_dyn = image::load_from_memory(&bg_bytes).map_err(|err| {
+        UibeniError::Codec(format!("failed to decode '{}': {err}", bg_abs.display()))
+    })?;
+    let bg_rgb = flatten_dynamic_to_rgb(&bg_dyn, BG_COLOR);
+
+    let mode = options
+        .mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("ensemble")
+        .to_ascii_lowercase();
+    if mode != "ensemble" && mode != "grid" {
+        return Err(UibeniError::Manifest(format!(
+            "unsupported stage_preview mode '{mode}' (expected 'ensemble' or 'grid')"
+        )));
+    }
+    let show_dialogue_bar = options.dialogue_bar.unwrap_or(mode == "grid");
+
+    let mut sprite_entries: Vec<(PathBuf, String)> = Vec::new();
+    if let Some(ref slot_ids) = options.slot_ids {
+        if !slot_ids.is_empty() {
+            let store = AtelierStore::open_read_only(workspace_dir)?.ok_or_else(|| {
+                UibeniError::NotFound(
+                    "workspace has no candidates database for stage_preview slot_ids".to_string(),
+                )
+            })?;
+            let selections = store.list_selections()?;
+            let active_by_slot = store.list_candidates_for_slots(slot_ids, false)?;
+            let rt_dir = store.runtime_dir();
+            for slot_id in slot_ids {
+                let Some((cand, _)) =
+                    pick_slot_candidate(&store, slot_id, &selections, &active_by_slot)?
+                else {
+                    return Err(UibeniError::NotFound(format!(
+                        "slot '{slot_id}' has no candidate for stage_preview"
+                    )));
+                };
+                let full_path = rt_dir.join(&cand.file_rel_path);
+                if !full_path.is_file() {
+                    return Err(UibeniError::NotFound(format!(
+                        "candidate image missing on disk for slot '{slot_id}': {}",
+                        full_path.display()
+                    )));
+                }
+                sprite_entries.push((full_path, slot_id.clone()));
+            }
+        }
+    }
+
+    if let Some(ref paths) = options.sprite_paths {
+        for raw in paths {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let abs = resolve_user_path(workspace_dir, trimmed);
+            if !abs.is_file() {
+                return Err(UibeniError::NotFound(format!(
+                    "sprite image not found: {}",
+                    abs.display()
+                )));
+            }
+            let default_label = abs
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("sprite")
+                .to_string();
+            sprite_entries.push((abs, default_label));
+        }
+    }
+
+    if sprite_entries.is_empty() {
+        return Err(UibeniError::Manifest(
+            "stage_preview requires at least one sprite via 'slot_ids' or 'sprite_paths'"
+                .to_string(),
+        ));
+    }
+
+    if let Some(ref custom_labels) = options.labels {
+        for (idx, (_, label)) in sprite_entries.iter_mut().enumerate() {
+            if let Some(custom) = custom_labels.get(idx) {
+                let trimmed = custom.trim();
+                if !trimmed.is_empty() {
+                    *label = trimmed.to_string();
+                }
+            }
+        }
+    }
+
+    let decoded_sprites: Vec<RgbaImage> = sprite_entries
+        .par_iter()
+        .map(|(path, _)| -> Result<RgbaImage> {
+            let bytes = fs::read(path).map_err(|err| {
+                UibeniError::Codec(format!("failed to read '{}': {err}", path.display()))
+            })?;
+            let img = image::load_from_memory(&bytes).map_err(|err| {
+                UibeniError::Codec(format!("failed to decode '{}': {err}", path.display()))
+            })?;
+            Ok(img.to_rgba8())
+        })
+        .collect::<Result<Vec<_>>>()?;
+
+    let labels: Vec<String> = sprite_entries.into_iter().map(|(_, l)| l).collect();
+    let count = decoded_sprites.len();
+
+    let canvas = if mode == "ensemble" {
+        let mut stage = bg_rgb;
+        let (bg_w, bg_h) = stage.dimensions();
+        let target_h = ((f64::from(bg_h) * 0.85).round() as u32).max(1);
+        for (idx, sprite) in decoded_sprites.iter().enumerate() {
+            let center_x = (((idx as f64 + 1.0) / (count as f64 + 1.0)) * f64::from(bg_w))
+                .round() as i32;
+            composite_sprite_over_rgb(&mut stage, sprite, center_x, bg_h as i32, target_h, bg_w)?;
+        }
+        if show_dialogue_bar {
+            draw_vn_dialogue_bar(&mut stage);
+        }
+        stage
+    } else {
+        let (bg_w, bg_h) = bg_rgb.dimensions();
+        let (frame_w, frame_h) = fit_dimensions(bg_w, bg_h, STAGE_GRID_FRAME_MAX_SIDE);
+        let bg_frame = resize_rgb_fast(&bg_rgb, frame_w, frame_h, ResizeQuality::High)?;
+        let target_h = ((f64::from(frame_h) * 0.85).round() as u32).max(1);
+
+        let frames: Vec<RgbImage> = decoded_sprites
+            .par_iter()
+            .map(|sprite| -> Result<RgbImage> {
+                let mut frame = bg_frame.clone();
+                composite_sprite_over_rgb(
+                    &mut frame,
+                    sprite,
+                    (frame_w / 2) as i32,
+                    frame_h as i32,
+                    target_h,
+                    frame_w,
+                )?;
+                if show_dialogue_bar {
+                    draw_vn_dialogue_bar(&mut frame);
+                }
+                Ok(frame)
+            })
+            .collect::<Result<Vec<_>>>()?;
+
+        let cols = match options.columns {
+            Some(c) => c.clamp(1, 4).min((count as u32).max(1)),
+            None => {
+                if count <= 1 {
+                    1
+                } else {
+                    2
+                }
+            }
+        };
+        let rows = (count as u32).div_ceil(cols);
+
+        let cell_w = frame_w + STAGE_BORDER_PX * 2;
+        let cell_h = STAGE_BANNER_HEIGHT + frame_h + STAGE_BORDER_PX * 2;
+        let header_h = options
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|_| HEADER_HEIGHT)
+            .unwrap_or(0);
+
+        let canvas_w = TILE_GUTTER + cols * (cell_w + TILE_GUTTER);
+        let canvas_h = header_h + TILE_GUTTER + rows * (cell_h + TILE_GUTTER);
+        let mut grid = RgbImage::from_pixel(canvas_w, canvas_h, BG_COLOR);
+
+        if let Some(title) = options
+            .title
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let header_text = truncate_label_for_width(
+                &title.to_ascii_uppercase(),
+                canvas_w.saturating_sub(TILE_GUTTER * 2),
+                2,
+            );
+            draw_text(&mut grid, TILE_GUTTER, 12, &header_text, 2, TEXT_WHITE);
+        }
+
+        for (idx, (frame, label)) in frames.iter().zip(labels.iter()).enumerate() {
+            let col = (idx as u32) % cols;
+            let row = (idx as u32) / cols;
+            let cell_x = TILE_GUTTER + col * (cell_w + TILE_GUTTER);
+            let cell_y = header_h + TILE_GUTTER + row * (cell_h + TILE_GUTTER);
+
+            fill_rect(&mut grid, cell_x, cell_y, cell_w, cell_h, BORDER_NORMAL);
+            let inner_x = cell_x + STAGE_BORDER_PX;
+            let inner_y = cell_y + STAGE_BORDER_PX;
+
+            fill_rect(
+                &mut grid,
+                inner_x,
+                inner_y,
+                frame_w,
+                STAGE_BANNER_HEIGHT,
+                ROW_HEADER_BG,
+            );
+
+            let idx_tag = format!("#{}", idx + 1);
+            let tag_w = (idx_tag.len() as u32) * 12;
+            let avail_for_label = frame_w.saturating_sub(24 + tag_w);
+            let banner_label = truncate_label_for_width(label, avail_for_label, 2);
+            draw_text(&mut grid, inner_x + 10, inner_y + 10, &banner_label, 2, TEXT_WHITE);
+            if frame_w > tag_w + 20 {
+                draw_text(
+                    &mut grid,
+                    inner_x + frame_w - tag_w - 10,
+                    inner_y + 10,
+                    &idx_tag,
+                    2,
+                    TEXT_MUTED,
+                );
+            }
+
+            blit_rgb(&mut grid, frame, inner_x, inner_y + STAGE_BANNER_HEIGHT);
+        }
+
+        grid
+    };
+
+    let (width, height) = canvas.dimensions();
+    let out_path = match options
+        .output_path
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(raw) => resolve_user_path(workspace_dir, raw),
+        None => runtime_dir(workspace_dir)
+            .join("sheets")
+            .join(format!("stage_preview_{mode}_{}.png", now_epoch_ms())),
+    };
+    let png_bytes = encode_rgb_png(&canvas, "stage_preview")?;
+    write_atomic(&out_path, &png_bytes)?;
+
+    Ok(StagePreviewReport {
+        output_path: clean_path_string(&out_path),
+        width,
+        height,
+        mode,
+        count,
+        dialogue_bar: show_dialogue_bar,
+        labels,
+    })
+}
+
 fn load_tile_rgb(
     src_path: &Path,
     sha256_opt: Option<&str>,
@@ -890,6 +1750,37 @@ fn fill_rect(canvas: &mut RgbImage, x0: u32, y0: u32, w: u32, h: u32, color: Rgb
     for y in (y0 + 1)..max_y {
         let dst_start = (y as usize) * stride + (x0 as usize) * 3;
         raw.copy_within(first_start..first_start + row_len, dst_start);
+    }
+}
+
+fn fill_rect_alpha(canvas: &mut RgbImage, x0: u32, y0: u32, w: u32, h: u32, color: [u8; 4]) {
+    let cw = canvas.width();
+    let ch = canvas.height();
+    if x0 >= cw || y0 >= ch || w == 0 || h == 0 || color[3] == 0 {
+        return;
+    }
+    if color[3] == 255 {
+        fill_rect(canvas, x0, y0, w, h, Rgb([color[0], color[1], color[2]]));
+        return;
+    }
+    let max_x = (x0 + w).min(cw);
+    let max_y = (y0 + h).min(ch);
+    let stride = (cw as usize) * 3;
+    let raw = canvas.as_mut();
+    let a = u16::from(color[3]);
+    let inv = 255 - a;
+    let sr = u16::from(color[0]) * a;
+    let sg = u16::from(color[1]) * a;
+    let sb = u16::from(color[2]) * a;
+
+    for y in y0..max_y {
+        let mut pos = (y as usize) * stride + (x0 as usize) * 3;
+        for _ in x0..max_x {
+            raw[pos] = ((sr + u16::from(raw[pos]) * inv + 127) / 255) as u8;
+            raw[pos + 1] = ((sg + u16::from(raw[pos + 1]) * inv + 127) / 255) as u8;
+            raw[pos + 2] = ((sb + u16::from(raw[pos + 2]) * inv + 127) / 255) as u8;
+            pos += 3;
+        }
     }
 }
 
@@ -988,6 +1879,14 @@ fn glyph_5x7(ch: char) -> [u8; 7] {
         '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
         ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
         '|' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
+        '+' => [0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000],
+        '=' => [0b00000, 0b00000, 0b11111, 0b00000, 0b11111, 0b00000, 0b00000],
+        ',' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00100, 0b00100, 0b01000],
+        '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
+        '@' => [0b01110, 0b10001, 0b10111, 0b10101, 0b10111, 0b10000, 0b01110],
+        '%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
+        '&' => [0b01100, 0b10010, 0b10100, 0b01000, 0b10101, 0b10010, 0b01101],
+        '*' => [0b00000, 0b10101, 0b01110, 0b11111, 0b01110, 0b10101, 0b00000],
         _ => [0b00000; 7],
     }
 }

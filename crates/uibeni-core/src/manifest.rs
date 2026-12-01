@@ -76,6 +76,8 @@ impl ExportFormat {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AxisItem {
     pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
     #[serde(default)]
     pub fields: BTreeMap<String, String>,
 }
@@ -187,6 +189,8 @@ pub struct SlotOverride {
     pub export_format: Option<ExportFormat>,
     #[serde(default)]
     pub max_dimension: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -204,6 +208,8 @@ pub struct SlotRule {
     pub output_template: Option<String>,
     #[serde(default)]
     pub when_to_use_template: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
     #[serde(default)]
     pub matrix: BTreeMap<String, AxisSelector>,
     #[serde(default)]
@@ -269,6 +275,8 @@ pub struct CustomSlot {
     pub max_dimension: Option<u32>,
     #[serde(default)]
     pub when_to_use: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
     #[serde(default)]
     pub vars: BTreeMap<String, String>,
 }

@@ -59,13 +59,24 @@ function Install-Binaries([string]$ReleaseDir, [string]$TargetBinDir, [string]$E
   }
 
   foreach ($exe in @($CliExeName, $StudioExeName)) {
+    $old = $null
     $src = Join-Path $ReleaseDir $exe
     $dst = Join-Path $TargetBinDir $exe
     if (-not (Test-Path $src)) { throw "Missing built binary: $src" }
     if (Test-Path $dst) {
       $old = "$dst.old"
       if (Test-Path $old) {
-        try { Remove-Item $old -Force } catch { $old = "$dst.old.$(Get-Date -Format 'yyyyMMddHHmmss')" }
+        try {
+          Remove-Item $old -Force -ErrorAction Stop
+        } catch {
+          $baseOld = "$dst.old.$(Get-Date -Format 'yyyyMMddHHmmss').$PID"
+          $old = $baseOld
+          $counter = 1
+          while (Test-Path $old) {
+            $old = "$baseOld.$counter"
+            $counter++
+          }
+        }
       }
       Move-Item -Path $dst -Destination $old -Force
     }

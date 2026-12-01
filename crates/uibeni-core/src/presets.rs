@@ -340,6 +340,7 @@ fn entry_to_axis_item(entry: &PresetEntryDef) -> AxisItem {
     }
     AxisItem {
         id: entry.id.to_string(),
+        seed: None,
         fields,
     }
 }
@@ -380,6 +381,9 @@ pub fn expand_axis_spec_items(
             continue;
         }
         if let Some(&idx) = index_by_id.get(&custom.id) {
+            if custom.seed.is_some() {
+                items[idx].seed = custom.seed;
+            }
             for (k, v) in custom.fields {
                 items[idx].fields.insert(k, v);
             }
@@ -551,6 +555,7 @@ mod tests {
     fn select_visible_outfit_matches_all_nine_uimori_framings() {
         let mut item = AxisItem {
             id: "School".to_string(),
+            seed: None,
             fields: BTreeMap::from([
                 ("head".to_string(), "beret".to_string()),
                 ("outer".to_string(), "navy capelet".to_string()),

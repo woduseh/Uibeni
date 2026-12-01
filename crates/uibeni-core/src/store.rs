@@ -305,6 +305,15 @@ pub struct QueueCounts {
     pub uncertain: usize,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SlotLastError {
+    pub job_id: String,
+    pub status: JobStatus,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub updated_at: i64,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportLedgerEntry {
     pub output_rel_path: String,
@@ -1277,6 +1286,66 @@ impl AtelierStore {
             out.push(row?);
         }
         Ok(out)
+    }
+
+    pub fn latest_error_jobs_by_slot(
+        &self,
+        slot_id_filter: Option<&str>,
+    ) -> Result<BTreeMap<String, SlotLastError>> {
+        let mut map = BTreeMap::new();
+        let mut collect_row = |row: &rusqlite::Row<'_>| -> rusqlite::Result<(String, SlotLastError)> {
+            let slot_id: String = row.get(0)?;
+            let job_id: String = row.get(1)?;
+            let status_raw: String = row.get(2)?;
+            let error_code: Option<String> = row.get(3)?;
+            let error_message: Option<String> = row.get(4)?;
+            let updated_at: i64 = row.get(5)?;
+            let status = JobStatus::parse(&status_raw).map_err(|err| {
+                rusqlite::Error::FromSqlConversionFailure(
+                    2,
+                    rusqlite::types::Type::Text,
+                    Box::new(err),
+                )
+            })?;
+            Ok((
+                slot_id,
+                SlotLastError {
+                    job_id,
+                    status,
+                    error_code,
+                    error_message,
+                    updated_at,
+                },
+            ))
+        };
+
+        if let Some(target_slot) = slot_id_filter {
+            let mut stmt = self.conn.prepare(
+                "SELECT slot_id, id, status, error_code, error_message, updated_at
+                 FROM jobs
+                 WHERE status IN ('failed', 'uncertain') AND slot_id = ?1
+                 ORDER BY updated_at DESC, created_at DESC, id DESC
+                 LIMIT 1",
+            )?;
+            let rows = stmt.query_map(params![target_slot], &mut collect_row)?;
+            for row in rows {
+                let (slot_id, err_info) = row?;
+                map.entry(slot_id).or_insert(err_info);
+            }
+        } else {
+            let mut stmt = self.conn.prepare(
+                "SELECT slot_id, id, status, error_code, error_message, updated_at
+                 FROM jobs
+                 WHERE status IN ('failed', 'uncertain')
+                 ORDER BY updated_at DESC, created_at DESC, id DESC",
+            )?;
+            let rows = stmt.query_map([], &mut collect_row)?;
+            for row in rows {
+                let (slot_id, err_info) = row?;
+                map.entry(slot_id).or_insert(err_info);
+            }
+        }
+        Ok(map)
     }
 
     pub fn list_all_candidates(

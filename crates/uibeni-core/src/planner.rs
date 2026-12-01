@@ -34,6 +34,8 @@ pub struct ResolvedSlot {
     pub max_dimension: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when_to_use: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub seed: Option<u64>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub axis_values: BTreeMap<String, String>,
     pub vars: BTreeMap<String, String>,
@@ -111,6 +113,15 @@ pub fn resolve_slot_plan(manifest: &StudioManifest) -> Result<SlotPlanSummary> {
             let mut effective_output_template = rule.output_template.clone();
             let mut slot_export_format: Option<ExportFormat> = None;
             let mut slot_max_dimension: Option<u32> = None;
+            let mut slot_seed: Option<u64> = None;
+            for item in combo.values() {
+                if let Some(s) = item.seed {
+                    slot_seed = Some(s);
+                }
+            }
+            if let Some(s) = rule.seed {
+                slot_seed = Some(s);
+            }
             let mut raw_vars = rule.vars.clone();
 
             for ov in &rule.overrides {
@@ -129,6 +140,9 @@ pub fn resolve_slot_plan(manifest: &StudioManifest) -> Result<SlotPlanSummary> {
                     }
                     if let Some(md) = ov.max_dimension {
                         slot_max_dimension = Some(md);
+                    }
+                    if let Some(s) = ov.seed {
+                        slot_seed = Some(s);
                     }
                     for (k, v) in &ov.vars {
                         raw_vars.insert(k.clone(), v.clone());
@@ -170,6 +184,7 @@ pub fn resolve_slot_plan(manifest: &StudioManifest) -> Result<SlotPlanSummary> {
                     export_format: slot_export_format,
                     max_dimension: slot_max_dimension,
                     when_to_use,
+                    seed: slot_seed,
                     axis_values,
                     vars,
                     depends_on: deps,
@@ -476,6 +491,7 @@ fn expand_custom_slot(manifest: &StudioManifest, custom: &CustomSlot) -> Result<
         export_format: custom.export_format.clone(),
         max_dimension: custom.max_dimension,
         when_to_use,
+        seed: custom.seed,
         axis_values: BTreeMap::new(),
         vars,
         depends_on,
@@ -1036,5 +1052,79 @@ slots:
             .as_deref()
             .unwrap()
             .contains("모닥불 야영"));
+    }
+
+    #[test]
+    fn resolves_per_slot_fixed_seeds_from_axes_rules_overrides_and_bespoke_slots() {
+        let yaml = r#"
+version: 1
+name: style-lab-seeds
+default_profile: profiles/nai_v5.yaml
+axes:
+  char:
+    - id: A
+      seed: 100
+      fields: { tags: "char a" }
+    - id: B
+      fields: { tags: "char b" }
+  scene:
+    - id: S1
+      seed: 111111
+      fields: { tags: "forest" }
+    - id: S2
+      seed: 222222
+      fields: { tags: "night city" }
+    - id: S3
+      fields: { tags: "classroom" }
+rules:
+  - name: benchmark
+    id_template: "{{char.id}}_{{scene.id}}"
+    matrix:
+      char: all
+      scene: all
+    overrides:
+      - when:
+          char: [A]
+          scene: [S2]
+        seed: 999999
+  - name: rule-default-seed
+    id_template: "FixedRule_{{scene.id}}"
+    seed: 555555
+    matrix:
+      scene: [S1, S3]
+    overrides:
+      - when:
+          scene: [S3]
+        seed: 777777
+slots:
+  - id: Bespoke_Hero
+    seed: 424242
+  - id: Bespoke_Random
+"#;
+        let manifest = parse_manifest(yaml).expect("manifest parses");
+        let plan = resolve_slot_plan(&manifest).expect("plan resolves");
+        let seed_of = |id: &str| {
+            plan.slots
+                .iter()
+                .find(|s| s.id == id)
+                .unwrap_or_else(|| panic!("missing slot {id}"))
+                .seed
+        };
+
+        // Later axis (`scene`) overrides earlier axis (`char`).
+        assert_eq!(seed_of("A_S1"), Some(111111));
+        assert_eq!(seed_of("B_S1"), Some(111111));
+        // Override beats axis seed.
+        assert_eq!(seed_of("A_S2"), Some(999999));
+        assert_eq!(seed_of("B_S2"), Some(222222));
+        // Earlier axis (`char`) seed applies when later axis (`scene`) has no seed.
+        assert_eq!(seed_of("A_S3"), Some(100));
+        assert_eq!(seed_of("B_S3"), None);
+        // Rule-level seed beats axis seed; rule override beats rule-level seed.
+        assert_eq!(seed_of("FixedRule_S1"), Some(555555));
+        assert_eq!(seed_of("FixedRule_S3"), Some(777777));
+        // Bespoke slots carry optional fixed seed.
+        assert_eq!(seed_of("Bespoke_Hero"), Some(424242));
+        assert_eq!(seed_of("Bespoke_Random"), None);
     }
 }
