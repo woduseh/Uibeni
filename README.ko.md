@@ -13,7 +13,7 @@ NovelAI(V4.5/V5)와 ComfyUI(Anima·Illustrious/ILXL 등)를 연계해 Uimori·Ui
 ## 주요 구성
 
 - **`crates/uibeni-core`**: 매니페스트 파서, 다중 규칙 슬롯 플래너(DAG), RPC 계약을 제공하는 Rust 핵심 엔진입니다. (상세 설계: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md))
-- **`crates/uibeni-cli` (`uibeni.exe`)**: 터미널 CLI(`init`, `plan`, `call`, `ingest`, `lock`/`unlock`, `auth`), 초경량 6-Tool stdio MCP 서버(`uibeni mcp`), 온디맨드 분리 큐 워커(`uibeni worker`).
+- **`crates/uibeni-cli` (`uibeni.exe`)**: 터미널 CLI(`init`, `plan`, `status`, `call`, `ingest`, `lock`/`unlock`, `auth`), 초경량 6-Tool stdio MCP 서버(`uibeni mcp`), 온디맨드 분리 큐 워커(`uibeni worker`).
 - **`src-tauri` (`uibeni-studio.exe`) + `web/`**: Tauri v2와 React 19 + TypeScript 기반 경량 검수·선별 스튜디오(`notify` 실시간 갱신, 슬롯 상태 필터, `1~4`/`Enter`/`R` 키보드 선별, `REF` 나란히 비교 라이트박스, 프레이밍 크롭 조절, 원클릭 WebP 배포).
 
 ## CLI 사용법
@@ -24,8 +24,8 @@ NovelAI(V4.5/V5)와 ComfyUI(Anima·Illustrious/ILXL 등)를 연계해 Uimori·Ui
 
 # 매니페스트 정적 검증, 슬롯·앵커 DAG·예상 비용 및 컴파일 프롬프트·린트 드라이런
 .\target\release\uibeni.exe plan .\my-atelier
-.\target\release\uibeni.exe plan .\my-atelier --explain
-.\target\release\uibeni.exe plan .\my-atelier --json
+.\target\release\uibeni.exe plan .\my-atelier --explain --slot Char_Home_Default
+.\target\release\uibeni.exe status .\my-atelier
 
 # NovelAI Persistent 토큰을 Windows 자격 증명 관리자(WinCred)에 안전 저장/조회
 "pst-..." | .\target\release\uibeni.exe auth set-novelai-token --stdin
@@ -63,13 +63,10 @@ NovelAI(V4.5/V5)와 ComfyUI(Anima·Illustrious/ILXL 등)를 연계해 Uimori·Ui
 **준비물**: Windows, Node.js(npm), Rust 툴체인(`cargo`)
 
 ```powershell
-# 1. 프론트엔드 의존성 설치, 정적 검사 및 번들 빌드 (네이티브 빌드 전 선행 필수)
+# 1. 프론트엔드 의존성 설치
 npm.cmd install
-npm.cmd run check
-npm.cmd run build:web
 
-# 2. Rust 정적 검사, 전체 테스트 및 네이티브 빌드
-cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-cargo build --workspace --release
+# 2. 전체 정적 검사·테스트·웹 빌드 일괄 검증 (네이티브 릴리스 빌드 포함 시 verify:release)
+npm.cmd run verify
+npm.cmd run verify:release
 ```

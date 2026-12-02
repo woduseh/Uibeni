@@ -490,8 +490,34 @@ pub fn tool_definitions() -> Value {
                     },
                     "ingests": {
                         "type": "array",
-                        "items": { "type": "object" },
-                        "description": "ingest 일괄 전용: {slot_id, image_path, parent_candidate_id?, instruction?, feather_region?, auto_stage?, ...} 배열"
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "slot_id": { "type": "string", "description": "편입할 대상 슬롯 ID" },
+                                "image_path": { "type": "string", "description": "편입할 외부 편집 이미지 절대 경로" },
+                                "parent_candidate_id": { "type": "string", "description": "원본 부모 후보 ID 또는 #배지" },
+                                "ref_slot_id": { "type": "string", "description": "캔버스 크기·부분 합성 기준 앵커 슬롯 ID 오버라이드" },
+                                "instruction": { "type": "string", "description": "편집 의도 메모" },
+                                "backend": { "type": "string", "description": "후보 출처 라벨 (기본 nanobanana)" },
+                                "match_anchor_canvas": { "type": "boolean", "description": "기준 앵커·부모 해상도에 맞춰 비율 보존 리사이즈 여부 (기본 true)" },
+                                "feather_region": {
+                                    "type": "object",
+                                    "properties": {
+                                        "x": { "type": "number" },
+                                        "y": { "type": "number" },
+                                        "w": { "type": "number" },
+                                        "h": { "type": "number" }
+                                    },
+                                    "required": ["x", "y", "w", "h"],
+                                    "description": "부분 합성 정규화 영역(0..1)"
+                                },
+                                "feather_ratio": { "type": "number", "description": "경계 블렌딩 폭 비율 (기본 0.12, 범위 0.02..0.45)" },
+                                "auto_stage": { "type": "boolean", "description": "편입 직후 가승인(staged) 적용 여부 (기본 false)" },
+                                "allow_multi_hop": { "type": "boolean", "description": "이미 편집된 후보(hop>=1)의 추가 재편입 허용 여부 (기본 false)" }
+                            },
+                            "required": ["slot_id", "image_path"]
+                        },
+                        "description": "ingest 일괄 전용: 편입 항목 객체 배열"
                     },
                     "inspect_roi": {
                         "type": "object",
@@ -890,5 +916,295 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("unknown field"));
+    }
+
+    fn deserialize_tool_only(tool: &str, mut args: Value) -> Result<(), String> {
+        match tool {
+            "uibeni_env" => serde_json::from_value::<EnvCommand>(args)
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            "uibeni_plan" => {
+                if let Some(obj) = args.as_object_mut() {
+                    obj.entry("action".to_string())
+                        .or_insert_with(|| Value::String("plan".to_string()));
+                }
+                serde_json::from_value::<PlanCommand>(args)
+                    .map(|_| ())
+                    .map_err(|e| e.to_string())
+            }
+            "uibeni_batch" => serde_json::from_value::<BatchCommand>(args)
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            "uibeni_review" => serde_json::from_value::<ReviewCommand>(args)
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            "uibeni_export" => serde_json::from_value::<ExportRequest>(args)
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            "danbooru_tag" => serde_json::from_value::<DanbooruCommand>(args)
+                .map(|_| ())
+                .map_err(|e| e.to_string()),
+            other => Err(format!("unhandled tool '{other}'")),
+        }
+    }
+
+    fn dummy_value_for_schema(schema: &Value) -> Value {
+        if let Some(first) = schema
+            .get("enum")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+        {
+            return first.clone();
+        }
+        match schema.get("type").and_then(Value::as_str).unwrap_or("") {
+            "string" => json!("sample"),
+            "integer" => json!(schema
+                .get("minimum")
+                .and_then(Value::as_i64)
+                .unwrap_or(1)),
+            "number" => json!(0.5),
+            "boolean" => json!(false),
+            "array" => {
+                let item = schema
+                    .get("items")
+                    .map(dummy_value_for_schema)
+                    .unwrap_or_else(|| json!("sample"));
+                Value::Array(vec![item])
+            }
+            "object" => {
+                let mut map = serde_json::Map::new();
+                if let Some(props) = schema.get("properties").and_then(Value::as_object) {
+                    for (k, v) in props {
+                        map.insert(k.clone(), dummy_value_for_schema(v));
+                    }
+                } else if let Some(addl) = schema.get("additionalProperties").filter(|v| v.is_object())
+                {
+                    map.insert("slot_a".to_string(), dummy_value_for_schema(addl));
+                }
+                Value::Object(map)
+            }
+            _ => json!("sample"),
+        }
+    }
+
+    #[test]
+    fn mcp_tool_schemas_stay_in_sync_with_strict_commands() {
+        use std::collections::BTreeSet;
+
+        let tools = tool_definitions();
+        let tool_list = tools.as_array().expect("tool_definitions array");
+        assert_eq!(tool_list.len(), 6);
+
+        let minimal_bases: [(&str, Vec<(&str, Value)>); 6] = [
+            (
+                "uibeni_env",
+                vec![
+                    ("status", json!({ "action": "status" })),
+                    ("inspect_comfyui", json!({ "action": "inspect_comfyui" })),
+                ],
+            ),
+            (
+                "uibeni_plan",
+                vec![
+                    ("plan", json!({ "action": "plan", "workspace_dir": "C:/ws" })),
+                    (
+                        "explain",
+                        json!({ "action": "explain", "workspace_dir": "C:/ws" }),
+                    ),
+                    ("list_presets", json!({ "action": "list_presets" })),
+                    (
+                        "inspect_meta",
+                        json!({ "action": "inspect_meta", "image_path": "C:/a.png" }),
+                    ),
+                ],
+            ),
+            (
+                "uibeni_batch",
+                vec![
+                    (
+                        "enqueue",
+                        json!({ "action": "enqueue", "workspace_dir": "C:/ws" }),
+                    ),
+                    (
+                        "refine",
+                        json!({ "action": "refine", "workspace_dir": "C:/ws" }),
+                    ),
+                    (
+                        "status",
+                        json!({ "action": "status", "workspace_dir": "C:/ws" }),
+                    ),
+                    (
+                        "pause",
+                        json!({ "action": "pause", "workspace_dir": "C:/ws" }),
+                    ),
+                    (
+                        "resume",
+                        json!({ "action": "resume", "workspace_dir": "C:/ws" }),
+                    ),
+                    (
+                        "cancel",
+                        json!({ "action": "cancel", "workspace_dir": "C:/ws" }),
+                    ),
+                    (
+                        "recover",
+                        json!({ "action": "recover", "workspace_dir": "C:/ws" }),
+                    ),
+                ],
+            ),
+            (
+                "uibeni_review",
+                vec![
+                    (
+                        "summary",
+                        json!({ "action": "summary", "workspace_dir": "C:/ws" }),
+                    ),
+                    (
+                        "contact_sheet",
+                        json!({ "action": "contact_sheet", "workspace_dir": "C:/ws" }),
+                    ),
+                    (
+                        "lookbook",
+                        json!({ "action": "lookbook", "workspace_dir": "C:/ws" }),
+                    ),
+                    (
+                        "stage_preview",
+                        json!({ "action": "stage_preview", "workspace_dir": "C:/ws", "bg_path": "refs/bg.png" }),
+                    ),
+                    (
+                        "stage_pick",
+                        json!({ "action": "stage_pick", "workspace_dir": "C:/ws", "slot_id": "S1", "candidate_id": "#1" }),
+                    ),
+                    (
+                        "reject",
+                        json!({ "action": "reject", "workspace_dir": "C:/ws", "slot_id": "S1" }),
+                    ),
+                    (
+                        "unreject",
+                        json!({ "action": "unreject", "workspace_dir": "C:/ws", "slot_id": "S1" }),
+                    ),
+                    (
+                        "reroll",
+                        json!({ "action": "reroll", "workspace_dir": "C:/ws", "slot_id": "S1" }),
+                    ),
+                    (
+                        "decide",
+                        json!({ "action": "decide", "workspace_dir": "C:/ws" }),
+                    ),
+                    (
+                        "prepare_edit",
+                        json!({ "action": "prepare_edit", "workspace_dir": "C:/ws" }),
+                    ),
+                    (
+                        "ingest",
+                        json!({ "action": "ingest", "workspace_dir": "C:/ws" }),
+                    ),
+                ],
+            ),
+            (
+                "uibeni_export",
+                vec![("<default>", json!({ "workspace_dir": "C:/ws" }))],
+            ),
+            (
+                "danbooru_tag",
+                vec![
+                    ("search", json!({ "action": "search" })),
+                    ("validate", json!({ "action": "validate" })),
+                ],
+            ),
+        ];
+
+        deserialize_tool_only("uibeni_plan", json!({ "workspace_dir": "C:/ws" }))
+            .expect("uibeni_plan default action=plan must deserialize");
+
+        for tool_def in tool_list {
+            let tool_name = tool_def["name"].as_str().expect("tool name");
+            let props = tool_def["inputSchema"]["properties"]
+                .as_object()
+                .expect("inputSchema.properties object");
+            let (_, bases) = minimal_bases
+                .iter()
+                .find(|(n, _)| *n == tool_name)
+                .unwrap_or_else(|| {
+                    panic!(
+                        "tool '{tool_name}' missing from contract test; update crates/uibeni-cli/src/mcp.rs"
+                    )
+                });
+
+            if let Some(action_enum) = props
+                .get("action")
+                .and_then(|a| a.get("enum"))
+                .and_then(Value::as_array)
+            {
+                let schema_actions: BTreeSet<&str> = action_enum
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect();
+                let tested_actions: BTreeSet<&str> = bases.iter().map(|(a, _)| *a).collect();
+                assert_eq!(
+                    schema_actions, tested_actions,
+                    "action enum drift for '{tool_name}' between crates/uibeni-cli/src/mcp.rs and crates/uibeni-core/src/service/commands.rs"
+                );
+            }
+
+            for (act, base) in bases {
+                deserialize_tool_only(tool_name, base.clone()).unwrap_or_else(|err| {
+                    panic!(
+                        "minimal payload for {tool_name}(action={act}) failed deserialization: {err}"
+                    )
+                });
+                let mut poisoned = base.clone();
+                poisoned
+                    .as_object_mut()
+                    .unwrap()
+                    .insert("__unexpected_schema_probe__".to_string(), json!(true));
+                let err = deserialize_tool_only(tool_name, poisoned).expect_err(&format!(
+                    "{tool_name}(action={act}) must reject unknown fields via #[serde(deny_unknown_fields)]"
+                ));
+                assert!(
+                    err.contains("unknown field"),
+                    "{tool_name}(action={act}) unexpected error for unknown field probe: {err}"
+                );
+            }
+
+            for (prop_name, prop_schema) in props {
+                if prop_name == "action" {
+                    continue;
+                }
+                let dummy = dummy_value_for_schema(prop_schema);
+                let mut accepted = false;
+                let mut last_err = String::new();
+                for (_, base) in bases {
+                    let mut candidate = base.clone();
+                    candidate
+                        .as_object_mut()
+                        .unwrap()
+                        .insert(prop_name.clone(), dummy.clone());
+                    match deserialize_tool_only(tool_name, candidate) {
+                        Ok(()) => {
+                            accepted = true;
+                            break;
+                        }
+                        Err(err) => last_err = err,
+                    }
+                }
+                assert!(
+                    accepted,
+                    "schema property '{tool_name}.{prop_name}' is rejected by every action variant (last error: {last_err}); sync crates/uibeni-cli/src/mcp.rs with crates/uibeni-core/src/service/commands.rs"
+                );
+            }
+        }
+
+        let bad_ingest_item = json!({
+            "action": "ingest",
+            "workspace_dir": "C:/ws",
+            "ingests": [{
+                "slot_id": "S1",
+                "image_path": "C:/a.png",
+                "__unexpected_schema_probe__": true
+            }]
+        });
+        let err = deserialize_tool_only("uibeni_review", bad_ingest_item)
+            .expect_err("IngestItem must reject unknown fields");
+        assert!(err.contains("unknown field"), "unexpected error: {err}");
     }
 }

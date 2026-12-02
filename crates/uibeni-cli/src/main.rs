@@ -17,10 +17,11 @@ use uibeni_core::{
     meta::inspect_image_metadata_path,
     service::{
         gc_workspace, handle_explain_plan, handle_plan, resolve_candidate_id_or_badge,
-        CompiledSlotSpec, ExplainPlanRequest, PlanRequest, WorkerLauncher,
+        review_summary, CompiledSlotSpec, ExplainPlanRequest, PlanRequest, ReviewRequest,
+        WorkerLauncher,
     },
     store::{AtelierStore, CropRect},
-    worker::{ensure_worker_spawned, run_worker_until_idle, WorkerOptions},
+    worker::{ensure_worker_spawned, read_live_progress, run_worker_until_idle, WorkerOptions},
     InitPreset,
 };
 
@@ -68,12 +69,32 @@ enum Command {
         /// 선택적 슬롯 ID 부분 문자열 필터
         #[arg(long)]
         filter: Option<String>,
+        /// 특정 슬롯 ID만 선택 확인 (반복 지정 가능)
+        #[arg(long = "slot")]
+        slot_ids: Vec<String>,
         /// 정적 @image 파일과 ComfyUI 노드·모델 실존 여부를 사전 점검
         #[arg(long)]
         preflight: bool,
         /// 각 슬롯의 최종 컴파일된 프롬프트·바인딩·태그 린트 경고를 드라이런 출력
         #[arg(long)]
         explain: bool,
+        /// JSON 형식으로 출력
+        #[arg(long)]
+        json: bool,
+    },
+    /// 공방의 큐·워커 상태와 슬롯별 선별·후보·최근 오류 현황을 읽기 전용으로 확인합니다.
+    Status {
+        /// 에셋 공방 폴더 경로
+        dir: PathBuf,
+        /// 선택적 슬롯 ID 부분 문자열 필터
+        #[arg(long)]
+        filter: Option<String>,
+        /// 특정 슬롯 ID만 선택 조회 (반복 지정 가능)
+        #[arg(long = "slot")]
+        slot_ids: Vec<String>,
+        /// 폐기된 후보도 요약에 포함
+        #[arg(long)]
+        include_rejected: bool,
         /// JSON 형식으로 출력
         #[arg(long)]
         json: bool,
@@ -322,6 +343,7 @@ fn run(cli: Cli) -> Result<(), String> {
             dir,
             profile,
             filter,
+            slot_ids,
             preflight,
             explain,
             json,
@@ -330,7 +352,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 let report = handle_explain_plan(&ExplainPlanRequest {
                     workspace_dir: dir.to_string_lossy().to_string(),
                     profile,
-                    slot_ids: None,
+                    slot_ids: (!slot_ids.is_empty()).then_some(slot_ids),
                     slot_filter: filter,
                     lint_tags: true,
                 })
@@ -399,13 +421,35 @@ fn run(cli: Cli) -> Result<(), String> {
                 return Ok(());
             }
 
-            let summary = handle_plan(&PlanRequest {
+            let mut summary = handle_plan(&PlanRequest {
                 workspace_dir: dir.to_string_lossy().to_string(),
                 profile,
                 slot_filter: filter,
                 preflight,
             })
             .map_err(|e| e.to_string())?;
+            if !slot_ids.is_empty() {
+                let wanted: std::collections::BTreeSet<&str> =
+                    slot_ids.iter().map(String::as_str).collect();
+                summary.slots.retain(|s| wanted.contains(s.id.as_str()));
+                summary
+                    .lint_warnings
+                    .retain(|w| wanted.contains(w.slot_id.as_str()));
+                summary.total_slots = summary.slots.len();
+                summary.anchor_slots = summary.slots.iter().filter(|s| s.is_anchor).count();
+                summary.max_depth = summary.slots.iter().map(|s| s.depth).max().unwrap_or(0);
+                summary.incomplete_slots = summary
+                    .slots
+                    .iter()
+                    .filter(|s| matches!(s.selection, uibeni_core::manifest::SelectionState::Empty))
+                    .count();
+                summary.estimated_anlas_total = summary
+                    .slots
+                    .iter()
+                    .filter(|s| matches!(s.selection, uibeni_core::manifest::SelectionState::Empty))
+                    .map(|s| s.estimated_anlas)
+                    .sum();
+            }
             if json {
                 let text = serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?;
                 println!("{text}");
@@ -456,6 +500,109 @@ fn run(cli: Cli) -> Result<(), String> {
                             warn.code, warn.slot_id, warn.scope, warn.message
                         );
                     }
+                }
+            }
+            Ok(())
+        }
+        Command::Status {
+            dir,
+            filter,
+            slot_ids,
+            include_rejected,
+            json,
+        } => {
+            let summary = review_summary(&ReviewRequest {
+                workspace_dir: dir.to_string_lossy().to_string(),
+                action: "summary".to_string(),
+                slot_ids: (!slot_ids.is_empty()).then_some(slot_ids),
+                slot_filter: filter,
+                include_rejected: Some(include_rejected),
+                ..Default::default()
+            })
+            .map_err(|e| e.to_string())?;
+
+            let (paused, lease) = match AtelierStore::open_read_only(&dir).map_err(|e| e.to_string())?
+            {
+                Some(store) => (
+                    store.is_paused().map_err(|e| e.to_string())?,
+                    store.read_lease().map_err(|e| e.to_string())?,
+                ),
+                None => (false, None),
+            };
+            let live_progress = read_live_progress(&dir);
+
+            let slots_arr = summary["slots"].as_array().cloned().unwrap_or_default();
+            let mut empty_slots = 0usize;
+            let mut staged_slots = 0usize;
+            let mut locked_slots = 0usize;
+            for s in &slots_arr {
+                match s["selection"]["state"].as_str().unwrap_or("empty") {
+                    "locked" => locked_slots += 1,
+                    "staged" => staged_slots += 1,
+                    _ => empty_slots += 1,
+                }
+            }
+
+            let payload = serde_json::json!({
+                "workspace_name": summary["workspace_name"],
+                "paused": paused,
+                "lease": lease,
+                "live_progress": live_progress,
+                "total_slots": slots_arr.len(),
+                "locked_slots": locked_slots,
+                "staged_slots": staged_slots,
+                "empty_slots": empty_slots,
+                "queue_counts": summary["queue_counts"],
+                "slots": slots_arr,
+            });
+
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+                );
+            } else {
+                let name = payload["workspace_name"].as_str().unwrap_or("-");
+                let qc = &payload["queue_counts"];
+                let worker_label = if payload["lease"]["active"].as_bool().unwrap_or(false) {
+                    format!(
+                        "active (pid {})",
+                        payload["lease"]["pid"].as_u64().unwrap_or(0)
+                    )
+                } else {
+                    "idle".to_string()
+                };
+                println!(
+                    "Atelier: {name} | slots={} (locked={locked_slots}, staged={staged_slots}, empty={empty_slots}) | worker={worker_label}{}",
+                    slots_arr.len(),
+                    if paused { " [PAUSED]" } else { "" }
+                );
+                println!(
+                    "Queue: queued={} waiting={} submitting={} running={} completed={} failed={} uncertain={} cancelled={}",
+                    qc["queued"].as_u64().unwrap_or(0),
+                    qc["waiting_anchor"].as_u64().unwrap_or(0),
+                    qc["submitting"].as_u64().unwrap_or(0),
+                    qc["running"].as_u64().unwrap_or(0),
+                    qc["completed"].as_u64().unwrap_or(0),
+                    qc["failed"].as_u64().unwrap_or(0),
+                    qc["uncertain"].as_u64().unwrap_or(0),
+                    qc["cancelled"].as_u64().unwrap_or(0),
+                );
+                for s in &slots_arr {
+                    let sid = s["slot_id"].as_str().unwrap_or("-");
+                    let state = s["selection"]["state"].as_str().unwrap_or("empty");
+                    let cid = s["selection"]["candidate_id"].as_str().unwrap_or("-");
+                    let cands = s["candidate_count"].as_u64().unwrap_or(0);
+                    let err_note = s["last_error"]["error_code"]
+                        .as_str()
+                        .map(|code| format!(" [ERR:{code}]"))
+                        .unwrap_or_default();
+                    let state_badge = match state {
+                        "locked" => format!("LOCKED {cid}"),
+                        "staged" => format!("STAGED {cid}"),
+                        _ => "EMPTY".to_string(),
+                    };
+                    println!("  {sid:<32} [{state_badge:<22}] cands={cands}{err_note}");
                 }
             }
             Ok(())
@@ -707,4 +854,38 @@ fn parse_crop_arg(raw: &str) -> Result<CropRect, String> {
     };
     rect.validate().map_err(|e| e.to_string())?;
     Ok(rect)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+    use uibeni_core::init_workspace;
+
+    #[test]
+    fn status_and_plan_explain_slot_flags_run_read_only() {
+        let dir = tempdir().unwrap();
+        init_workspace(dir.path(), "CliStatusSmoke").unwrap();
+        let dir_str = dir.path().to_string_lossy().to_string();
+
+        let status_cli = Cli::try_parse_from(["uibeni", "status", &dir_str, "--json"]).unwrap();
+        run(status_cli).unwrap();
+        assert!(
+            !dir.path().join(".uibeni").exists(),
+            "uibeni status must remain read-only on untouched ateliers"
+        );
+
+        let explain_cli = Cli::try_parse_from([
+            "uibeni",
+            "plan",
+            &dir_str,
+            "--explain",
+            "--slot",
+            "Char_Home_Default",
+            "--json",
+        ])
+        .unwrap();
+        run(explain_cli).unwrap();
+        assert!(!dir.path().join(".uibeni").exists());
+    }
 }

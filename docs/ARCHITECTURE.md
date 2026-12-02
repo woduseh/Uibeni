@@ -13,12 +13,12 @@
   - `store/` (`mod.rs`, `jobs.rs`, `curation.rs`, `lease.rs`) · `worker.rs` · `live_stream.rs`: SQLite WAL(v4, `PRAGMA user_version = 4`, `jobs.auto_stage` 지원) 큐·후보·선별·`export_ledger`·`upload_cache` 저장소(읽기 전용 경로 분리, 전 쓰기 `BEGIN IMMEDIATE`, 양방향 `waiting_anchor`↔`queued` 의존성 정합화, 단조 `studio_rev` O(1) 지문, 후보 `dhash`/`sharpness`/Provenance `recipe_json`·계보 저장), 영속 멀티-레인 Lease 워커(`WorkspaceCacheEntry` 공유·제출 직전 `ANCHOR_NOT_READY` 강등 가드), 로컬 루프백 SSE 이벤트 스트림(`LiveEventServer`, 토큰 인증).
   - `cache.rs` · `paths.rs` · `ts_bindings.rs`: 매니페스트/프로필/워크플로/읽기 전용 DB 및 `RuntimeConfig` 상주 캐시(스튜디오·워커·MCP 공용), Windows `\\?\` 경로 정규화 단일 모듈(`paths.rs`), `ts-rs` 기반 Rust↔TS 타입 동기화(`web/generated/types.ts`).
   - `sheet.rs` · `imgops.rs`: 360px 콘텐츠 주소 썸네일(`.uibeni/thumbs/`), `thread_local` SIMD 리사이저 + 단일 패스 썸네일·`dhash`·`sharpness` 계산, 단건/메가 컨택트 시트(`inspect_roi`, DB 캐시 기반 `SAME?`/`BLUR?` 힌트).
-  - `ingest.rs`: 외부/나노바나나 편집 준비(`prepare_edit`)·편입(`ingest`), 잠금 사전 검증 + 배치 병렬화, 1-hop 계보 가드, 영역 페더링 합성(`Region Feather Lock` + Reinhard 링 색감 전이).
-  - `export.rs`: 크롭·리사이즈(불투명 RGB 직통 경로)·메타데이터 제거·알파 보존 WebP/PNG 증분 배포, 고아 정리, 공방 루트 재현용 `uibeni.lock.yaml`(타임스탬프 없는 결정적 YAML, 부분 배포 시 병합) 자동 기록, `uifumi_lorebook_block` 카탈로그 및 우이모리 실시간 삽화 엔진 호환 `illustration-profiles.json`(5부위 의상 `outer`+`top` 병합 포함) 자동 내보내기.
-  - `service/` (`mod.rs`, `plan.rs`, `batch.rs`, `review.rs`, `studio.rs`) · `rpc.rs` · `config.rs` · `danbooru.rs` · `lib.rs`: 유스케이스 진입점(`explain` 드라이런 컴파일, 바인딩 적용 후 ComfyUI `preflight`, `auto_stage`, `unreject` `X1`/`#n` 배지 해석, `has_unreviewed_refine` 스튜디오 힌트, 액션별 `deny_unknown_fields` 태그 command enum), 스튜디오 RPC, Windows 파일 잠금 백오프 원자 쓰기(`write_atomic`), WinCred/환경변수 시크릿, 오프라인 Danbooru 사전, 공방 초기화 프리셋(기본 0-Anlas `nai-v5`).
+  - `ingest.rs`: 외부/나노바나나 편집 준비(`prepare_edit`: 읽기 전용 오픈·미가승인 슬롯 최신 비폐기 후보 폴백)·편입(`ingest`), 잠금 사전 검증 + 배치 병렬화, 1-hop 계보 가드, 영역 페더링 합성(`Region Feather Lock` + Reinhard 링 색감 전이).
+  - `export.rs`: 크롭·리사이즈(불투명 RGB 직통 경로)·메타데이터 제거·알파 보존 WebP/PNG 증분 배포, 고아 정리, 공방 루트 재현용 `uibeni.lock.yaml`(타임스탬프 없는 결정적 YAML; 계획 슬롯 중 `target_bot_dir`에 실파일이 남은 배포본 프로비넌스를 부분 배포·임시 잠금 해제 재배포에서도 보존) 자동 기록, `uifumi_lorebook_block` 카탈로그 및 우이모리 실시간 삽화 엔진 호환 `illustration-profiles.json`(5부위 의상 `outer`+`top` 병합 포함) 자동 내보내기.
+  - `service/` (`mod.rs`, `commands.rs`, `plan.rs`, `batch.rs`, `review.rs`, `studio.rs`) · `rpc.rs` · `config.rs` · `danbooru.rs` · `lib.rs`: 유스케이스 진입점(`explain` 드라이런 컴파일, 바인딩 적용 후 ComfyUI `preflight`, `auto_stage`, `unreject` `X1`/`#n` 배지 해석, `has_unreviewed_refine` 스튜디오 힌트, 액션별 `deny_unknown_fields` 태그 command enum), 스튜디오 RPC, Windows 파일 잠금 백오프 원자 쓰기(`write_atomic`), WinCred/환경변수 시크릿, 오프라인 Danbooru 사전(균형 괄호·소수점 가중치·이스케이프 언래핑 및 다중 가중치 블록 원자 태그 린트), 공방 초기화 프리셋(기본 0-Anlas `nai-v5`).
 - **`crates/uibeni-cli/` (`uibeni.exe`)**:
-  - `main.rs`: `init` (기본 0-Anlas `nai-v5`, `--from-image` 메타데이터 부트스트랩 포함), `inspect-meta`, `plan` (`--preflight`, `--explain`), `export` (`--no-lockfile`), `call`, `worker`, `auth`, `lock`/`unlock`, `ingest`, `gc`, `mcp` 서브커맨드.
-  - `mcp.rs`: 무토큰 stdio JSON-RPC MCP 서버(세션 단위 `RuntimeConfigCache` + `AtelierCache` 보유, 액션별 엄격 역직렬화, `SERVER_INSTRUCTIONS` + 6-Tool 스키마 정의의 단일 원본).
+  - `main.rs`: `init` (기본 0-Anlas `nai-v5`, `--from-image` 메타데이터 부트스트랩 포함), `inspect-meta`, `plan` (`--preflight`, `--explain`, `--slot`), `status` (읽기 전용 큐·워커·슬롯 선별 요약), `export` (`--no-lockfile`), `call`, `worker`, `auth`, `lock`/`unlock`, `ingest`, `gc`, `mcp` 서브커맨드.
+  - `mcp.rs`: 무토큰 stdio JSON-RPC MCP 서버(세션 단위 `RuntimeConfigCache` + `AtelierCache` 보유, 액션별 엄격 역직렬화, `SERVER_INSTRUCTIONS` + 6-Tool 스키마 정의의 단일 원본 및 `commands.rs`와의 기계적 계약 동기화 테스트 포함).
 - **`src-tauri/` (`uibeni-studio.exe`) + `web/`**:
   - 프롬프트 저작기가 아닌 **시각 비교·선별·크롭·실시간 프리뷰/큐 모니터·원클릭 배포** 전용 Tauri v2 + React 19 스튜디오(`TauriStudioClient` 단일 경로, 오프라인 Pretendard 번들링, Vitest 회귀 테스트).
   - `src-tauri/src/lib.rs`는 `StudioState`에 `AtelierCache`를 상주시키고, 누락 썸네일을 백그라운드 병렬 생성해 `atelier:thumbs-ready`로 패치하며, `studio_db_fingerprint` + 자가 발신 `studio_rev` 억제로 중복 리로드를 막고, 워커 SSE 브리지로 `atelier:progress`·`atelier:preview`·`atelier:job`을 실시간 중계한다.
@@ -75,14 +75,15 @@ Git 추적 대상 **평문 레시피**와 로컬 전용 **런타임 격리 영�
 queued ──▶ waiting_anchor (선행 @winner 미확정)
   │
   ▼ (HTTP 전송 직전 트랜잭션 선기록)
-submitting ──▶ running (ComfyUI prompt_id 수신 / NAI 응답 대기)
-  │              ├──▶ completed (이미지 검증·저장 커밋)
-  │              ├──▶ failed (거절·노드 오류·전송 전 실패)
-  │              └──▶ cancelled (취소)
-  └──▶ uncertain (전송 후 타임아웃·연결 끊김·5xx: 자동 재제출 금지)
+  ├─ ComfyUI: submitting ──▶ running (prompt_id 수신 후 완료 대기)
+  └─ NovelAI: running (단일 트랜잭션 송신 전이; 429 동시성 락 거절 시 queued 복귀 후 지터 백오프 최대 3회 재시도)
+                 ├──▶ completed (이미지 검증·저장 커밋)
+                 ├──▶ failed (거절·노드 오류·전송 전 실패)
+                 ├──▶ cancelled (취소)
+                 └──▶ uncertain (전송 후 타임아웃·연결 끊김·5xx·비정상 종료: 자동 재제출 금지)
 ```
 
-- **중복 과금 차단**: `submitting`을 전송 직전에 선기록하고, 전송 이후 불확실해진 작업은 `uncertain`으로 격리해 절대 자동 재시도하지 않는다. ComfyUI는 `recover`로 `/history/{prompt_id}` 결과만 회수하고, 조회 API가 없는 NovelAI는 `acknowledge_discard=true`로만 정리한다.
+- **중복 과금 차단**: 전송 직전에 `submitting`(ComfyUI) 또는 `running`(NovelAI 단일 트랜잭션)을 선기록하고, 전송 이후 불확실해진 작업은 `uncertain`으로 격리해 절대 자동 재시도하지 않는다. 예외적으로 생성 시작 전 동시성 락 단계에서 즉시 거절되는 NovelAI HTTP 429(`NOVELAI_BUSY`, `uncertain = false`, 미과금)만 `queued`로 복귀한 뒤 최대 3회 지터 백오프(`2.5s`/`5s`/`9s` + `0..1s`)로 재시도하며, 대기 중 워커가 종료되어도 가짜 `uncertain`을 남기지 않는다. ComfyUI는 `recover`로 `/history/{prompt_id}` 결과만 회수하고, 조회 API가 없는 NovelAI는 `acknowledge_discard=true`로만 정리한다.
 - **비용·폭주·레이트리밋 가드레일**: `max_anlas = 0` 기본값, `max_images = 64` 기본 상한, NovelAI 동시성 `1` 고정 + 요청 간 랜덤 지터(`1500~3500ms` 하한).
 - **온디맨드 단일 분리 멀티-레인 워커 (`worker.rs`, `live_stream.rs`)**:
   - 활성 `worker_lease`가 없으면 `uibeni.exe worker --workspace <dir>`을 분리 프로세스로 스폰한다.
