@@ -67,6 +67,8 @@ pub struct SlotPlanSummary {
     pub estimated_anlas_total: u32,
     #[serde(default)]
     pub preflight_issues: Vec<PreflightIssue>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub lint_warnings: Vec<crate::profile::PromptLintWarning>,
     pub slots: Vec<ResolvedSlot>,
 }
 
@@ -283,6 +285,7 @@ pub fn resolve_slot_plan(manifest: &StudioManifest) -> Result<SlotPlanSummary> {
         locked_slots: 0,
         estimated_anlas_total: 0,
         preflight_issues: Vec::new(),
+        lint_warnings: Vec::new(),
         slots,
     })
 }

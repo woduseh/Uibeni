@@ -1056,6 +1056,7 @@ rules:
                 stage: "final".into(),
                 parent_candidate_id: None,
                 params_override: None,
+                auto_stage: false,
             },
             NewJobInput {
                 id: "job-cancel".into(),
@@ -1071,6 +1072,7 @@ rules:
                 stage: "final".into(),
                 parent_candidate_id: None,
                 params_override: None,
+                auto_stage: false,
             },
         ])
         .unwrap();

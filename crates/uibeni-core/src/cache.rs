@@ -63,6 +63,11 @@ impl WorkspaceCacheEntry {
         Ok((manifest, plan))
     }
 
+    pub fn get_or_load_plan(&mut self, workspace_dir: &Path) -> Result<&SlotPlanSummary> {
+        let (_, plan) = self.get_or_load_manifest_and_plan(workspace_dir)?;
+        Ok(plan)
+    }
+
     pub fn get_or_load_profile(
         &mut self,
         workspace_dir: &Path,
@@ -111,6 +116,11 @@ impl WorkspaceCacheEntry {
         if !crate::store::queue_db_path(workspace_dir).is_file() {
             self.ro_store = None;
             return Ok(None);
+        }
+        if let Some(ref existing) = self.ro_store {
+            if existing.studio_rev().is_err() {
+                self.ro_store = None;
+            }
         }
         if self.ro_store.is_none() {
             self.ro_store = AtelierStore::open_read_only(workspace_dir)?;

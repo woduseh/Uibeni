@@ -3,6 +3,7 @@ use crate::{
     error::{Result, UibeniError},
     imgops::{ensure_thumbnail_and_metrics_from_image, resize_rgba_fast, ResizeQuality},
     manifest::{load_manifest, SelectionState, SlotRole},
+    paths::path_to_clean_string,
     planner::resolve_slot_plan,
     service::resolve_candidate_id_or_badge,
     store::{now_epoch_ms, AtelierStore, CandidateRecord, CropRect},
@@ -54,6 +55,7 @@ pub struct PrepareEditReport {
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct IngestItem {
     pub slot_id: String,
     pub image_path: String,
@@ -165,7 +167,7 @@ pub fn prepare_edit(workspace_dir: &Path, req: &PrepareEditRequest) -> Result<Pr
                     src_path
                 };
                 anchor_candidate_id = Some(cand.id);
-                anchor_image_path = Some(resolved_path.to_string_lossy().to_string());
+                anchor_image_path = Some(path_to_clean_string(&resolved_path));
                 anchor_width = Some(cand.width);
                 anchor_height = Some(cand.height);
             }
@@ -207,7 +209,7 @@ pub fn prepare_edit(workspace_dir: &Path, req: &PrepareEditRequest) -> Result<Pr
                         src_path
                     };
                     target_candidate_id = Some(cand.id);
-                    target_image_path = Some(resolved_path.to_string_lossy().to_string());
+                    target_image_path = Some(path_to_clean_string(&resolved_path));
                     target_width = Some(cand.width);
                     target_height = Some(cand.height);
                 }
@@ -558,7 +560,7 @@ pub fn ingest_candidates(
             slot_id: art.record.slot_id,
             candidate_id: art.record.id,
             badge,
-            file_path: art.full_path.to_string_lossy().to_string(),
+            file_path: path_to_clean_string(&art.full_path),
             width: art.record.width,
             height: art.record.height,
             backend: art.record.backend,
@@ -965,7 +967,7 @@ fn ring_l1_error(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::init_workspace;
+    use crate::{init_workspace_with_options, InitPreset};
     use tempfile::tempdir;
 
     fn make_png_bytes(img: &RgbaImage) -> Vec<u8> {
@@ -1003,7 +1005,8 @@ mod tests {
     #[test]
     fn ingest_matches_anchor_canvas_enforces_one_hop_and_leaves_no_orphans_on_locked_slot() {
         let dir = tempdir().expect("tempdir");
-        init_workspace(dir.path(), "ingest-test").expect("init");
+        init_workspace_with_options(dir.path(), "ingest-test", None, InitPreset::Hybrid)
+            .expect("init");
 
         let mut store = AtelierStore::open(dir.path()).expect("open");
         let anchor_img = RgbaImage::from_pixel(120, 180, Rgba([40, 60, 120, 255]));

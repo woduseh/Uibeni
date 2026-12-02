@@ -7,6 +7,7 @@ use crate::{
         ResizeQuality, THUMB_MAX_SIDE,
     },
     manifest::{load_manifest, SelectionState, StudioManifest},
+    paths::path_to_clean_string,
     planner::{resolve_slot_plan, ResolvedSlot},
     profile::{
         first_profile_static_ref_image, load_profile, resolve_slot_profile_path, RenderProfile,
@@ -624,7 +625,7 @@ pub fn build_contact_sheet_with_options(
 
     Ok(ContactSheetReport {
         slot_id: slot_id.to_string(),
-        sheet_path: sheet_path.to_string_lossy().to_string(),
+        sheet_path: path_to_clean_string(&sheet_path),
         width: canvas_w,
         height: canvas_h,
         has_ref: prepared.has_ref,
@@ -856,7 +857,7 @@ pub fn build_mega_contact_sheets_with_options(
             Ok(MegaSheetPage {
                 page: page_idx + 1,
                 total_pages,
-                sheet_path: sheet_path.to_string_lossy().to_string(),
+                sheet_path: path_to_clean_string(&sheet_path),
                 width: canvas_w,
                 height: canvas_h,
                 rows: row_summaries,
@@ -872,16 +873,6 @@ pub fn build_mega_contact_sheets_with_options(
     })
 }
 
-fn strip_win_verbatim(raw: String) -> String {
-    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{unc}")
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        rest.to_string()
-    } else {
-        raw
-    }
-}
-
 fn resolve_user_path(workspace_dir: &Path, raw: &str) -> PathBuf {
     let p = PathBuf::from(raw.trim());
     if p.is_absolute() {
@@ -892,7 +883,7 @@ fn resolve_user_path(workspace_dir: &Path, raw: &str) -> PathBuf {
 }
 
 fn clean_path_string(path: &Path) -> String {
-    strip_win_verbatim(path.to_string_lossy().to_string())
+    path_to_clean_string(path)
 }
 
 fn encode_rgb_png(canvas: &RgbImage, label: &str) -> Result<Vec<u8>> {

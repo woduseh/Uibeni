@@ -202,6 +202,12 @@ export function ExportModal({
                 </p>
               ) : null}
 
+              {report.lockfile_path && !report.dry_run ? (
+                <p className="export-note">
+                  재현용 락파일 <code>uibeni.lock.yaml</code>이 공방 루트에 기록되었어요.
+                </p>
+              ) : null}
+
               {report.items.length === 0 ? (
                 <p className="export-empty">조건에 맞는 배포 대상 슬롯이 없습니다.</p>
               ) : (

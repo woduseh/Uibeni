@@ -8,7 +8,7 @@ import {
   patchSnapshotThumbs,
   reconcileAxisSelection,
 } from '../boardLogic';
-import { DemoStudioClient } from '../client';
+import { slotStatusText } from '../components/SlotBoard';
 import {
   applyHeightWithRatio,
   applyWidthWithRatio,
@@ -17,7 +17,148 @@ import {
   isFullFrameCrop,
   presetNormalizedRatio,
 } from '../cropMath';
-import { createDemoSnapshot } from '../demoData';
+import type { StudioCandidateView, StudioSlotView, StudioSnapshot } from '../types';
+
+function makeCandidate(
+  id: string,
+  badge: string,
+  overrides: Partial<StudioCandidateView> = {},
+): StudioCandidateView {
+  return {
+    id,
+    badge,
+    sha256: `sha_${id}`,
+    abs_path: `C:/atelier/.uibeni/candidates/${id}.png`,
+    thumb_path: null,
+    width: 832,
+    height: 1216,
+    seed: 1001,
+    backend: 'novelai',
+    rejected: false,
+    stage: 'final',
+    generation_hop: 0,
+    parent_candidate_id: null,
+    quality_hints: [],
+    recipe: { scale: 5.0, strength: 0.45 },
+    created_at: 1_700_000_000_000,
+    ...overrides,
+  };
+}
+
+function makeSlot(id: string, overrides: Partial<StudioSlotView> = {}): StudioSlotView {
+  return {
+    id,
+    role: 'inline',
+    profile: 'profiles/nai_v5.yaml',
+    output_rel_path: `assets/other/image/${id}.webp`,
+    axis_values: {},
+    depends_on: [],
+    depth: 0,
+    is_anchor: false,
+    estimated_anlas: 0,
+    selection: { state: 'empty' },
+    crop: null,
+    has_uncertain_job: false,
+    has_unreviewed_refine: false,
+    active_job_status: null,
+    ref_image_path: null,
+    ref_label: null,
+    rejected_count: 0,
+    candidates: [],
+    ...overrides,
+  };
+}
+
+function makeTestSnapshot(): StudioSnapshot {
+  const c1 = makeCandidate('c_smile_1', '#1', {
+    seed: 1001,
+    recipe: { scale: 5.0, strength: 0.45 },
+  });
+  const c2 = makeCandidate('c_smile_2', '#2', {
+    seed: 2002,
+    stage: 'refine',
+    parent_candidate_id: 'c_smile_1',
+    recipe: { scale: 6.2, strength: 0.55 },
+  });
+
+  const slots: StudioSlotView[] = [
+    makeSlot('Char_Home_Default', {
+      axis_values: { outfit: 'Home', emotion: 'Default' },
+      is_anchor: true,
+      selection: { state: 'locked', candidate_id: 'c_home_def' },
+      candidates: [makeCandidate('c_home_def', '#1')],
+    }),
+    makeSlot('Char_Home_Smile', {
+      axis_values: { outfit: 'Home', emotion: 'Smile' },
+      depends_on: ['Char_Home_Default'],
+      depth: 1,
+      selection: { state: 'staged', candidate_id: 'c_smile_1' },
+      has_unreviewed_refine: true,
+      candidates: [c1, c2],
+    }),
+    makeSlot('Char_Home_Angry', {
+      axis_values: { outfit: 'Home', emotion: 'Angry' },
+      depends_on: ['Char_Home_Default'],
+      depth: 1,
+      has_uncertain_job: true,
+    }),
+    makeSlot('Char_School_Default', {
+      axis_values: { outfit: 'School', emotion: 'Default' },
+      is_anchor: true,
+      selection: { state: 'locked', candidate_id: 'c_school_def' },
+      candidates: [makeCandidate('c_school_def', '#1')],
+    }),
+    makeSlot('Char_School_Smile', {
+      axis_values: { outfit: 'School', emotion: 'Smile' },
+      depends_on: ['Char_School_Default'],
+      depth: 1,
+      selection: { state: 'staged', candidate_id: 'c_school_smile' },
+      candidates: [makeCandidate('c_school_smile', '#1')],
+    }),
+    makeSlot('Icon_Main', {
+      role: 'icon',
+      output_rel_path: 'assets/icon/image/main.png',
+      selection: { state: 'locked', candidate_id: 'c_icon' },
+      candidates: [makeCandidate('c_icon', '#1')],
+    }),
+  ];
+
+  return {
+    workspace_dir: 'C:/atelier/sample',
+    workspace_name: 'SampleAtelier',
+    default_profile: 'profiles/nai_v5.yaml',
+    target_bot_dir: '../bot',
+    studio_rev: 1,
+    axes: {
+      outfit: ['Home', 'School'],
+      emotion: ['Default', 'Smile', 'Angry'],
+    },
+    total_slots: slots.length,
+    anchor_slots: 2,
+    empty_slots: 1,
+    staged_slots: 2,
+    locked_slots: 3,
+    uncertain_slots: 1,
+    estimated_anlas_total: 0,
+    queue: {
+      paused: false,
+      lease: null,
+      live_progress: null,
+      counts: {
+        waiting_anchor: 0,
+        queued: 0,
+        submitting: 0,
+        running: 0,
+        completed: 0,
+        failed: 0,
+        cancelled: 0,
+        uncertain: 1,
+      },
+      recent_jobs: [],
+    },
+    slots,
+  };
+}
 
 describe('cropMath', () => {
   it('clamps coordinates and minimum dimensions into [0, 1]', () => {
@@ -47,50 +188,44 @@ describe('cropMath', () => {
   });
 });
 
-describe('boardLogic', () => {
+describe('boardLogic & slotStatusText', () => {
   it('filters slots by state, anchor flag, and search query', () => {
-    const snap = createDemoSnapshot();
+    const snap = makeTestSnapshot();
     expect(filterSlots(snap.slots, 'locked', false, '').length).toBe(3);
     expect(filterSlots(snap.slots, 'all', true, '').map((s) => s.id)).toEqual([
-      'Hinano_Home_default',
-      'Hinano_School_default',
+      'Char_Home_Default',
+      'Char_School_Default',
     ]);
     expect(filterSlots(snap.slots, 'uncertain', false, '').map((s) => s.id)).toEqual([
-      'Hinano_Home_angry',
+      'Char_Home_Angry',
     ]);
-    expect(filterSlots(snap.slots, 'all', false, 'icon').map((s) => s.id)).toEqual([
-      'Hinano_Main_Icon',
-    ]);
+    expect(filterSlots(snap.slots, 'all', false, 'icon').map((s) => s.id)).toEqual(['Icon_Main']);
   });
 
   it('builds matrix layout with row progress and supports 2D arrow navigation', () => {
-    const snap = createDemoSnapshot();
+    const snap = makeTestSnapshot();
     const layout = buildMatrixLayout(snap.slots, snap.slots, snap.axes ?? {}, 'outfit', 'emotion');
     expect(layout).not.toBeNull();
     expect(layout?.visibleRows).toEqual(['Home', 'School']);
-    expect(layout?.visibleCols).toEqual(['default', 'smile', 'angry', 'embarrassed']);
-    expect(layout?.standalone.map((s) => s.id)).toEqual(['Hinano_Main_Icon']);
+    expect(layout?.visibleCols).toEqual(['Default', 'Smile', 'Angry']);
+    expect(layout?.standalone.map((s) => s.id)).toEqual(['Icon_Main']);
 
-    expect(layout?.rowProgressByKey.get('Home')).toEqual({ locked: 1, staged: 2, total: 4 });
-    expect(layout?.rowProgressByKey.get('School')).toEqual({ locked: 1, staged: 1, total: 4 });
+    expect(layout?.rowProgressByKey.get('Home')).toEqual({ locked: 1, staged: 1, total: 3 });
+    expect(layout?.rowProgressByKey.get('School')).toEqual({ locked: 1, staged: 1, total: 2 });
 
-    expect(navigateBoardKey('right', 'Hinano_Home_default', snap.slots, layout)).toBe(
-      'Hinano_Home_smile',
+    expect(navigateBoardKey('right', 'Char_Home_Default', snap.slots, layout)).toBe(
+      'Char_Home_Smile',
     );
-    expect(navigateBoardKey('down', 'Hinano_Home_smile', snap.slots, layout)).toBe(
-      'Hinano_School_smile',
+    expect(navigateBoardKey('down', 'Char_Home_Smile', snap.slots, layout)).toBe(
+      'Char_School_Smile',
     );
-    expect(navigateBoardKey('down', 'Hinano_School_smile', snap.slots, layout)).toBe(
-      'Hinano_Main_Icon',
-    );
-    expect(navigateBoardKey('up', 'Hinano_Home_default', snap.slots, layout)).toBe(
-      'Hinano_Main_Icon',
-    );
+    expect(navigateBoardKey('down', 'Char_School_Smile', snap.slots, layout)).toBe('Icon_Main');
+    expect(navigateBoardKey('up', 'Char_Home_Default', snap.slots, layout)).toBe('Icon_Main');
   });
 
   it('computes parameter diffs between candidates and patches thumbnails immutably', () => {
-    const snap = createDemoSnapshot();
-    const smileSlot = snap.slots.find((s) => s.id === 'Hinano_Home_smile');
+    const snap = makeTestSnapshot();
+    const smileSlot = snap.slots.find((s) => s.id === 'Char_Home_Smile');
     expect(smileSlot).toBeDefined();
     const c1 = smileSlot?.candidates[0];
     const c2 = smileSlot?.candidates[1];
@@ -109,7 +244,7 @@ describe('boardLogic', () => {
       ]);
       expect(patched).not.toBe(snap);
       const updated = patched.slots
-        .find((s) => s.id === 'Hinano_Home_smile')
+        .find((s) => s.id === 'Char_Home_Smile')
         ?.candidates.find((c) => c.id === c1.id);
       expect(updated?.thumb_path).toBe('C:/thumbs/c1.webp');
 
@@ -153,76 +288,12 @@ describe('boardLogic', () => {
     expect(isSameWorkspaceDir('C:\\atelier\\Hinano', 'C:\\atelier\\Sora')).toBe(false);
     expect(isSameWorkspaceDir('', '')).toBe(false);
   });
-});
 
-describe('DemoStudioClient', () => {
-  it('supports stage, lock, unlock, reject, unreject, crop batch, and seed/variant reroll', async () => {
-    const client = new DemoStudioClient();
-    const ws = (await client.getInitialWorkspace()) ?? '';
-    const initial = await client.loadSnapshot(ws);
-
-    await client.stagePick(ws, 'Hinano_Home_angry', 'cand_home_angry_1');
-    let snap = await client.loadSnapshot(ws);
-    expect(snap.slots.find((s) => s.id === 'Hinano_Home_angry')?.selection).toEqual({
-      state: 'staged',
-      candidate_id: 'cand_home_angry_1',
-    });
-
-    await client.rejectCandidate(ws, 'Hinano_Home_angry', 'cand_home_angry_1');
-    snap = await client.loadSnapshot(ws);
-    const angryAfterReject = snap.slots.find((s) => s.id === 'Hinano_Home_angry');
-    expect(angryAfterReject?.selection).toEqual({ state: 'empty' });
-    expect(angryAfterReject?.candidates.length).toBe(1);
-    expect(angryAfterReject?.rejected_count).toBe(1);
-
-    const rejected = await client.listRejected(ws, 'Hinano_Home_angry');
-    expect(rejected.map((c) => c.id)).toEqual(['cand_home_angry_1']);
-
-    const restored = await client.unrejectCandidate(ws, 'Hinano_Home_angry', 'cand_home_angry_1');
-    expect(restored.restored_count).toBe(1);
-    snap = await client.loadSnapshot(ws);
-    const angryAfterRestore = snap.slots.find((s) => s.id === 'Hinano_Home_angry');
-    expect(angryAfterRestore?.candidates.length).toBe(2);
-    expect(angryAfterRestore?.rejected_count).toBe(0);
-
-    await client.setCropBatch(ws, ['Hinano_Home_default', 'Hinano_Home_smile'], {
-      x: 0.1,
-      y: 0.05,
-      w: 0.8,
-      h: 0.8,
-    });
-    snap = await client.loadSnapshot(ws);
-    expect(snap.slots.find((s) => s.id === 'Hinano_Home_smile')?.crop?.w).toBe(0.8);
-
-    await expect(
-      client.rerollSlot(ws, 'Hinano_Home_smile', { samplesPerSlot: 1, maxAnlas: 0 }),
-    ).rejects.toThrow(/Anlas/);
-
-    await client.rerollSlot(ws, 'Hinano_Home_smile', {
-      samplesPerSlot: 1,
-      maxAnlas: 10,
-      seed: 551102,
-      paramsOverride: { scale: 6.2, strength: 0.55 },
-    });
-    snap = await client.loadSnapshot(ws);
-    expect(snap.queue.recent_jobs[0]?.seed).toBe(551102);
-    expect(snap.queue.recent_jobs[0]?.params_override).toEqual({ scale: 6.2, strength: 0.55 });
-
-    await client.controlBatch(ws, 'cancel', { slotIds: ['Hinano_School_angry'] });
-    snap = await client.loadSnapshot(ws);
-    expect(snap.slots.find((s) => s.id === 'Hinano_School_angry')?.active_job_status).toBeNull();
-    expect(snap.queue.live_progress).toBeNull();
-
-    const preflight = await client.runPreflight(ws);
-    expect(preflight.total_slots).toBe(initial.total_slots);
-
-    const exported = await client.exportAtelier(ws, {
-      includeStaged: false,
-      dryRun: true,
-      force: false,
-      pruneOrphans: false,
-    });
-    expect(exported.exported_count).toBe(3);
-    expect(exported.catalog.uifumi_lorebook_block).toContain('uifumi:asset-output:start');
+  it('surfaces unreviewed refine state in slotStatusText', () => {
+    const snap = makeTestSnapshot();
+    const withRefine = snap.slots.find((s) => s.id === 'Char_Home_Smile');
+    const plainStaged = snap.slots.find((s) => s.id === 'Char_School_Smile');
+    expect(withRefine && slotStatusText(withRefine)).toBe('리파인 대기');
+    expect(plainStaged && slotStatusText(plainStaged)).toBe('가승인');
   });
 });

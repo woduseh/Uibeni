@@ -4,8 +4,9 @@ use crate::{
     init_workspace_with_options,
     service::{
         gc_workspace, handle_batch, handle_danbooru, handle_env, handle_export,
-        handle_list_rejected, handle_plan, handle_review, handle_studio_snapshot, BatchRequest,
-        DanbooruRequest, EnvRequest, ExportRequest, PlanRequest, ReviewRequest, WorkerLauncher,
+        handle_list_rejected, handle_plan, handle_review, handle_studio_snapshot,
+        resolve_rejected_id_or_badge, BatchRequest, DanbooruRequest, EnvRequest, ExportRequest,
+        PlanRequest, ReviewRequest, WorkerLauncher,
     },
     store::{AtelierStore, CropRect},
     worker::ensure_worker_spawned,
@@ -84,6 +85,8 @@ pub enum RpcRequest {
         target_bot_dir: Option<String>,
         #[serde(default)]
         preset: Option<String>,
+        #[serde(default)]
+        from_image: Option<String>,
     },
 }
 
@@ -236,7 +239,8 @@ pub fn dispatch_rpc(request: RpcRequest) -> Result<Value> {
         } => {
             let mut store = AtelierStore::open(Path::new(&workspace_dir))?;
             let prev_studio_rev = store.studio_rev()?;
-            let restored = store.unreject_candidates(&slot_id, &[candidate_id], false)?;
+            let resolved = resolve_rejected_id_or_badge(&store, &slot_id, &candidate_id)?;
+            let restored = store.unreject_candidates(&slot_id, &[resolved], false)?;
             let studio_rev = store.studio_rev()?;
             Ok(json!({
                 "slot_id": slot_id,
@@ -295,18 +299,39 @@ pub fn dispatch_rpc(request: RpcRequest) -> Result<Value> {
             name,
             target_bot_dir,
             preset,
+            from_image,
         } => {
-            let parsed_preset = InitPreset::parse(preset.as_deref().unwrap_or("hybrid"))?;
-            let manifest_path = init_workspace_with_options(
-                Path::new(&dir),
-                &name,
-                target_bot_dir.as_deref(),
-                parsed_preset,
-            )?;
-            Ok(json!({
-                "workspace_dir": dir,
-                "manifest_path": manifest_path.to_string_lossy().to_string(),
-            }))
+            let parsed_preset = InitPreset::parse(preset.as_deref().unwrap_or("nai-v5"))?;
+            if let Some(img_raw) = from_image
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let report = crate::init_workspace_from_image(
+                    Path::new(&dir),
+                    &name,
+                    target_bot_dir.as_deref(),
+                    Some(parsed_preset),
+                    Path::new(img_raw),
+                )?;
+                Ok(json!({
+                    "workspace_dir": dir,
+                    "manifest_path": crate::paths::path_to_clean_string(&report.manifest_path),
+                    "copied_ref_rel_path": report.copied_ref_rel_path,
+                    "imported_profile_rel_path": report.imported_profile_rel_path,
+                }))
+            } else {
+                let manifest_path = init_workspace_with_options(
+                    Path::new(&dir),
+                    &name,
+                    target_bot_dir.as_deref(),
+                    parsed_preset,
+                )?;
+                Ok(json!({
+                    "workspace_dir": dir,
+                    "manifest_path": crate::paths::path_to_clean_string(&manifest_path),
+                }))
+            }
         }
     }
 }
@@ -316,7 +341,6 @@ mod tests {
     use super::*;
     use crate::{
         comfyui::sha256_hex,
-        init_workspace,
         store::{now_epoch_ms, CandidateRecord},
         write_atomic,
     };
@@ -325,7 +349,7 @@ mod tests {
     #[test]
     fn studio_snapshot_and_selection_crop_rpc_roundtrip() {
         let dir = tempdir().unwrap();
-        init_workspace(dir.path(), "StudioRpcTest").unwrap();
+        init_workspace_with_options(dir.path(), "StudioRpcTest", None, InitPreset::Hybrid).unwrap();
         let ws_str = dir.path().to_string_lossy().to_string();
 
         let initial = dispatch_rpc(RpcRequest::LoadStudioSnapshot {
@@ -475,5 +499,32 @@ mod tests {
         })
         .unwrap();
         assert!(rejected_after.as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn init_workspace_rpc_defaults_to_zero_anlas_nai_v5_and_supports_from_image() {
+        let dir = tempdir().unwrap();
+        let ws_str = dir.path().to_string_lossy().to_string();
+        let init_res = dispatch_rpc(RpcRequest::InitWorkspace {
+            dir: ws_str.clone(),
+            name: "ZeroAnlasDefault".into(),
+            target_bot_dir: None,
+            preset: None,
+            from_image: None,
+        })
+        .unwrap();
+        assert!(init_res["manifest_path"]
+            .as_str()
+            .unwrap()
+            .ends_with("uibeni.yaml"));
+        let plan = dispatch_rpc(RpcRequest::LoadPlan {
+            workspace_dir: ws_str,
+            profile: None,
+            slot_filter: None,
+            preflight: true,
+        })
+        .unwrap();
+        assert_eq!(plan["total_slots"], json!(9));
+        assert_eq!(plan["estimated_anlas_total"], json!(0));
     }
 }

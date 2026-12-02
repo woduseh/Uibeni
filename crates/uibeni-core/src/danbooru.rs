@@ -196,6 +196,106 @@ pub fn search_tags(query: &str, category: Option<&str>, limit: usize) -> Vec<Dan
         .collect()
 }
 
+pub fn lint_tag_candidate(raw: &str) -> Option<(&'static str, Vec<String>)> {
+    let mut s = raw.trim();
+    if s.is_empty() || s.contains('.') || s.contains("{{") || s.contains('@') {
+        return None;
+    }
+    if let Some(open) = s.find("::") {
+        let prefix = s[..open].trim();
+        if !prefix.is_empty() && prefix.parse::<f64>().is_ok() {
+            s = s[open + 2..].trim();
+            if let Some(stripped) = s.strip_suffix("::") {
+                s = stripped.trim();
+            }
+        }
+    }
+    s = s
+        .trim_matches(|c: char| matches!(c, '(' | ')' | '{' | '}' | '[' | ']'))
+        .trim();
+    if s.is_empty() || s.len() > 40 || s.split_whitespace().count() > 4 {
+        return None;
+    }
+    let lower = s.to_ascii_lowercase();
+    if lower.starts_with("artist:")
+        || lower.starts_with("character:")
+        || lower.starts_with("copyright:")
+        || lower.starts_with("score_")
+        || (lower.starts_with("year ")
+            && lower[5..].trim().chars().all(|c| c.is_ascii_digit()))
+    {
+        return None;
+    }
+    if matches!(
+        lower.as_str(),
+        "masterpiece"
+            | "best quality"
+            | "amazing quality"
+            | "worst quality"
+            | "low quality"
+            | "bad quality"
+            | "very aesthetic"
+            | "aesthetic"
+            | "very displeasing"
+            | "displeasing"
+            | "absurdres"
+            | "highres"
+            | "lowres"
+            | "newest"
+            | "general"
+            | "sensitive"
+            | "nsfw"
+            | "explicit"
+            | "low complexity"
+            | "medium complexity"
+            | "high complexity"
+            | "very high complexity"
+            | "ultra complexity"
+            | "no humans"
+            | "girl"
+            | "boy"
+    ) {
+        return None;
+    }
+
+    let idx = index();
+    let norm = lower.replace(' ', "_");
+    if idx.by_name.contains_key(norm.as_str()) {
+        return None;
+    }
+
+    let q_alnum = normalize_alnum(&norm);
+    if !q_alnum.is_empty() {
+        if let Some(positions) = idx.by_alnum.get(&q_alnum) {
+            let mut suggestions = Vec::new();
+            for &pos in positions {
+                let name = idx.list[pos].name.to_string();
+                if !suggestions.contains(&name) {
+                    suggestions.push(name);
+                    if suggestions.len() >= 5 {
+                        break;
+                    }
+                }
+            }
+            if !suggestions.is_empty() {
+                return Some(("DANBOORU_TAG_FORMAT", suggestions));
+            }
+        }
+    }
+
+    if s.contains('_') {
+        let mut suggestions = Vec::new();
+        for hit in search_tags(&norm, None, 5) {
+            if !suggestions.contains(&hit.name) {
+                suggestions.push(hit.name);
+            }
+        }
+        return Some(("UNKNOWN_DANBOORU_TAG", suggestions));
+    }
+
+    None
+}
+
 pub fn validate_tags(tags: &[String]) -> Vec<TagValidation> {
     let idx = index();
     tags.iter()
@@ -302,5 +402,17 @@ mod tests {
         for item in &validated {
             assert!(item.suggestions.len() <= 5);
         }
+
+        let fmt_hit = lint_tag_candidate("v_shaped_eyebrows").unwrap();
+        assert_eq!(fmt_hit.0, "DANBOORU_TAG_FORMAT");
+        assert_eq!(fmt_hit.1.first().map(String::as_str), Some("v-shaped_eyebrows"));
+
+        let unknown_hit = lint_tag_candidate("totally_unknown_booru_tag").unwrap();
+        assert_eq!(unknown_hit.0, "UNKNOWN_DANBOORU_TAG");
+
+        assert!(lint_tag_candidate("long hair").is_none());
+        assert!(lint_tag_candidate("0.65::artist:yoneyama mai ::").is_none());
+        assert!(lint_tag_candidate("Warm sunlit apartment living room.").is_none());
+        assert!(lint_tag_candidate("delicate colored lineart").is_none());
     }
 }

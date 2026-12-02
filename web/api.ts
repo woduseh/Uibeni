@@ -119,12 +119,15 @@ export async function initWorkspace(
   name: string,
   targetBotDir: string | null,
   preset: string,
+  fromImage?: string | null,
 ): Promise<{ workspace_dir: string; manifest_path: string }> {
+  const trimmedImage = fromImage?.trim();
   return rpc<{ workspace_dir: string; manifest_path: string }>('init_workspace', {
     dir,
     name,
     target_bot_dir: targetBotDir,
     preset,
+    ...(trimmedImage ? { from_image: trimmedImage } : {}),
   });
 }
 

@@ -1,20 +1,19 @@
 use crate::{
-    cache::{file_stamp, FileStamp},
+    cache::{file_stamp, FileStamp, WorkspaceCacheEntry},
     comfyui::{sha256_hex, ComfyImageOutput, ComfyUiClient, ComfyWaitAbort, ComfyWsStream},
     config::RuntimeConfig,
     error::{Result, UibeniError},
     imgops::{ensure_thumbnail_and_metrics_from_image, ensure_thumbnail_from_bytes},
     live_stream::{LiveEventServer, LivePreviewEvent},
-    manifest::{load_manifest, MANIFEST_FILENAME},
     novelai::{
         build_novelai_request, encode_image_as_png,
         normalize_nai_reference_canvas_for_model_with_crop, NovelAiClient,
     },
-    planner::{resolve_slot_plan, ResolvedSlot, SlotPlanSummary},
+    planner::{ResolvedSlot, SlotPlanSummary},
     profile::{
-        load_comfy_workflow, load_profile_with_deps, novelai_is_v5_precise_reference_model,
-        resolve_comfyui_spec_with_workflow, resolve_novelai_spec, ImageBindingRef, RenderProfile,
-        ResolvedComfyUiSpec, ResolvedComfyValue, NOVELAI_DEFAULT_JITTER_MIN_MS,
+        novelai_is_v5_precise_reference_model, resolve_comfyui_spec_with_workflow,
+        resolve_novelai_spec, ImageBindingRef, RenderProfile, ResolvedComfyUiSpec,
+        ResolvedComfyValue, NOVELAI_DEFAULT_JITTER_MIN_MS,
     },
     store::{
         now_epoch_ms, runtime_dir, AtelierStore, CandidateRecord, CropRect, JobParamsOverride,
@@ -296,15 +295,11 @@ fn resolve_uibeni_cli_bin() -> Result<PathBuf> {
     Ok(current)
 }
 
-type CachedProfileEntry = (Vec<(PathBuf, Option<FileStamp>)>, RenderProfile);
-
 type NaiRefCacheKey = (PathBuf, Option<FileStamp>, bool, Option<[u64; 4]>);
 
 #[derive(Default)]
 struct WorkerSessionCache {
-    plan_entry: Option<(Option<FileStamp>, SlotPlanSummary)>,
-    profiles: HashMap<String, CachedProfileEntry>,
-    comfy_workflows: HashMap<String, (Option<FileStamp>, BTreeMap<String, Value>)>,
+    ws_cache: WorkspaceCacheEntry,
     comfy_uploads: HashMap<(String, PathBuf, Option<FileStamp>), String>,
     nai_ref_canvases: HashMap<NaiRefCacheKey, Arc<Vec<u8>>>,
     nai_img2img_pngs: HashMap<(PathBuf, Option<FileStamp>), Arc<Vec<u8>>>,
@@ -312,17 +307,7 @@ struct WorkerSessionCache {
 
 impl WorkerSessionCache {
     fn get_or_load_plan(&mut self, workspace_dir: &Path) -> Result<&SlotPlanSummary> {
-        let stamp = file_stamp(&workspace_dir.join(MANIFEST_FILENAME));
-        let needs_reload = match &self.plan_entry {
-            Some((cached_stamp, _)) => *cached_stamp != stamp,
-            None => true,
-        };
-        if needs_reload {
-            let manifest = load_manifest(workspace_dir)?;
-            let plan = resolve_slot_plan(&manifest)?;
-            self.plan_entry = Some((stamp, plan));
-        }
-        Ok(&self.plan_entry.as_ref().expect("plan populated").1)
+        self.ws_cache.get_or_load_plan(workspace_dir)
     }
 
     fn get_or_load_profile(
@@ -330,25 +315,7 @@ impl WorkerSessionCache {
         workspace_dir: &Path,
         profile_path: &str,
     ) -> Result<RenderProfile> {
-        if let Some((dep_stamps, profile)) = self.profiles.get(profile_path) {
-            let fresh = dep_stamps
-                .iter()
-                .all(|(path, prev)| file_stamp(path) == *prev);
-            if fresh {
-                return Ok(profile.clone());
-            }
-        }
-        let (loaded, deps) = load_profile_with_deps(workspace_dir, profile_path)?;
-        let dep_stamps: Vec<(PathBuf, Option<FileStamp>)> = deps
-            .into_iter()
-            .map(|p| {
-                let st = file_stamp(&p);
-                (p, st)
-            })
-            .collect();
-        self.profiles
-            .insert(profile_path.to_string(), (dep_stamps, loaded.clone()));
-        Ok(loaded)
+        self.ws_cache.get_or_load_profile(workspace_dir, profile_path)
     }
 
     fn get_or_load_comfy_workflow(
@@ -356,17 +323,8 @@ impl WorkerSessionCache {
         workspace_dir: &Path,
         workflow_path: &str,
     ) -> Result<BTreeMap<String, Value>> {
-        let full = workspace_dir.join(workflow_path);
-        let stamp = file_stamp(&full);
-        if let Some((cached_stamp, workflow)) = self.comfy_workflows.get(workflow_path) {
-            if *cached_stamp == stamp {
-                return Ok(workflow.clone());
-            }
-        }
-        let loaded = load_comfy_workflow(workspace_dir, workflow_path)?;
-        self.comfy_workflows
-            .insert(workflow_path.to_string(), (stamp, loaded.clone()));
-        Ok(loaded)
+        self.ws_cache
+            .get_or_load_comfy_workflow(workspace_dir, workflow_path)
     }
 
     fn get_or_upload_comfy_image(
@@ -1114,6 +1072,13 @@ fn record_job_outcome(
         Err(UibeniError::Backend { code, .. }) if code == "WORKER_LEASE_LOST" => {
             return;
         }
+        Err(UibeniError::Backend { code, .. }) if code == "ANCHOR_NOT_READY" => {
+            if matches!(store.demote_queued_job_to_waiting(&job.id), Ok(true)) {
+                "waiting_anchor"
+            } else {
+                return;
+            }
+        }
         Err(UibeniError::Backend {
             code,
             message,
@@ -1566,10 +1531,11 @@ fn resolve_image_binding_path(
         ImageBindingRef::WinnerSlot(target_slot) => store
             .resolve_winner_file(target_slot)?
             .map(|(_, path)| path)
-            .ok_or_else(|| {
-                UibeniError::Binding(format!(
-                    "anchor slot '{target_slot}' has no selected winner yet"
-                ))
+            .ok_or_else(|| UibeniError::Backend {
+                backend: "worker",
+                code: "ANCHOR_NOT_READY".to_string(),
+                message: format!("anchor slot '{target_slot}' has no selected winner yet"),
+                uncertain: false,
             }),
         ImageBindingRef::ParentCandidate => {
             let parent_id = job.parent_candidate_id.as_deref().ok_or_else(|| {
