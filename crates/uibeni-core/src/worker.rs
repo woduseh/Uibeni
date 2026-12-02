@@ -608,6 +608,7 @@ fn run_novelai_lane_persistent(
                     &mut store,
                     runtime,
                     options,
+                    heartbeat,
                     &job,
                     &mut last_nai_finished,
                     &mut cache,
@@ -1094,7 +1095,7 @@ fn record_job_outcome(
                 let _ = store.mark_job_uncertain(&job.id, &code, &message, None);
                 stats.uncertain += 1;
                 "uncertain"
-            } else if code == "COMFYUI_CANCELLED" {
+            } else if code == "COMFYUI_CANCELLED" || code == "NOVELAI_CANCELLED" {
                 let _ = store.mark_job_cancelled(&job.id);
                 "cancelled"
             } else if matches!(store.fail_active_job(&job.id, &code, &message, None), Ok(true)) {
@@ -1138,6 +1139,7 @@ fn execute_novelai_job_dispatch(
     store: &mut AtelierStore,
     runtime: &RuntimeConfig,
     options: &WorkerOptions,
+    heartbeat: &LeaseHeartbeatGuard,
     job: &JobRecord,
     last_nai_finished: &mut Option<Instant>,
     cache: &mut WorkerSessionCache,
@@ -1166,6 +1168,7 @@ fn execute_novelai_job_dispatch(
         store,
         runtime,
         options,
+        heartbeat,
         job,
         &slot,
         &nai_profile,
@@ -1181,6 +1184,7 @@ fn execute_novelai_job(
     store: &mut AtelierStore,
     runtime: &RuntimeConfig,
     options: &WorkerOptions,
+    heartbeat: &LeaseHeartbeatGuard,
     job: &JobRecord,
     slot: &ResolvedSlot,
     profile: &crate::profile::NovelAiProfile,
@@ -1250,14 +1254,67 @@ fn execute_novelai_job(
         img2img_png.as_deref().map(Vec::as_slice),
     );
 
+    const MAX_BUSY_RETRIES: usize = 3;
+    let backoff_schedule_ms: [u64; MAX_BUSY_RETRIES] = if options.min_jitter_floor_ms == 0 {
+        [20, 40, 80]
+    } else {
+        [2_500, 5_000, 9_000]
+    };
     let client = shared_client.as_ref().expect("initialized above");
-    let output = client.generate_image_with_timeout(&payload, spec.timeout_ms, || {
-        store.mark_job_submitting(&job.id)?;
-        let _ = store.mark_job_running(&job.id, None);
-        Ok(())
-    });
-    *last_nai_finished = Some(Instant::now());
-    let output = output?;
+    let mut busy_attempt = 0usize;
+    let output = loop {
+        let res = client.generate_image_with_timeout(&payload, spec.timeout_ms, || {
+            store.mark_novelai_job_sending(&job.id)
+        });
+        *last_nai_finished = Some(Instant::now());
+        match res {
+            Ok(out) => break out,
+            Err(UibeniError::Backend {
+                ref code,
+                uncertain: false,
+                ..
+            }) if code == "NOVELAI_BUSY" && busy_attempt < MAX_BUSY_RETRIES => {
+                if !store.requeue_running_job_for_retry(&job.id)? {
+                    return Err(UibeniError::Backend {
+                        backend: "novelai",
+                        code: "NOVELAI_CANCELLED".to_string(),
+                        message: "job cancelled during retry backoff".to_string(),
+                        uncertain: false,
+                    });
+                }
+                let base_ms = backoff_schedule_ms[busy_attempt];
+                let jitter_ms = if options.min_jitter_floor_ms == 0 {
+                    0
+                } else {
+                    random_range_u64(0, 1_000)
+                };
+                let mut remaining_ms = base_ms.saturating_add(jitter_ms);
+                while remaining_ms > 0 {
+                    if heartbeat.is_lease_lost() {
+                        return Err(UibeniError::Backend {
+                            backend: "novelai",
+                            code: "WORKER_LEASE_LOST".to_string(),
+                            message: "worker lease lost during backoff".to_string(),
+                            uncertain: false,
+                        });
+                    }
+                    let slice = remaining_ms.min(200);
+                    thread::sleep(Duration::from_millis(slice));
+                    remaining_ms -= slice;
+                }
+                if heartbeat.is_lease_lost() {
+                    return Err(UibeniError::Backend {
+                        backend: "novelai",
+                        code: "WORKER_LEASE_LOST".to_string(),
+                        message: "worker lease lost during backoff".to_string(),
+                        uncertain: false,
+                    });
+                }
+                busy_attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    };
 
     let recipe = json!({
         "backend": "novelai",

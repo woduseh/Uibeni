@@ -1550,4 +1550,39 @@ characters:
             "2girls, upper body"
         );
     }
+
+    #[test]
+    fn weight_blocks_support_atomic_linting_and_inline_subtraction() {
+        let warnings = lint_prompt_pair(
+            "Hero_Default",
+            "characters[0]",
+            "1.25::pink hair, v_shaped_eyebrows, blue eyes ::, -1.0::hat ::",
+            "1.4::blonde hair, blue eyes ::, hat",
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.code == "DANBOORU_TAG_FORMAT" && w.tag == "v_shaped_eyebrows"),
+            "expected format warning inside weight block, got {warnings:?}"
+        );
+        assert!(
+            warnings
+                .iter()
+                .any(|w| w.code == "CONFLICTING_PROMPT_TAG" && w.tag == "blue eyes"),
+            "expected conflict warning across positive/negative weight blocks, got {warnings:?}"
+        );
+        assert!(
+            !warnings
+                .iter()
+                .any(|w| w.code == "CONFLICTING_PROMPT_TAG" && w.tag == "hat"),
+            "negative-weight block in positive must not conflict with negative prompt: {warnings:?}"
+        );
+
+        let (pos, neg) = extract_and_apply_inline_negatives(
+            "1girl, 1.25::smile, open mouth ::, 1.1::grin ::, -smile, -grin",
+            "lowres",
+        );
+        assert_eq!(pos, "1girl, 1.25::open mouth ::");
+        assert_eq!(neg, "lowres, smile, grin");
+    }
 }

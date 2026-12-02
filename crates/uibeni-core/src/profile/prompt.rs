@@ -1,5 +1,5 @@
 use crate::{
-    danbooru::lint_tag_candidate,
+    danbooru::{lint_tag_candidate, unwrap_prompt_tag_emphasis},
     error::{Result, UibeniError},
     planner::ResolvedSlot,
 };
@@ -187,6 +187,175 @@ pub fn merge_negative_prompts(base_neg: &str, extra_neg: &str) -> String {
     neg_parts.join(", ")
 }
 
+fn parse_leading_weight_block(raw: &str) -> Option<(&str, f64, &str, bool)> {
+    let trimmed = raw.trim();
+    let open = trimmed.find("::")?;
+    let prefix = trimmed[..open].trim();
+    if prefix.is_empty() {
+        return None;
+    }
+    let weight = prefix.parse::<f64>().ok().filter(|w| w.is_finite())?;
+    let after = &trimmed[open + 2..];
+    let after_trimmed = after.trim_end();
+    let (inner, has_close) = match after_trimmed.strip_suffix("::") {
+        Some(i) => (i.trim(), true),
+        None => (after_trimmed.trim(), false),
+    };
+    Some((prefix, weight, inner, has_close))
+}
+
+fn split_weight_block_items(inner: &str, split_pipes: bool) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = inner.as_bytes();
+    let mut seg_start = 0usize;
+    let mut i = 0usize;
+    let mut paren_depth = 0usize;
+    let mut brace_depth = 0usize;
+    let mut bracket_depth = 0usize;
+
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'\\' && i + 1 < bytes.len() {
+            i += 1;
+            if let Some(ch) = inner[i..].chars().next() {
+                i += ch.len_utf8();
+            }
+            continue;
+        }
+        match b {
+            b'(' => paren_depth += 1,
+            b')' => paren_depth = paren_depth.saturating_sub(1),
+            b'{' => brace_depth += 1,
+            b'}' => brace_depth = brace_depth.saturating_sub(1),
+            b'[' => bracket_depth += 1,
+            b']' => bracket_depth = bracket_depth.saturating_sub(1),
+            b',' if paren_depth == 0 && brace_depth == 0 && bracket_depth == 0 => {
+                out.push(&inner[seg_start..i]);
+                seg_start = i + 1;
+            }
+            b'|' if split_pipes && paren_depth == 0 && brace_depth == 0 && bracket_depth == 0 => {
+                out.push(&inner[seg_start..i]);
+                seg_start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(&inner[seg_start..]);
+    out
+}
+
+fn expand_segment_atomic_tags(raw_seg: &str) -> Vec<(String, bool)> {
+    let clean = clean_prompt_segment(raw_seg);
+    if clean.is_empty() {
+        return Vec::new();
+    }
+    if let Some((_, outer_weight, inner, _)) = parse_leading_weight_block(clean) {
+        let mut out = Vec::new();
+        let mut active_weight = outer_weight;
+        for item in split_weight_block_items(inner, true) {
+            let mut t = clean_prompt_segment(item);
+            if t.is_empty() {
+                continue;
+            }
+            while let Some((_, inner_w, rest, _)) = parse_leading_weight_block(t) {
+                active_weight = inner_w;
+                t = clean_prompt_segment(rest);
+            }
+            if !t.is_empty() {
+                out.push((t.to_string(), active_weight <= 0.0));
+            }
+        }
+        return out;
+    }
+    vec![(clean.to_string(), false)]
+}
+
+fn normalize_subtraction_key(raw: &str) -> String {
+    let unwrapped = unwrap_prompt_tag_emphasis(raw);
+    unwrapped
+        .trim()
+        .trim_end_matches('.')
+        .trim()
+        .to_ascii_lowercase()
+        .replace('_', " ")
+}
+
+fn filter_positive_weight_block(seg: &str, subtracted_lower: &BTreeSet<String>) -> Option<String> {
+    let (prefix, weight, inner, has_close) = parse_leading_weight_block(seg)?;
+    if weight <= 0.0 || inner.contains('|') {
+        return Some(seg.to_string());
+    }
+    let mut kept_items: Vec<String> = Vec::new();
+    let mut active_weight = weight;
+    let mut pending_reweight: Option<String> = None;
+
+    for raw_item in split_weight_block_items(inner, false) {
+        let item = clean_prompt_segment(raw_item);
+        if item.is_empty() {
+            continue;
+        }
+        if let Some((inner_prefix, inner_w, rest, _)) = parse_leading_weight_block(item) {
+            active_weight = inner_w;
+            if inner_w <= 0.0 {
+                pending_reweight = None;
+                kept_items.push(item.to_string());
+                continue;
+            }
+            let clean_rest = clean_prompt_segment(rest);
+            if clean_rest.is_empty() {
+                pending_reweight = Some(inner_prefix.to_string());
+                continue;
+            }
+            if subtracted_lower.contains(&normalize_subtraction_key(clean_rest)) {
+                pending_reweight = Some(inner_prefix.to_string());
+                continue;
+            }
+            pending_reweight = None;
+            kept_items.push(format!("{inner_prefix}::{clean_rest}"));
+            continue;
+        }
+
+        if active_weight <= 0.0 {
+            kept_items.push(item.to_string());
+            continue;
+        }
+
+        let kept_text = if let Some((first_clause, rest_prose)) = item.split_once(". ") {
+            if subtracted_lower.contains(&normalize_subtraction_key(first_clause)) {
+                let trimmed_prose = rest_prose.trim();
+                if trimmed_prose.is_empty() {
+                    None
+                } else {
+                    Some(trimmed_prose.to_string())
+                }
+            } else {
+                Some(item.to_string())
+            }
+        } else if subtracted_lower.contains(&normalize_subtraction_key(item)) {
+            None
+        } else {
+            Some(item.to_string())
+        };
+
+        if let Some(text) = kept_text {
+            if let Some(reweight) = pending_reweight.take() {
+                kept_items.push(format!("{reweight}::{text}"));
+            } else {
+                kept_items.push(text);
+            }
+        }
+    }
+
+    if kept_items.is_empty() {
+        None
+    } else if has_close {
+        Some(format!("{prefix}::{} ::", kept_items.join(", ")))
+    } else {
+        Some(format!("{prefix}::{}", kept_items.join(", ")))
+    }
+}
+
 pub fn extract_and_apply_inline_negatives(raw_pos: &str, raw_neg: &str) -> (String, String) {
     let mut raw_positives: Vec<String> = Vec::new();
     let mut subtracted_lower: BTreeSet<String> = BTreeSet::new();
@@ -210,8 +379,8 @@ pub fn extract_and_apply_inline_negatives(raw_pos: &str, raw_neg: &str) -> (Stri
                 };
                 let clean_neg = neg_part.trim().trim_end_matches('.').trim();
                 if !clean_neg.is_empty() {
-                    let lower = clean_neg.to_ascii_lowercase();
-                    if subtracted_lower.insert(lower) {
+                    let key = normalize_subtraction_key(clean_neg);
+                    if !key.is_empty() && subtracted_lower.insert(key) {
                         added_negatives.push(clean_neg.to_string());
                     }
                 }
@@ -229,9 +398,14 @@ pub fn extract_and_apply_inline_negatives(raw_pos: &str, raw_neg: &str) -> (Stri
     } else {
         let mut filtered = Vec::with_capacity(raw_positives.len());
         for seg in raw_positives {
+            if parse_leading_weight_block(&seg).is_some() {
+                if let Some(rewritten) = filter_positive_weight_block(&seg, &subtracted_lower) {
+                    filtered.push(rewritten);
+                }
+                continue;
+            }
             if let Some((first_clause, rest_prose)) = seg.split_once(". ") {
-                let norm = first_clause.trim().to_ascii_lowercase();
-                if subtracted_lower.contains(&norm) {
+                if subtracted_lower.contains(&normalize_subtraction_key(first_clause)) {
                     let trimmed_prose = rest_prose.trim();
                     if !trimmed_prose.is_empty() {
                         filtered.push(trimmed_prose.to_string());
@@ -239,8 +413,7 @@ pub fn extract_and_apply_inline_negatives(raw_pos: &str, raw_neg: &str) -> (Stri
                     continue;
                 }
             }
-            let norm = seg.trim().trim_end_matches('.').trim().to_ascii_lowercase();
-            if !subtracted_lower.contains(&norm) {
+            if !subtracted_lower.contains(&normalize_subtraction_key(&seg)) {
                 filtered.push(seg);
             }
         }
@@ -252,13 +425,13 @@ pub fn extract_and_apply_inline_negatives(raw_pos: &str, raw_neg: &str) -> (Stri
 }
 
 fn normalized_tag_for_conflict(raw: &str) -> Option<String> {
-    let seg = raw
-        .split_once(". ")
-        .map_or(raw, |(first, _)| first)
-        .trim()
-        .trim_end_matches('.')
-        .trim();
-    if seg.is_empty() || seg.contains("::") || seg.contains('.') || seg.split_whitespace().count() > 4
+    let head = raw.split_once(". ").map_or(raw, |(first, _)| first).trim();
+    let unwrapped = unwrap_prompt_tag_emphasis(head);
+    let seg = unwrapped.trim().trim_end_matches('.').trim();
+    if seg.is_empty()
+        || seg.contains("::")
+        || seg.contains('.')
+        || seg.split_whitespace().count() > 4
     {
         return None;
     }
@@ -276,50 +449,53 @@ pub fn lint_prompt_pair(
 
     let neg_norms: BTreeSet<String> = split_top_level_comma_segments(negative)
         .into_iter()
-        .filter_map(normalized_tag_for_conflict)
+        .flat_map(expand_segment_atomic_tags)
+        .filter(|(_, suppressed)| !*suppressed)
+        .filter_map(|(atom, _)| normalized_tag_for_conflict(&atom))
         .collect();
 
     for seg in split_top_level_comma_segments(positive) {
-        let clean = clean_prompt_segment(seg);
-        if clean.is_empty() {
-            continue;
-        }
-        if let Some(norm) = normalized_tag_for_conflict(clean) {
-            if neg_norms.contains(&norm)
-                && seen_keys.insert(("CONFLICTING_PROMPT_TAG".to_string(), norm.clone()))
-            {
-                warnings.push(PromptLintWarning {
-                    slot_id: slot_id.to_string(),
-                    scope: scope.to_string(),
-                    code: "CONFLICTING_PROMPT_TAG".to_string(),
-                    tag: clean.to_string(),
-                    message: format!(
-                        "tag '{clean}' appears in both positive and negative prompts for {scope} (consider '-{norm}' subtraction)"
-                    ),
-                    suggestions: vec![format!("-{norm}")],
-                });
+        for (atom, suppressed) in expand_segment_atomic_tags(seg) {
+            let clean = atom.as_str();
+            if !suppressed {
+                if let Some(norm) = normalized_tag_for_conflict(clean) {
+                    if neg_norms.contains(&norm)
+                        && seen_keys.insert(("CONFLICTING_PROMPT_TAG".to_string(), norm.clone()))
+                    {
+                        warnings.push(PromptLintWarning {
+                            slot_id: slot_id.to_string(),
+                            scope: scope.to_string(),
+                            code: "CONFLICTING_PROMPT_TAG".to_string(),
+                            tag: clean.to_string(),
+                            message: format!(
+                                "tag '{clean}' appears in both positive and negative prompts for {scope} (consider '-{norm}' subtraction)"
+                            ),
+                            suggestions: vec![format!("-{norm}")],
+                        });
+                    }
+                }
             }
-        }
 
-        let tag_head = clean.split_once(". ").map_or(clean, |(head, _)| head).trim();
-        if let Some((code, suggestions)) = lint_tag_candidate(tag_head) {
-            if seen_keys.insert((code.to_string(), tag_head.to_ascii_lowercase())) {
-                let msg = if suggestions.is_empty() {
-                    format!("unknown Danbooru tag '{tag_head}' in {scope}")
-                } else {
-                    format!(
-                        "tag '{tag_head}' in {scope} is not canonical in Danbooru (did you mean: {}?)",
-                        suggestions.join(", ")
-                    )
-                };
-                warnings.push(PromptLintWarning {
-                    slot_id: slot_id.to_string(),
-                    scope: scope.to_string(),
-                    code: code.to_string(),
-                    tag: tag_head.to_string(),
-                    message: msg,
-                    suggestions,
-                });
+            let tag_head = clean.split_once(". ").map_or(clean, |(head, _)| head).trim();
+            if let Some((code, suggestions)) = lint_tag_candidate(tag_head) {
+                if seen_keys.insert((code.to_string(), tag_head.to_ascii_lowercase())) {
+                    let msg = if suggestions.is_empty() {
+                        format!("unknown Danbooru tag '{tag_head}' in {scope}")
+                    } else {
+                        format!(
+                            "tag '{tag_head}' in {scope} is not canonical in Danbooru (did you mean: {}?)",
+                            suggestions.join(", ")
+                        )
+                    };
+                    warnings.push(PromptLintWarning {
+                        slot_id: slot_id.to_string(),
+                        scope: scope.to_string(),
+                        code: code.to_string(),
+                        tag: tag_head.to_string(),
+                        message: msg,
+                        suggestions,
+                    });
+                }
             }
         }
     }
