@@ -5,12 +5,12 @@ use std::{
     io::{self, BufRead, Write},
 };
 use uibeni_core::{
-    cache::RuntimeConfigCache,
+    cache::{AtelierCache, RuntimeConfigCache},
     config::RuntimeConfig,
     service::{
-        handle_batch, handle_danbooru, handle_env, handle_export, handle_plan_with_runtime,
-        handle_review, BatchRequest, DanbooruRequest, EnvRequest, ExportRequest, PlanRequest,
-        ReviewRequest, WorkerLauncher,
+        dispatch_batch_command, dispatch_danbooru_command, dispatch_env_command,
+        dispatch_plan_command, dispatch_review_command, handle_export, BatchCommand,
+        DanbooruCommand, EnvCommand, ExportRequest, PlanCommand, ReviewCommand, WorkerLauncher,
     },
 };
 
@@ -24,10 +24,10 @@ Uibeni는 평문 에셋 공방(uibeni.yaml, profiles/, workflows/, refs/)으로 
 - 자동 안전망: 유료 Anlas 기본 차단(max_anlas=0), 배치 상한(기본 64), 중복 과금 방지(uncertain 격리), 사용자 최종 잠금(locked)은 코어가 자동으로 보호합니다. 잠기지 않은 슬롯의 생성·가승인(staged)·크롭·리롤·리파인·외부 보정 편입(ingest)은 걱정 없이 자유롭게 시도하세요.
 - 목적별 도구:
   - uibeni_env: NovelAI 계정·Anlas·V5 게이지와 ComfyUI 연결·설치 모델·노드 스키마 확인(status 시 target=\"novelai\"|\"comfyui\"로 미사용 백엔드 프로브 생략 가능)
-  - uibeni_plan: 슬롯 전개·@winner 의존성·예상 Anlas·슬롯 고정 seed 확인(preflight=true로 실존 검증, action=\"list_presets\"로 내장 감정/에치/복장상태 프리셋 조회, action=\"inspect_meta\"로 PNG/stealth_pngcomp 메타데이터 역추출)
-  - uibeni_batch: 생성(enqueue)·2단계 리파인(refine)·큐 제어·uncertain 회수(recover). slot_ids 생략 시 enqueue는 empty 슬롯, refine은 staged 슬롯을 대상으로 하며 slot_seeds > seed > 매니페스트 slot.seed > 랜덤 순으로 시드를 결정합니다. wait_ms 생략 시 백그라운드 워커가 비동기 처리합니다.
+  - uibeni_plan: 슬롯 전개·@winner 의존성·예상 Anlas·슬롯 고정 seed 확인(preflight=true로 바인딩 반영 후 실존 검증·프롬프트 린트, action=\"explain\"으로 생성 전 컴파일된 최종 프롬프트·바인딩·태그 린트 드라이런, action=\"list_presets\"로 내장 프리셋 조회, action=\"inspect_meta\"로 PNG/stealth_pngcomp 메타데이터 역추출)
+  - uibeni_batch: 생성(enqueue)·2단계 리파인(refine)·큐 제어·uncertain 회수(recover). slot_ids 생략 시 enqueue는 empty 슬롯, refine은 staged 슬롯을 대상으로 하며 slot_seeds > seed > 매니페스트 slot.seed > 랜덤 순으로 시드를 결정합니다. auto_stage=true(samples_per_slot=1 전용)로 완료 시 자동 가승인(기존 크롭 유지·locked 보호)이 가능합니다. wait_ms 생략 시 백그라운드 워커가 비동기 처리합니다.
   - uibeni_review: 후보 조회(summary: selected_image_path·latest_candidate_path·last_error 포함)·시트 비교(contact_sheet)·룩북/원본 무손실 복사(lookbook)·배경 위 알파 스테이지 합성(stage_preview: ensemble/grid)·일괄 판정(decide)·외부 보정 연동(prepare_edit/ingest). 여러 슬롯은 메가 시트와 decide 1회 호출로 처리하는 편이 간결합니다.
-  - uibeni_export: 크롭·리사이즈·메타 제거 후 증분 배포 및 로어북 카탈로그 반환(기본은 locked만 배포, 가승인 포함 시 include_staged=true).
+  - uibeni_export: 크롭·리사이즈·메타 제거 후 증분 배포 및 로어북 카탈로그 반환, 공방 루트 uibeni.lock.yaml 자동 기록(기본은 locked만 배포, 가승인 포함 시 include_staged=true).
   - danbooru_tag: 오프라인 Danbooru 태그 검색·검증";
 
 pub fn run_stdio_server() -> io::Result<()> {
@@ -39,6 +39,7 @@ pub fn run_stdio_server() -> io::Result<()> {
 
 pub fn run_stdio_loop<R: BufRead, W: Write>(reader: R, out: &mut W) -> io::Result<()> {
     let mut rt_cache = RuntimeConfigCache::default();
+    let mut atelier_cache = AtelierCache::default();
     for line in reader.lines() {
         let line = line?;
         let trimmed = line.trim();
@@ -65,7 +66,8 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(reader: R, out: &mut W) -> io::Resul
         let method = req.get("method").and_then(Value::as_str).unwrap_or("");
         let params = req.get("params").cloned().unwrap_or_else(|| json!({}));
 
-        let response = handle_rpc_request_with_cache(id, method, &params, &mut rt_cache);
+        let response =
+            handle_rpc_request_with_cache(id, method, &params, &mut rt_cache, &mut atelier_cache);
         writeln!(out, "{response}")?;
         out.flush()?;
     }
@@ -75,7 +77,8 @@ pub fn run_stdio_loop<R: BufRead, W: Write>(reader: R, out: &mut W) -> io::Resul
 #[allow(dead_code)]
 pub fn handle_rpc_request(id: Value, method: &str, params: &Value) -> Value {
     let mut rt_cache = RuntimeConfigCache::default();
-    handle_rpc_request_with_cache(id, method, params, &mut rt_cache)
+    let mut atelier_cache = AtelierCache::default();
+    handle_rpc_request_with_cache(id, method, params, &mut rt_cache, &mut atelier_cache)
 }
 
 fn handle_rpc_request_with_cache(
@@ -83,6 +86,7 @@ fn handle_rpc_request_with_cache(
     method: &str,
     params: &Value,
     rt_cache: &mut RuntimeConfigCache,
+    atelier_cache: &mut AtelierCache,
 ) -> Value {
     match method {
         "initialize" => json!({
@@ -108,7 +112,7 @@ fn handle_rpc_request_with_cache(
             "id": id,
             "result": { "tools": tool_definitions() }
         }),
-        "tools/call" => handle_tool_call(id, params, rt_cache),
+        "tools/call" => handle_tool_call(id, params, rt_cache, atelier_cache),
         _ => json!({
             "jsonrpc": "2.0",
             "id": id,
@@ -128,7 +132,12 @@ fn image_mime_for_path(path: &str) -> &'static str {
     }
 }
 
-fn handle_tool_call(id: Value, params: &Value, rt_cache: &mut RuntimeConfigCache) -> Value {
+fn handle_tool_call(
+    id: Value,
+    params: &Value,
+    rt_cache: &mut RuntimeConfigCache,
+    atelier_cache: &mut AtelierCache,
+) -> Value {
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
     let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
     let action = args.get("action").and_then(Value::as_str);
@@ -147,6 +156,7 @@ fn handle_tool_call(id: Value, params: &Value, rt_cache: &mut RuntimeConfigCache
         args,
         None,
         Some(rt_cache),
+        Some(atelier_cache),
         &WorkerLauncher::SpawnDetached,
     );
     match result {
@@ -204,14 +214,15 @@ pub fn dispatch_tool(
     runtime_override: Option<&RuntimeConfig>,
     launcher: &WorkerLauncher,
 ) -> Result<Value, String> {
-    dispatch_tool_with_cache(name, args, runtime_override, None, launcher)
+    dispatch_tool_with_cache(name, args, runtime_override, None, None, launcher)
 }
 
 fn dispatch_tool_with_cache(
     name: &str,
-    args: Value,
+    mut args: Value,
     runtime_override: Option<&RuntimeConfig>,
     mut rt_cache: Option<&mut RuntimeConfigCache>,
+    atelier_cache: Option<&mut AtelierCache>,
     launcher: &WorkerLauncher,
 ) -> Result<Value, String> {
     let mut load_runtime = || -> Result<RuntimeConfig, String> {
@@ -226,46 +237,42 @@ fn dispatch_tool_with_cache(
 
     match name {
         "uibeni_env" => {
-            let req: EnvRequest = serde_json::from_value(args).map_err(|e| e.to_string())?;
+            let cmd: EnvCommand = serde_json::from_value(args).map_err(|e| e.to_string())?;
             let runtime = load_runtime()?;
-            handle_env(&req, &runtime).map_err(|e| e.to_string())
+            dispatch_env_command(cmd, &runtime).map_err(|e| e.to_string())
         }
         "uibeni_plan" => {
-            let action = args.get("action").and_then(Value::as_str);
-            if action == Some("list_presets") {
-                return Ok(uibeni_core::presets::preset_catalog_json());
+            if let Some(obj) = args.as_object_mut() {
+                obj.entry("action".to_string())
+                    .or_insert_with(|| Value::String("plan".to_string()));
             }
-            if action == Some("inspect_meta") {
-                let image_path = args
-                    .get("image_path")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .ok_or_else(|| "inspect_meta requires non-empty 'image_path'".to_string())?;
-                let report =
-                    uibeni_core::meta::inspect_image_metadata_path(std::path::Path::new(image_path))
-                        .map_err(|e| e.to_string())?;
-                return serde_json::to_value(report).map_err(|e| e.to_string());
-            }
-            let req: PlanRequest = serde_json::from_value(args).map_err(|e| e.to_string())?;
-            let cached_rt = if req.preflight && runtime_override.is_none() {
+            let cmd: PlanCommand = serde_json::from_value(args).map_err(|e| e.to_string())?;
+            let need_rt = matches!(cmd, PlanCommand::Plan { preflight: true, .. });
+            let cached_rt = if need_rt && runtime_override.is_none() {
                 load_runtime().ok()
             } else {
                 None
             };
             let rt_ref = runtime_override.or(cached_rt.as_ref());
-            let plan = handle_plan_with_runtime(&req, rt_ref).map_err(|e| e.to_string())?;
-            serde_json::to_value(plan).map_err(|e| e.to_string())
+            let mut local_cache;
+            let cache_ref = match atelier_cache {
+                Some(c) => c,
+                None => {
+                    local_cache = AtelierCache::default();
+                    &mut local_cache
+                }
+            };
+            dispatch_plan_command(cmd, rt_ref, cache_ref).map_err(|e| e.to_string())
         }
         "uibeni_batch" => {
-            let req: BatchRequest = serde_json::from_value(args).map_err(|e| e.to_string())?;
+            let cmd: BatchCommand = serde_json::from_value(args).map_err(|e| e.to_string())?;
             let runtime = load_runtime()?;
-            handle_batch(&req, &runtime, launcher).map_err(|e| e.to_string())
+            dispatch_batch_command(cmd, &runtime, launcher).map_err(|e| e.to_string())
         }
         "uibeni_review" => {
-            let req: ReviewRequest = serde_json::from_value(args).map_err(|e| e.to_string())?;
+            let cmd: ReviewCommand = serde_json::from_value(args).map_err(|e| e.to_string())?;
             let runtime = load_runtime()?;
-            handle_review(&req, &runtime, launcher).map_err(|e| e.to_string())
+            dispatch_review_command(cmd, &runtime, launcher).map_err(|e| e.to_string())
         }
         "uibeni_export" => {
             let req: ExportRequest = serde_json::from_value(args).map_err(|e| e.to_string())?;
@@ -273,8 +280,8 @@ fn dispatch_tool_with_cache(
             serde_json::to_value(report).map_err(|e| e.to_string())
         }
         "danbooru_tag" => {
-            let req: DanbooruRequest = serde_json::from_value(args).map_err(|e| e.to_string())?;
-            handle_danbooru(&req).map_err(|e| e.to_string())
+            let cmd: DanbooruCommand = serde_json::from_value(args).map_err(|e| e.to_string())?;
+            dispatch_danbooru_command(cmd).map_err(|e| e.to_string())
         }
         _ => Err(format!("unknown tool: {name}")),
     }
@@ -310,20 +317,22 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "uibeni_plan",
-            "description": "공방의 목표 슬롯 구성, @winner 의존성, 선별 현황, 예상 유료 Anlas를 확인하거나(기본 plan), 내장 감정·에치(spicy)·복장상태·프레이밍 프리셋 목록(list_presets), PNG/stealth_pngcomp 메타데이터 역추출(inspect_meta)을 수행합니다.",
+            "description": "공방의 목표 슬롯 구성, @winner 의존성, 선별 현황, 예상 유료 Anlas를 확인하거나(기본 plan), 생성 전 최종 컴파일된 프롬프트·바인딩·태그 린트를 드라이런 확인(explain), 내장 감정·에치(spicy)·복장상태·프레이밍 프리셋 목록(list_presets), PNG/stealth_pngcomp 메타데이터 역추출(inspect_meta)을 수행합니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["plan", "list_presets", "inspect_meta"],
-                        "description": "plan(기본): 공방 슬롯·예상 비용 점검, list_presets: 내장 바리에이션 프리셋 조회, inspect_meta: PNG/EXIF/NovelAI stealth_pngcomp 메타데이터 역추출"
+                        "enum": ["plan", "explain", "list_presets", "inspect_meta"],
+                        "description": "plan(기본): 공방 슬롯·예상 비용 점검, explain: 생성 전 슬롯별 컴파일된 최종 프롬프트·바인딩·Danbooru/충돌 린트 드라이런, list_presets: 내장 바리에이션 프리셋 조회, inspect_meta: PNG/EXIF/NovelAI stealth_pngcomp 메타데이터 역추출"
                     },
                     "workspace_dir": { "type": "string", "description": "에셋 공방 폴더 절대 경로 (action=list_presets|inspect_meta 시 생략 가능)" },
                     "image_path": { "type": "string", "description": "action=inspect_meta 전용: 메타데이터를 검사할 PNG/WebP/JPEG 이미지 경로" },
                     "profile": { "type": "string", "description": "선택적 렌더 프로필 상대 경로 오버라이드" },
+                    "slot_ids": { "type": "array", "items": { "type": "string" }, "description": "action=explain 전용: 특정 슬롯 ID 목록만 컴파일 검사" },
                     "slot_filter": { "type": "string", "description": "선택적 슬롯 ID 부분 문자열 필터" },
-                    "preflight": { "type": "boolean", "description": "true 시 정적 @image 파일과 ComfyUI 설치 노드·체크포인트·LoRA·VAE 실존 여부를 사전 점검" }
+                    "preflight": { "type": "boolean", "description": "action=plan 전용: true 시 정적 @image 파일, 바인딩 반영 후 ComfyUI 노드·모델 실존 여부, 프롬프트 린트를 사전 점검" },
+                    "lint_tags": { "type": "boolean", "description": "action=explain 전용: 오프라인 Danbooru 태그 포맷·오타 및 긍정/부정 충돌 검사 실행 여부 (기본 true)" }
                 }
             }
         }),
@@ -367,6 +376,10 @@ pub fn tool_definitions() -> Value {
                             "strength": { "type": "number", "description": "NovelAI img2img strength (0.01..0.99)" }
                         },
                         "description": "선택적 샘플링 파라미터 오버라이드"
+                    },
+                    "auto_stage": {
+                        "type": "boolean",
+                        "description": "enqueue·refine 전용(samples_per_slot=1 필수): 완료 시 단일 결과를 자동 가승인(기존 크롭 보존, locked 슬롯은 보호)"
                     }
                 },
                 "required": ["workspace_dir", "action"]
@@ -388,8 +401,8 @@ pub fn tool_definitions() -> Value {
                     "slot_ids": { "type": "array", "items": { "type": "string" }, "description": "summary·contact_sheet·lookbook·stage_preview·prepare_edit 대상 슬롯 목록" },
                     "slot_filter": { "type": "string", "description": "summary·contact_sheet·lookbook 대상 슬롯 부분 문자열 필터" },
                     "max_slots_per_sheet": { "type": "integer", "minimum": 1, "maximum": 16, "description": "메가 시트 1장당 최대 슬롯 행 수 (기본 8)" },
-                    "candidate_id": { "type": "string", "description": "후보 ID 또는 시트 배지(#1, #2...)" },
-                    "candidate_ids": { "type": "array", "items": { "type": "string" }, "description": "reject 전용: 폐기할 후보 ID 또는 #배지 목록" },
+                    "candidate_id": { "type": "string", "description": "후보 ID 또는 시트 배지(#1, #2...; unreject는 X1/#X1/#n 지원)" },
+                    "candidate_ids": { "type": "array", "items": { "type": "string" }, "description": "reject·unreject 전용: 폐기하거나 복원할 후보 ID 또는 배지 목록" },
                     "include_rejected": { "type": "boolean", "description": "summary·contact_sheet에 폐기된 후보 포함 여부 (기본 false)" },
                     "samples_per_slot": { "type": "integer", "minimum": 1, "description": "reroll·decide(reroll_slots) 시 슬롯당 재생성 샘플 수 (기본 1)" },
                     "max_anlas": { "type": "integer", "minimum": 0, "description": "reroll·decide(reroll_slots) 시 최대 유료 Anlas 상한 (기본 0)" },
@@ -571,7 +584,8 @@ pub fn tool_definitions() -> Value {
                     "dry_run": { "type": "boolean", "description": "true 시 파일을 쓰지 않고 배포 대상과 카탈로그만 미리 확인" },
                     "slot_ids": { "type": "array", "items": { "type": "string" }, "description": "일부 슬롯만 선택 배포할 때 지정" },
                     "force": { "type": "boolean", "description": "true 시 증분 캐시를 무시하고 전체 재인코딩" },
-                    "prune_orphans": { "type": "boolean", "description": "true 시 매니페스트에서 제거된 이전 배포 고아 파일 정리" }
+                    "prune_orphans": { "type": "boolean", "description": "true 시 매니페스트에서 제거된 이전 배포 고아 파일 정리" },
+                    "write_lockfile": { "type": "boolean", "description": "공방 루트 uibeni.lock.yaml에 배포된 후보 시드·크롭·레시피 자동 기록 여부 (기본 true, dry_run=true 시 미기록)" }
                 },
                 "required": ["workspace_dir"]
             }
@@ -736,7 +750,7 @@ mod tests {
         let plan_text = lines[2]["result"]["content"][0]["text"].as_str().unwrap();
         let plan_val: Value = serde_json::from_str(plan_text).unwrap();
         assert_eq!(plan_val["total_slots"], json!(9));
-        assert_eq!(plan_val["estimated_anlas_total"], json!(30));
+        assert_eq!(plan_val["estimated_anlas_total"], json!(0));
 
         assert_eq!(lines[3]["result"]["isError"], json!(false));
         let tag_text = lines[3]["result"]["content"][0]["text"].as_str().unwrap();
@@ -798,5 +812,83 @@ mod tests {
         assert_eq!(content[1]["type"], json!("image"));
         assert_eq!(content[1]["mimeType"], json!("image/png"));
         assert!(!content[1]["data"].as_str().unwrap().is_empty());
+
+        let extra_reqs = [
+            json!({
+                "jsonrpc": "2.0",
+                "id": 9,
+                "method": "tools/call",
+                "params": {
+                    "name": "uibeni_plan",
+                    "arguments": {
+                        "action": "explain",
+                        "workspace_dir": dir.path().to_string_lossy(),
+                        "slot_ids": ["Char_Home_Default"]
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "uibeni_batch",
+                    "arguments": {
+                        "workspace_dir": dir.path().to_string_lossy(),
+                        "action": "enqueue",
+                        "slot_id": "Char_Home_Default"
+                    }
+                }
+            }),
+            json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "uibeni_review",
+                    "arguments": {
+                        "workspace_dir": dir.path().to_string_lossy(),
+                        "action": "summary",
+                        "picks": { "Char_Home_Default": "#1" }
+                    }
+                }
+            }),
+        ];
+        let extra_in = extra_reqs
+            .iter()
+            .map(|r| r.to_string())
+            .collect::<Vec<_>>()
+            .join("\n");
+        let mut extra_out = Vec::new();
+        run_stdio_loop(Cursor::new(extra_in.as_bytes()), &mut extra_out).unwrap();
+        let extra_lines: Vec<Value> = String::from_utf8(extra_out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(extra_lines.len(), 3);
+
+        assert_eq!(extra_lines[0]["result"]["isError"], json!(false));
+        let explain_val: Value =
+            serde_json::from_str(extra_lines[0]["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(explain_val["total_slots"], json!(1));
+        assert_eq!(explain_val["lint_warning_count"], json!(0));
+        assert_eq!(
+            explain_val["slots"][0]["compiled"]["backend"],
+            json!("novelai")
+        );
+
+        assert_eq!(extra_lines[1]["result"]["isError"], json!(true));
+        assert!(extra_lines[1]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("unknown field"));
+
+        assert_eq!(extra_lines[2]["result"]["isError"], json!(true));
+        assert!(extra_lines[2]["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("unknown field"));
     }
 }

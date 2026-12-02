@@ -17,6 +17,7 @@ use uibeni_core::{
     cache::AtelierCache,
     imgops::ensure_thumbnails_batch,
     live_stream::subscribe_sse_stream,
+    paths::path_to_clean_string,
     rpc::{dispatch_rpc, RpcRequest},
     service::{handle_studio_snapshot_cached, studio_db_fingerprint, studio_db_rev},
     store::{AtelierStore, UIBENI_RUNTIME_DIR},
@@ -109,30 +110,15 @@ fn canonical_or_raw(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
-fn strip_win_verbatim(raw: String) -> String {
-    if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
-        format!(r"\\{unc}")
-    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
-        rest.to_string()
-    } else {
-        raw
-    }
-}
-
 fn clean_display_root(root_canon: &Path) -> String {
-    strip_win_verbatim(root_canon.to_string_lossy().to_string())
+    uibeni_core::paths::path_to_clean_string(root_canon)
 }
 
 fn normalize_path_for_prefix(path: &Path) -> String {
     let raw = path.to_string_lossy().replace('\\', "/");
-    let stripped = if let Some(unc) = raw.strip_prefix("//?/UNC/") {
-        format!("//{unc}")
-    } else if let Some(rest) = raw.strip_prefix("//?/") {
-        rest.to_string()
-    } else {
-        raw
-    };
-    stripped.trim_end_matches('/').to_string()
+    uibeni_core::paths::strip_win_verbatim(raw)
+        .trim_end_matches('/')
+        .to_string()
 }
 
 pub(crate) fn normalize_watched_rel(root_canon: &Path, path: &Path) -> Option<String> {
@@ -583,7 +569,7 @@ fn spawn_missing_thumbnails(
             .map(|(sha, path)| {
                 json!({
                     "sha256": sha,
-                    "thumbPath": strip_win_verbatim(path.to_string_lossy().to_string()),
+                    "thumbPath": path_to_clean_string(&path),
                 })
             })
             .collect();

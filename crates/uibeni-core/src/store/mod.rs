@@ -1,0 +1,1449 @@
+mod curation;
+mod jobs;
+mod lease;
+
+use crate::{
+    error::{Result, UibeniError},
+    manifest::SelectionState,
+};
+use rusqlite::{params, Connection, OpenFlags, OptionalExtension, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs,
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+pub const UIBENI_RUNTIME_DIR: &str = ".uibeni";
+pub const QUEUE_DB_FILENAME: &str = "queue.db";
+pub const DEFAULT_LEASE_TTL_MS: i64 = 15_000;
+pub const SCHEMA_VERSION: i32 = 4;
+
+pub(super) const JOB_SELECT_COLS: &str = "id, batch_id, slot_id, profile_path, backend, sample_index, seed,
+    status, depends_on_json, estimated_anlas, remote_job_id, candidate_id,
+    error_code, error_message, diagnostic_json, created_at, updated_at,
+    batch_size, stage, parent_candidate_id, params_override_json, auto_stage";
+
+pub(super) const CANDIDATE_SELECT_COLS: &str = "id, slot_id, job_id, backend, profile_path, file_rel_path,
+    sha256, width, height, seed, rejected, meta_json, created_at,
+    dhash, sharpness, stage, parent_candidate_id, generation_hop, recipe_json";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
+pub enum JobStatus {
+    Queued,
+    WaitingAnchor,
+    Submitting,
+    Running,
+    Completed,
+    Failed,
+    Cancelled,
+    Uncertain,
+}
+
+impl JobStatus {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Queued => "queued",
+            Self::WaitingAnchor => "waiting_anchor",
+            Self::Submitting => "submitting",
+            Self::Running => "running",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+            Self::Cancelled => "cancelled",
+            Self::Uncertain => "uncertain",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw {
+            "queued" => Ok(Self::Queued),
+            "waiting_anchor" => Ok(Self::WaitingAnchor),
+            "submitting" => Ok(Self::Submitting),
+            "running" => Ok(Self::Running),
+            "completed" => Ok(Self::Completed),
+            "failed" => Ok(Self::Failed),
+            "cancelled" => Ok(Self::Cancelled),
+            "uncertain" => Ok(Self::Uncertain),
+            other => Err(UibeniError::Database(format!("unknown job status '{other}'"))),
+        }
+    }
+
+    pub fn is_terminal_or_parked(&self) -> bool {
+        matches!(
+            self,
+            Self::Completed
+                | Self::Failed
+                | Self::Cancelled
+                | Self::Uncertain
+                | Self::WaitingAnchor
+        )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
+pub struct CropRect {
+    pub x: f64,
+    pub y: f64,
+    pub w: f64,
+    pub h: f64,
+}
+
+impl CropRect {
+    pub fn validate(&self) -> Result<()> {
+        let finite = self.x.is_finite()
+            && self.y.is_finite()
+            && self.w.is_finite()
+            && self.h.is_finite();
+        if !finite
+            || self.x < 0.0
+            || self.y < 0.0
+            || self.w <= 0.0
+            || self.h <= 0.0
+            || self.x + self.w > 1.0001
+            || self.y + self.h > 1.0001
+        {
+            return Err(UibeniError::Export(format!(
+                "invalid normalized crop rect: {:?}",
+                self
+            )));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
+pub struct JobParamsOverride {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scale: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cfg: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub denoise: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub strength: Option<f64>,
+}
+
+impl JobParamsOverride {
+    pub fn is_empty(&self) -> bool {
+        self.scale.is_none()
+            && self.cfg.is_none()
+            && self.denoise.is_none()
+            && self.strength.is_none()
+    }
+
+    pub fn validate(&self) -> Result<()> {
+        if let Some(v) = self.scale {
+            if !v.is_finite() || !(0.0..=10.0).contains(&v) {
+                return Err(UibeniError::Manifest(format!(
+                    "params_override.scale must be 0.0..=10.0, got {v}"
+                )));
+            }
+        }
+        if let Some(v) = self.cfg {
+            if !v.is_finite() || !(0.0..=30.0).contains(&v) {
+                return Err(UibeniError::Manifest(format!(
+                    "params_override.cfg must be 0.0..=30.0, got {v}"
+                )));
+            }
+        }
+        if let Some(v) = self.denoise {
+            if !v.is_finite() || !(0.01..=1.0).contains(&v) {
+                return Err(UibeniError::Manifest(format!(
+                    "params_override.denoise must be 0.01..=1.0, got {v}"
+                )));
+            }
+        }
+        if let Some(v) = self.strength {
+            if !v.is_finite() || !(0.01..=0.99).contains(&v) {
+                return Err(UibeniError::Manifest(format!(
+                    "params_override.strength must be 0.01..=0.99, got {v}"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
+fn default_job_batch_size() -> u32 {
+    1
+}
+
+fn default_job_stage() -> String {
+    "final".to_string()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
+pub struct JobRecord {
+    pub id: String,
+    pub batch_id: String,
+    pub slot_id: String,
+    pub profile_path: String,
+    pub backend: String,
+    pub sample_index: u32,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub seed: u64,
+    pub status: JobStatus,
+    pub depends_on: Vec<String>,
+    pub estimated_anlas: u32,
+    #[serde(default = "default_job_batch_size")]
+    pub batch_size: u32,
+    #[serde(default = "default_job_stage")]
+    pub stage: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_candidate_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params_override: Option<JobParamsOverride>,
+    #[serde(default)]
+    pub auto_stage: bool,
+    pub remote_job_id: Option<String>,
+    pub candidate_id: Option<String>,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    #[cfg_attr(test, ts(type = "unknown | null"))]
+    pub diagnostic: Option<Value>,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub created_at: i64,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone)]
+pub struct NewJobInput {
+    pub id: String,
+    pub batch_id: String,
+    pub slot_id: String,
+    pub profile_path: String,
+    pub backend: String,
+    pub sample_index: u32,
+    pub seed: u64,
+    pub depends_on: Vec<String>,
+    pub estimated_anlas: u32,
+    pub batch_size: u32,
+    pub stage: String,
+    pub parent_candidate_id: Option<String>,
+    pub params_override: Option<JobParamsOverride>,
+    pub auto_stage: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CandidateRecord {
+    pub id: String,
+    pub slot_id: String,
+    pub job_id: Option<String>,
+    pub backend: String,
+    pub profile_path: String,
+    pub file_rel_path: String,
+    pub sha256: String,
+    pub width: u32,
+    pub height: u32,
+    pub seed: u64,
+    pub rejected: bool,
+    pub meta: Value,
+    pub created_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dhash: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sharpness: Option<f32>,
+    #[serde(default = "default_job_stage")]
+    pub stage: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_candidate_id: Option<String>,
+    #[serde(default)]
+    pub generation_hop: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelectionRecord {
+    pub slot_id: String,
+    pub state: SelectionState,
+    pub crop: Option<CropRect>,
+    pub updated_by: String,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
+pub struct WorkerLeaseInfo {
+    pub worker_id: String,
+    pub pid: u32,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub started_at: i64,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub heartbeat_at: i64,
+    #[cfg_attr(test, ts(type = "number"))]
+    pub expires_at: i64,
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event_port: Option<u16>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkerStreamEndpoint {
+    pub worker_id: String,
+    pub port: u16,
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
+pub struct QueueCounts {
+    pub queued: usize,
+    pub waiting_anchor: usize,
+    pub submitting: usize,
+    pub running: usize,
+    pub completed: usize,
+    pub failed: usize,
+    pub cancelled: usize,
+    pub uncertain: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SlotLastError {
+    pub job_id: String,
+    pub status: JobStatus,
+    pub error_code: Option<String>,
+    pub error_message: Option<String>,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExportLedgerEntry {
+    pub output_rel_path: String,
+    pub slot_id: String,
+    pub candidate_id: String,
+    pub input_hash: String,
+    pub format: String,
+    pub width: u32,
+    pub height: u32,
+    pub bytes: usize,
+    pub updated_at: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UploadCacheRecord {
+    pub name: String,
+    pub subfolder: String,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ReviewDecisionTxInput {
+    pub rejects: BTreeMap<String, Vec<String>>,
+    pub picks: BTreeMap<String, String>,
+    pub crops: BTreeMap<String, CropRect>,
+    pub reroll_slots: Vec<String>,
+    pub reroll_jobs: Vec<NewJobInput>,
+    pub by_agent: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct ReviewDecisionTxOutput {
+    pub rejected_count: usize,
+    pub staged_count: usize,
+    pub cropped_count: usize,
+    pub promoted_waiting_jobs: usize,
+    pub selections: BTreeMap<String, SelectionRecord>,
+    pub reroll_inserted: Vec<JobRecord>,
+}
+
+pub struct AtelierStore {
+    pub(super) workspace_dir: PathBuf,
+    pub(super) conn: Connection,
+}
+
+pub struct StudioSnapshotBundle {
+    pub studio_rev: i64,
+    pub selections: BTreeMap<String, SelectionRecord>,
+    pub active_and_uncertain: Vec<JobRecord>,
+    pub recent_jobs: Vec<JobRecord>,
+    pub queue_counts: QueueCounts,
+    pub paused: bool,
+    pub lease: Option<WorkerLeaseInfo>,
+    pub all_candidates: BTreeMap<String, Vec<CandidateRecord>>,
+    pub rejected_counts: BTreeMap<String, usize>,
+}
+
+pub fn now_epoch_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+pub fn runtime_dir(workspace_dir: &Path) -> PathBuf {
+    workspace_dir.join(UIBENI_RUNTIME_DIR)
+}
+
+pub fn queue_db_path(workspace_dir: &Path) -> PathBuf {
+    runtime_dir(workspace_dir).join(QUEUE_DB_FILENAME)
+}
+
+impl AtelierStore {
+    pub fn open(workspace_dir: &Path) -> Result<Self> {
+        let rt = runtime_dir(workspace_dir);
+        let cands_dir = rt.join("candidates");
+        let sheets_dir = rt.join("sheets");
+        let thumbs_dir = rt.join("thumbs");
+        if !cands_dir.is_dir() {
+            fs::create_dir_all(&cands_dir)?;
+        }
+        if !sheets_dir.is_dir() {
+            fs::create_dir_all(&sheets_dir)?;
+        }
+        if !thumbs_dir.is_dir() {
+            fs::create_dir_all(&thumbs_dir)?;
+        }
+
+        let db_path = queue_db_path(workspace_dir);
+        let conn = Connection::open(&db_path)?;
+        configure_rw_connection(&conn)?;
+        ensure_schema_current(&conn)?;
+
+        Ok(Self {
+            workspace_dir: workspace_dir.to_path_buf(),
+            conn,
+        })
+    }
+
+    pub fn open_if_exists(workspace_dir: &Path) -> Result<Option<Self>> {
+        let db_path = queue_db_path(workspace_dir);
+        if !db_path.is_file() {
+            return Ok(None);
+        }
+        let conn = Connection::open(&db_path)?;
+        configure_rw_connection(&conn)?;
+        ensure_schema_current(&conn)?;
+        Ok(Some(Self {
+            workspace_dir: workspace_dir.to_path_buf(),
+            conn,
+        }))
+    }
+
+    pub fn open_read_only(workspace_dir: &Path) -> Result<Option<Self>> {
+        let db_path = queue_db_path(workspace_dir);
+        if !db_path.is_file() {
+            return Ok(None);
+        }
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&db_path, flags)?;
+        configure_ro_connection(&conn)?;
+        let ver = read_user_version(&conn)?;
+        if ver < SCHEMA_VERSION {
+            drop(conn);
+            let _ = Self::open_if_exists(workspace_dir)?;
+            let upgraded = Connection::open_with_flags(&db_path, flags)?;
+            configure_ro_connection(&upgraded)?;
+            return Ok(Some(Self {
+                workspace_dir: workspace_dir.to_path_buf(),
+                conn: upgraded,
+            }));
+        }
+        Ok(Some(Self {
+            workspace_dir: workspace_dir.to_path_buf(),
+            conn,
+        }))
+    }
+
+    pub fn open_existing_lightweight(workspace_dir: &Path) -> Result<Option<Self>> {
+        Self::open_if_exists(workspace_dir)
+    }
+
+    pub fn workspace_dir(&self) -> &Path {
+        &self.workspace_dir
+    }
+
+    pub fn runtime_dir(&self) -> PathBuf {
+        runtime_dir(&self.workspace_dir)
+    }
+
+    pub fn studio_rev(&self) -> Result<i64> {
+        let rev: i64 = self.conn.query_row(
+            "SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM schema_meta WHERE key = 'studio_rev'), 0)",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(rev)
+    }
+
+    pub fn is_paused(&self) -> Result<bool> {
+        let val: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key = 'queue_paused'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        Ok(val.as_deref() == Some("1"))
+    }
+
+    pub fn set_paused(&mut self, paused: bool) -> Result<()> {
+        let val = if paused { "1" } else { "0" };
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute(
+            "INSERT INTO schema_meta (key, value) VALUES ('queue_paused', ?1)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![val],
+        )?;
+        bump_studio_rev_in_tx(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn studio_db_fingerprint(&self) -> Result<String> {
+        let now = now_epoch_ms();
+        let (rev, paused, lease_sig): (i64, String, String) = self.conn.query_row(
+            "SELECT
+                COALESCE((SELECT CAST(value AS INTEGER) FROM schema_meta WHERE key = 'studio_rev'), 0),
+                COALESCE((SELECT value FROM schema_meta WHERE key = 'queue_paused'), '0'),
+                COALESCE((SELECT worker_id || ':' || CASE WHEN expires_at > ?1 THEN '1' ELSE '0' END || ':' || COALESCE(event_port, 0) FROM worker_lease WHERE id = 1), 'none')",
+            params![now],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        Ok(format!("r:{rev}|p:{paused}|l:{lease_sig}"))
+    }
+
+    pub fn read_snapshot_bundle(&self) -> Result<StudioSnapshotBundle> {
+        self.conn.execute_batch("BEGIN DEFERRED")?;
+        struct ReadTxGuard<'a>(&'a Connection);
+        impl Drop for ReadTxGuard<'_> {
+            fn drop(&mut self) {
+                let _ = self.0.execute_batch("ROLLBACK");
+            }
+        }
+        let _guard = ReadTxGuard(&self.conn);
+        Ok(StudioSnapshotBundle {
+            studio_rev: self.studio_rev()?,
+            selections: self.list_selections()?,
+            active_and_uncertain: self.list_active_and_uncertain_jobs()?,
+            recent_jobs: self.list_recent_jobs(30)?,
+            queue_counts: self.queue_counts(None)?,
+            paused: self.is_paused()?,
+            lease: self.read_lease()?,
+            all_candidates: self.list_all_candidates(false)?,
+            rejected_counts: self.rejected_counts_by_slot()?,
+        })
+    }
+}
+
+fn configure_rw_connection(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA journal_mode = WAL;
+         PRAGMA synchronous = NORMAL;
+         PRAGMA foreign_keys = ON;",
+    )?;
+    Ok(())
+}
+
+fn configure_ro_connection(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "PRAGMA busy_timeout = 5000;
+         PRAGMA query_only = ON;",
+    )?;
+    Ok(())
+}
+
+fn read_user_version(conn: &Connection) -> Result<i32> {
+    let ver: i32 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+    Ok(ver)
+}
+
+fn ensure_schema_current(conn: &Connection) -> Result<()> {
+    if read_user_version(conn)? >= SCHEMA_VERSION {
+        return Ok(());
+    }
+    init_and_migrate_schema(conn)
+}
+
+fn init_and_migrate_schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "BEGIN IMMEDIATE;
+         CREATE TABLE IF NOT EXISTS schema_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+         );
+         INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('schema_version', '4');
+         INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('queue_paused', '0');
+         INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('studio_rev', '1');
+
+         CREATE TABLE IF NOT EXISTS jobs (
+            id TEXT PRIMARY KEY,
+            batch_id TEXT NOT NULL,
+            slot_id TEXT NOT NULL,
+            profile_path TEXT NOT NULL,
+            backend TEXT NOT NULL,
+            sample_index INTEGER NOT NULL,
+            seed INTEGER NOT NULL,
+            status TEXT NOT NULL,
+            depends_on_json TEXT NOT NULL DEFAULT '[]',
+            estimated_anlas INTEGER NOT NULL DEFAULT 0,
+            remote_job_id TEXT,
+            candidate_id TEXT,
+            error_code TEXT,
+            error_message TEXT,
+            diagnostic_json TEXT,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            batch_size INTEGER NOT NULL DEFAULT 1,
+            stage TEXT NOT NULL DEFAULT 'final',
+            parent_candidate_id TEXT,
+            params_override_json TEXT,
+            auto_stage INTEGER NOT NULL DEFAULT 0
+         );
+
+         CREATE TABLE IF NOT EXISTS candidates (
+            id TEXT PRIMARY KEY,
+            slot_id TEXT NOT NULL,
+            job_id TEXT,
+            backend TEXT NOT NULL,
+            profile_path TEXT NOT NULL,
+            file_rel_path TEXT NOT NULL,
+            sha256 TEXT NOT NULL,
+            width INTEGER NOT NULL,
+            height INTEGER NOT NULL,
+            seed INTEGER NOT NULL,
+            rejected INTEGER NOT NULL DEFAULT 0,
+            meta_json TEXT NOT NULL DEFAULT '{}',
+            created_at INTEGER NOT NULL,
+            dhash INTEGER,
+            sharpness REAL,
+            stage TEXT NOT NULL DEFAULT 'final',
+            parent_candidate_id TEXT,
+            generation_hop INTEGER NOT NULL DEFAULT 0,
+            recipe_json TEXT
+         );
+
+         CREATE TABLE IF NOT EXISTS selections (
+            slot_id TEXT PRIMARY KEY,
+            state TEXT NOT NULL,
+            candidate_id TEXT REFERENCES candidates(id),
+            crop_json TEXT,
+            updated_by TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS worker_lease (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            worker_id TEXT NOT NULL,
+            pid INTEGER NOT NULL,
+            started_at INTEGER NOT NULL,
+            heartbeat_at INTEGER NOT NULL,
+            expires_at INTEGER NOT NULL,
+            event_port INTEGER,
+            event_token TEXT
+         );
+
+         CREATE TABLE IF NOT EXISTS export_ledger (
+            output_rel_path TEXT PRIMARY KEY,
+            slot_id TEXT NOT NULL,
+            candidate_id TEXT NOT NULL,
+            input_hash TEXT NOT NULL,
+            format TEXT NOT NULL,
+            width INTEGER NOT NULL,
+            height INTEGER NOT NULL,
+            bytes INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL
+         );
+
+         CREATE TABLE IF NOT EXISTS upload_cache (
+            cache_key TEXT PRIMARY KEY,
+            name TEXT NOT NULL,
+            subfolder TEXT NOT NULL,
+            updated_at INTEGER NOT NULL
+         );",
+    )?;
+
+    let migrate_res = (|| -> Result<()> {
+        ensure_table_columns(
+            conn,
+            "jobs",
+            &[
+                ("batch_size", "INTEGER NOT NULL DEFAULT 1"),
+                ("stage", "TEXT NOT NULL DEFAULT 'final'"),
+                ("parent_candidate_id", "TEXT"),
+                ("params_override_json", "TEXT"),
+                ("auto_stage", "INTEGER NOT NULL DEFAULT 0"),
+            ],
+        )?;
+        ensure_table_columns(
+            conn,
+            "candidates",
+            &[
+                ("dhash", "INTEGER"),
+                ("sharpness", "REAL"),
+                ("stage", "TEXT NOT NULL DEFAULT 'final'"),
+                ("parent_candidate_id", "TEXT"),
+                ("generation_hop", "INTEGER NOT NULL DEFAULT 0"),
+                ("recipe_json", "TEXT"),
+            ],
+        )?;
+        ensure_table_columns(
+            conn,
+            "worker_lease",
+            &[("event_port", "INTEGER"), ("event_token", "TEXT")],
+        )?;
+
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs (status, created_at);
+             CREATE INDEX IF NOT EXISTS idx_jobs_status_backend_created ON jobs (status, backend, created_at);
+             CREATE INDEX IF NOT EXISTS idx_jobs_batch ON jobs (batch_id, created_at);
+             CREATE INDEX IF NOT EXISTS idx_jobs_slot ON jobs (slot_id, created_at);
+             CREATE INDEX IF NOT EXISTS idx_jobs_updated ON jobs (updated_at DESC);
+             CREATE INDEX IF NOT EXISTS idx_candidates_slot ON candidates (slot_id, created_at);
+             CREATE INDEX IF NOT EXISTS idx_candidates_slot_rejected ON candidates (slot_id, rejected, created_at);
+             CREATE INDEX IF NOT EXISTS idx_candidates_sha256 ON candidates (sha256);
+             CREATE INDEX IF NOT EXISTS idx_candidates_job ON candidates (job_id);
+             INSERT INTO schema_meta (key, value) VALUES ('schema_version', '4')
+               ON CONFLICT(key) DO UPDATE SET value = '4';
+             PRAGMA user_version = 4;",
+        )?;
+        Ok(())
+    })();
+
+    match migrate_res {
+        Ok(()) => {
+            conn.execute_batch("COMMIT;")?;
+            Ok(())
+        }
+        Err(err) => {
+            let _ = conn.execute_batch("ROLLBACK;");
+            Err(err)
+        }
+    }
+}
+
+fn ensure_table_columns(conn: &Connection, table: &str, columns: &[(&str, &str)]) -> Result<()> {
+    let mut existing = BTreeSet::new();
+    {
+        let pragma_sql = format!("PRAGMA table_info({table})");
+        let mut stmt = conn.prepare(&pragma_sql)?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for row in rows {
+            existing.insert(row?);
+        }
+    }
+    for (col_name, col_def) in columns {
+        if !existing.contains(*col_name) {
+            let alter = format!("ALTER TABLE {table} ADD COLUMN {col_name} {col_def}");
+            conn.execute(&alter, [])?;
+        }
+    }
+    Ok(())
+}
+
+pub(super) fn bump_studio_rev_in_tx(tx: &rusqlite::Transaction<'_>) -> Result<i64> {
+    let current: i64 = tx.query_row(
+        "SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM schema_meta WHERE key = 'studio_rev'), 0)",
+        [],
+        |row| row.get(0),
+    )?;
+    let next = current.saturating_add(1);
+    tx.execute(
+        "INSERT INTO schema_meta (key, value) VALUES ('studio_rev', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        params![next.to_string()],
+    )?;
+    Ok(next)
+}
+
+pub(super) fn insert_candidate_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    candidate: &CandidateRecord,
+) -> Result<()> {
+    let meta_json = serde_json::to_string(&candidate.meta)?;
+    let recipe_json = candidate.recipe.as_ref().map(serde_json::to_string).transpose()?;
+    let stage = if candidate.stage.trim().is_empty() {
+        "final"
+    } else {
+        candidate.stage.as_str()
+    };
+    tx.execute(
+        "INSERT INTO candidates (
+            id, slot_id, job_id, backend, profile_path, file_rel_path,
+            sha256, width, height, seed, rejected, meta_json, created_at,
+            dhash, sharpness, stage, parent_candidate_id, generation_hop, recipe_json
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)",
+        params![
+            candidate.id,
+            candidate.slot_id,
+            candidate.job_id,
+            candidate.backend,
+            candidate.profile_path,
+            candidate.file_rel_path,
+            candidate.sha256,
+            candidate.width as i64,
+            candidate.height as i64,
+            candidate.seed as i64,
+            if candidate.rejected { 1 } else { 0 },
+            meta_json,
+            candidate.created_at,
+            candidate.dhash.map(|v| v as i64),
+            candidate.sharpness.map(f64::from),
+            stage,
+            candidate.parent_candidate_id,
+            candidate.generation_hop as i64,
+            recipe_json,
+        ],
+    )?;
+    Ok(())
+}
+
+pub(super) fn get_selection_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    slot_id: &str,
+) -> Result<SelectionRecord> {
+    let row = tx
+        .query_row(
+            "SELECT slot_id, state, candidate_id, crop_json, updated_by, updated_at
+             FROM selections WHERE slot_id = ?1",
+            params![slot_id],
+            row_to_selection,
+        )
+        .optional()?;
+    Ok(row.unwrap_or(SelectionRecord {
+        slot_id: slot_id.to_string(),
+        state: SelectionState::Empty,
+        crop: None,
+        updated_by: "system".to_string(),
+        updated_at: 0,
+    }))
+}
+
+pub(super) fn get_candidate_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    candidate_id: &str,
+) -> Result<Option<CandidateRecord>> {
+    let sql = format!("SELECT {CANDIDATE_SELECT_COLS} FROM candidates WHERE id = ?1");
+    let rec = tx
+        .query_row(&sql, params![candidate_id], row_to_candidate)
+        .optional()?;
+    Ok(rec)
+}
+
+pub(super) fn list_active_candidates_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    slot_id: &str,
+) -> Result<Vec<CandidateRecord>> {
+    let sql = format!(
+        "SELECT {CANDIDATE_SELECT_COLS}
+         FROM candidates
+         WHERE slot_id = ?1 AND rejected = 0
+         ORDER BY created_at ASC, id ASC"
+    );
+    let mut stmt = tx.prepare(&sql)?;
+    let rows = stmt.query_map(params![slot_id], row_to_candidate)?;
+    let mut out = Vec::new();
+    for row in rows {
+        out.push(row?);
+    }
+    Ok(out)
+}
+
+pub(super) fn resolve_badge_from_active(active: &[CandidateRecord], raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if let Some(num_str) = trimmed.strip_prefix('#') {
+        if let Ok(idx) = num_str.parse::<usize>() {
+            if idx >= 1 {
+                if let Some(found) = active.get(idx - 1) {
+                    return Ok(found.id.clone());
+                }
+            }
+            return Err(UibeniError::NotFound(format!(
+                "candidate badge '{trimmed}' out of range (active candidates: {})",
+                active.len()
+            )));
+        }
+    }
+    Ok(trimmed.to_string())
+}
+
+pub(super) fn load_selected_slot_set(tx: &rusqlite::Transaction<'_>) -> Result<BTreeSet<String>> {
+    let mut stmt = tx.prepare(
+        "SELECT slot_id FROM selections WHERE state IN ('staged', 'locked') AND candidate_id IS NOT NULL",
+    )?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    let mut set = BTreeSet::new();
+    for row in rows {
+        set.insert(row?);
+    }
+    Ok(set)
+}
+
+pub(super) fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRecord> {
+    let status_raw: String = row.get(7)?;
+    let status = JobStatus::parse(&status_raw).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(err))
+    })?;
+    let deps_raw: String = row.get(8)?;
+    let depends_on: Vec<String> = serde_json::from_str(&deps_raw).unwrap_or_default();
+    let diag_raw: Option<String> = row.get(14)?;
+    let diagnostic = diag_raw.and_then(|s| serde_json::from_str(&s).ok());
+    let override_raw: Option<String> = row.get(20)?;
+    let params_override = override_raw.and_then(|s| serde_json::from_str(&s).ok());
+    let auto_stage = row.get::<_, i64>(21).unwrap_or(0) != 0;
+
+    Ok(JobRecord {
+        id: row.get(0)?,
+        batch_id: row.get(1)?,
+        slot_id: row.get(2)?,
+        profile_path: row.get(3)?,
+        backend: row.get(4)?,
+        sample_index: row.get::<_, i64>(5)? as u32,
+        seed: row.get::<_, i64>(6)? as u64,
+        status,
+        depends_on,
+        estimated_anlas: row.get::<_, i64>(9)? as u32,
+        remote_job_id: row.get(10)?,
+        candidate_id: row.get(11)?,
+        error_code: row.get(12)?,
+        error_message: row.get(13)?,
+        diagnostic,
+        created_at: row.get(15)?,
+        updated_at: row.get(16)?,
+        batch_size: row.get::<_, i64>(17).unwrap_or(1).max(1) as u32,
+        stage: row.get::<_, String>(18).unwrap_or_else(|_| "final".to_string()),
+        parent_candidate_id: row.get(19)?,
+        params_override,
+        auto_stage,
+    })
+}
+
+pub(super) fn row_to_candidate(row: &rusqlite::Row<'_>) -> rusqlite::Result<CandidateRecord> {
+    let meta_raw: String = row.get(11)?;
+    let meta: Value = serde_json::from_str(&meta_raw).unwrap_or(Value::Null);
+    let dhash_raw: Option<i64> = row.get(13)?;
+    let sharpness_raw: Option<f64> = row.get(14)?;
+    let stage_col: String = row.get::<_, String>(15).unwrap_or_else(|_| "final".to_string());
+    let parent_col: Option<String> = row.get(16)?;
+    let hop_col: i64 = row.get::<_, i64>(17).unwrap_or(0);
+    let recipe_raw: Option<String> = row.get(18)?;
+    let recipe = recipe_raw.and_then(|s| serde_json::from_str(&s).ok());
+
+    let stage = if stage_col == "final" {
+        meta.get("stage")
+            .and_then(Value::as_str)
+            .map(String::from)
+            .unwrap_or(stage_col)
+    } else {
+        stage_col
+    };
+    let parent_candidate_id = parent_col.or_else(|| {
+        meta.get("parent_candidate_id")
+            .and_then(Value::as_str)
+            .map(String::from)
+    });
+    let generation_hop = if hop_col > 0 {
+        hop_col as u32
+    } else {
+        meta.get("generation_hop")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32
+    };
+
+    Ok(CandidateRecord {
+        id: row.get(0)?,
+        slot_id: row.get(1)?,
+        job_id: row.get(2)?,
+        backend: row.get(3)?,
+        profile_path: row.get(4)?,
+        file_rel_path: row.get(5)?,
+        sha256: row.get(6)?,
+        width: row.get::<_, i64>(7)? as u32,
+        height: row.get::<_, i64>(8)? as u32,
+        seed: row.get::<_, i64>(9)? as u64,
+        rejected: row.get::<_, i64>(10)? != 0,
+        meta,
+        created_at: row.get(12)?,
+        dhash: dhash_raw.map(|v| v as u64),
+        sharpness: sharpness_raw.map(|v| v as f32),
+        stage,
+        parent_candidate_id,
+        generation_hop,
+        recipe,
+    })
+}
+
+pub(super) fn row_to_selection(row: &rusqlite::Row<'_>) -> rusqlite::Result<SelectionRecord> {
+    let slot_id: String = row.get(0)?;
+    let state_raw: String = row.get(1)?;
+    let candidate_id: Option<String> = row.get(2)?;
+    let crop_raw: Option<String> = row.get(3)?;
+    let state = match (state_raw.as_str(), candidate_id) {
+        ("staged", Some(cid)) => SelectionState::Staged { candidate_id: cid },
+        ("locked", Some(cid)) => SelectionState::Locked { candidate_id: cid },
+        _ => SelectionState::Empty,
+    };
+    let crop = crop_raw.and_then(|s| serde_json::from_str(&s).ok());
+    Ok(SelectionRecord {
+        slot_id,
+        state,
+        crop,
+        updated_by: row.get(4)?,
+        updated_at: row.get(5)?,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    fn sample_candidate(id: &str, slot_id: &str) -> CandidateRecord {
+        CandidateRecord {
+            id: id.to_string(),
+            slot_id: slot_id.to_string(),
+            job_id: None,
+            backend: "novelai".to_string(),
+            profile_path: "profiles/nai-v45-ref.yaml".to_string(),
+            file_rel_path: format!("candidates/{slot_id}/{id}.png"),
+            sha256: "abc123".to_string(),
+            width: 832,
+            height: 1216,
+            seed: 42,
+            rejected: false,
+            meta: json!({}),
+            created_at: now_epoch_ms(),
+            dhash: Some(0x1234_5678_9abc_def0),
+            sharpness: Some(42.5),
+            stage: "final".to_string(),
+            parent_candidate_id: None,
+            generation_hop: 0,
+            recipe: Some(json!({ "model": "nai-diffusion-4-5-full" })),
+        }
+    }
+
+    fn sample_job(id: &str, slot_id: &str, backend: &str, deps: Vec<&str>) -> NewJobInput {
+        NewJobInput {
+            id: id.to_string(),
+            batch_id: "batch-1".to_string(),
+            slot_id: slot_id.to_string(),
+            profile_path: "profiles/nai-v45-ref.yaml".to_string(),
+            backend: backend.to_string(),
+            sample_index: 1,
+            seed: 100,
+            depends_on: deps.into_iter().map(String::from).collect(),
+            estimated_anlas: 0,
+            batch_size: 1,
+            stage: "final".to_string(),
+            parent_candidate_id: None,
+            params_override: None,
+            auto_stage: false,
+        }
+    }
+
+    #[test]
+    fn waiting_anchor_promotes_on_stage_and_locked_blocks_agent() {
+        let dir = tempdir().unwrap();
+        let mut store = AtelierStore::open(dir.path()).unwrap();
+
+        let jobs = store
+            .enqueue_batch(&[
+                sample_job("job-anchor", "Char_default", "novelai", vec![]),
+                sample_job("job-derived", "Char_smile", "novelai", vec!["Char_default"]),
+            ])
+            .unwrap();
+        assert_eq!(jobs[0].status, JobStatus::Queued);
+        assert_eq!(jobs[1].status, JobStatus::WaitingAnchor);
+
+        let cand1 = sample_candidate("cand-1", "Char_default");
+        let cand2 = sample_candidate("cand-2", "Char_default");
+        store.mark_job_submitting("job-anchor").unwrap();
+        store.complete_job_with_candidate("job-anchor", &cand1).unwrap();
+        store.insert_candidate_standalone(&cand2).unwrap();
+
+        assert!(store.claim_next_queued_job().unwrap().is_none());
+
+        let (staged, promoted) = store.stage_pick("Char_default", "cand-1").unwrap();
+        assert_eq!(promoted, 1);
+        assert_eq!(staged.state.candidate_id(), Some("cand-1"));
+
+        let next = store.claim_next_queued_job().unwrap().unwrap();
+        assert_eq!(next.id, "job-derived");
+
+        store.lock_pick("Char_default", "cand-1").unwrap();
+        let err = store.stage_pick("Char_default", "cand-2").unwrap_err();
+        assert!(matches!(err, UibeniError::SlotLocked(ref s) if s == "Char_default"));
+
+        let rej_err = store
+            .reject_candidates("Char_default", &["cand-2".into()], true)
+            .unwrap_err();
+        assert!(matches!(rej_err, UibeniError::SlotLocked(_)));
+        assert!(store.clear_staged_for_reroll("Char_default").is_err());
+    }
+
+    #[test]
+    fn clearing_or_rejecting_staged_anchor_demotes_dependent_jobs_back_to_waiting_anchor() {
+        let dir = tempdir().unwrap();
+        let mut store = AtelierStore::open(dir.path()).unwrap();
+
+        store
+            .enqueue_batch(&[
+                sample_job("j-anchor", "Anchor", "novelai", vec![]),
+                sample_job("j-child", "Child", "novelai", vec!["Anchor"]),
+            ])
+            .unwrap();
+        let c1 = sample_candidate("c-a1", "Anchor");
+        let c2 = sample_candidate("c-a2", "Anchor");
+        store.mark_job_submitting("j-anchor").unwrap();
+        store.complete_job_with_candidate("j-anchor", &c1).unwrap();
+        store.insert_candidate_standalone(&c2).unwrap();
+
+        let (_, promoted) = store.stage_pick("Anchor", "c-a1").unwrap();
+        assert_eq!(promoted, 1);
+        assert_eq!(
+            store.get_job("j-child").unwrap().unwrap().status,
+            JobStatus::Queued
+        );
+
+        store.reject_candidates("Anchor", &["c-a1".into()], true).unwrap();
+        assert_eq!(store.get_selection("Anchor").unwrap().state, SelectionState::Empty);
+        assert_eq!(
+            store.get_job("j-child").unwrap().unwrap().status,
+            JobStatus::WaitingAnchor
+        );
+        assert!(store.claim_next_queued_job().unwrap().is_none());
+
+        let (_, re_promoted) = store.stage_pick("Anchor", "c-a2").unwrap();
+        assert_eq!(re_promoted, 1);
+        assert_eq!(
+            store.get_job("j-child").unwrap().unwrap().status,
+            JobStatus::Queued
+        );
+
+        store.clear_staged_for_reroll("Anchor").unwrap();
+        assert_eq!(
+            store.get_job("j-child").unwrap().unwrap().status,
+            JobStatus::WaitingAnchor
+        );
+    }
+
+    #[test]
+    fn auto_stage_stages_single_completed_candidate_preserving_crop_and_respecting_lock() {
+        let dir = tempdir().unwrap();
+        let mut store = AtelierStore::open(dir.path()).unwrap();
+
+        let draft = sample_candidate("c-draft", "Hero");
+        store.insert_candidate_standalone(&draft).unwrap();
+        store.stage_pick("Hero", "c-draft").unwrap();
+        let crop = CropRect {
+            x: 0.1,
+            y: 0.05,
+            w: 0.8,
+            h: 0.85,
+        };
+        store.set_slot_crop("Hero", Some(crop.clone()), false).unwrap();
+
+        let mut refine_job = sample_job("j-ref", "Hero", "comfyui", vec![]);
+        refine_job.stage = "refine".into();
+        refine_job.parent_candidate_id = Some("c-draft".into());
+        refine_job.auto_stage = true;
+        store.enqueue_batch(&[refine_job]).unwrap();
+        store.mark_job_submitting("j-ref").unwrap();
+
+        let mut refined = sample_candidate("c-ref", "Hero");
+        refined.stage = "refine".into();
+        refined.parent_candidate_id = Some("c-draft".into());
+        store.complete_job_with_candidate("j-ref", &refined).unwrap();
+
+        let sel = store.get_selection("Hero").unwrap();
+        assert_eq!(
+            sel.state,
+            SelectionState::Staged {
+                candidate_id: "c-ref".into()
+            }
+        );
+        assert_eq!(sel.crop, Some(crop));
+
+        store.lock_pick("Hero", "c-ref").unwrap();
+        let mut job2 = sample_job("j-after-lock", "Hero", "comfyui", vec![]);
+        job2.auto_stage = true;
+        store.enqueue_batch(&[job2]).unwrap();
+        store.mark_job_submitting("j-after-lock").unwrap();
+        let c3 = sample_candidate("c-after", "Hero");
+        store.complete_job_with_candidate("j-after-lock", &c3).unwrap();
+        assert_eq!(
+            store.get_selection("Hero").unwrap().state,
+            SelectionState::Locked {
+                candidate_id: "c-ref".into()
+            }
+        );
+    }
+
+    #[test]
+    fn expired_lease_fences_orphaned_submitting_and_running_jobs_to_uncertain() {
+        let dir = tempdir().unwrap();
+        let mut store = AtelierStore::open(dir.path()).unwrap();
+
+        let (acquired, fenced) = store.acquire_lease("worker-a", 1001, 15_000).unwrap();
+        assert!(acquired);
+        assert_eq!(fenced, 0);
+
+        let (second_acq, _) = store.acquire_lease("worker-b", 1002, 15_000).unwrap();
+        assert!(!second_acq);
+
+        store
+            .enqueue_batch(&[
+                sample_job("job-sub", "S1", "novelai", vec![]),
+                sample_job("job-run", "S2", "comfyui", vec![]),
+            ])
+            .unwrap();
+        store.mark_job_submitting("job-sub").unwrap();
+        store.mark_job_submitting("job-run").unwrap();
+        store.mark_job_running("job-run", Some("prompt-xyz")).unwrap();
+
+        store.force_expire_lease_for_test().unwrap();
+        let (reacquired, fenced_count) = store.acquire_lease("worker-b", 1002, 15_000).unwrap();
+        assert!(reacquired);
+        assert_eq!(fenced_count, 2);
+
+        let j1 = store.get_job("job-sub").unwrap().unwrap();
+        let j2 = store.get_job("job-run").unwrap().unwrap();
+        assert_eq!(j1.status, JobStatus::Uncertain);
+        assert_eq!(j2.status, JobStatus::Uncertain);
+        assert_eq!(j2.remote_job_id.as_deref(), Some("prompt-xyz"));
+        assert!(store.claim_next_queued_job().unwrap().is_none());
+    }
+
+    #[test]
+    fn decide_resolves_badges_before_rejects_and_rolls_back_atomically() {
+        let dir = tempdir().unwrap();
+        let mut store = AtelierStore::open(dir.path()).unwrap();
+
+        for cid in ["c1", "c2", "c3"] {
+            store
+                .insert_candidate_standalone(&sample_candidate(cid, "S1"))
+                .unwrap();
+        }
+        store
+            .insert_candidate_standalone(&sample_candidate("c_lock", "S_locked"))
+            .unwrap();
+        store.lock_pick("S_locked", "c_lock").unwrap();
+
+        let atomic_err = store
+            .apply_review_decision(&ReviewDecisionTxInput {
+                rejects: BTreeMap::from([("S1".into(), vec!["#1".into()])]),
+                picks: BTreeMap::from([
+                    ("S1".into(), "#2".into()),
+                    ("S_locked".into(), "#1".into()),
+                ]),
+                by_agent: true,
+                ..Default::default()
+            })
+            .unwrap_err();
+        assert!(matches!(atomic_err, UibeniError::SlotLocked(ref s) if s == "S_locked"));
+        assert_eq!(store.list_candidates("S1", false).unwrap().len(), 3);
+        assert_eq!(
+            store.get_selection("S1").unwrap().state,
+            SelectionState::Empty
+        );
+
+        let out = store
+            .apply_review_decision(&ReviewDecisionTxInput {
+                rejects: BTreeMap::from([("S1".into(), vec!["#1".into(), "#3".into()])]),
+                picks: BTreeMap::from([("S1".into(), "#2".into())]),
+                by_agent: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(out.rejected_count, 2);
+        assert_eq!(out.staged_count, 1);
+        assert_eq!(
+            store.get_selection("S1").unwrap().state,
+            SelectionState::Staged {
+                candidate_id: "c2".into()
+            }
+        );
+        let remaining = store.list_candidates("S1", false).unwrap();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].id, "c2");
+    }
+
+    #[test]
+    fn release_lease_if_idle_prevents_dead_queue_and_fingerprint_ignores_heartbeat() {
+        let dir = tempdir().unwrap();
+        let mut store = AtelierStore::open(dir.path()).unwrap();
+
+        let (acq, _) = store.acquire_lease("w1", 42, 15_000).unwrap();
+        assert!(acq);
+        let fp1 = store.studio_db_fingerprint().unwrap();
+        assert!(store.refresh_lease("w1", 15_000).unwrap());
+        let fp2 = store.studio_db_fingerprint().unwrap();
+        assert_eq!(fp1, fp2);
+
+        store
+            .enqueue_batch(&[sample_job("j1", "S1", "comfyui", vec![])])
+            .unwrap();
+        let fp3 = store.studio_db_fingerprint().unwrap();
+        assert_ne!(fp2, fp3);
+
+        assert!(!store.release_lease_if_idle("w1").unwrap());
+        assert!(store.has_active_lease().unwrap());
+
+        store.mark_job_submitting("j1").unwrap();
+        store.mark_job_cancelled("j1").unwrap();
+        assert!(store
+            .complete_job_with_candidate("j1", &sample_candidate("c_late", "S1"))
+            .is_err());
+        assert!(store.get_candidate("c_late").unwrap().is_none());
+
+        assert!(store.release_lease_if_idle("w1").unwrap());
+        assert!(!store.has_active_lease().unwrap());
+    }
+
+    #[test]
+    fn read_only_open_performs_zero_writes_and_unreject_and_unknown_backend_work() {
+        let dir = tempdir().unwrap();
+        let mut store = AtelierStore::open(dir.path()).unwrap();
+        let cand = sample_candidate("c1", "S1");
+        let cand_file = store.runtime_dir().join(&cand.file_rel_path);
+        fs::create_dir_all(cand_file.parent().unwrap()).unwrap();
+        fs::write(&cand_file, b"png").unwrap();
+        store.insert_candidate_standalone(&cand).unwrap();
+        store
+            .enqueue_batch(&[sample_job("j_bad", "S1", "unknown_backend", vec![])])
+            .unwrap();
+        let rev_before = store.studio_rev().unwrap();
+        drop(store);
+
+        let ro = AtelierStore::open_read_only(dir.path()).unwrap().unwrap();
+        assert_eq!(ro.studio_rev().unwrap(), rev_before);
+        let fetched = ro.get_candidate("c1").unwrap().unwrap();
+        assert_eq!(fetched.dhash, Some(0x1234_5678_9abc_def0));
+        assert_eq!(fetched.sharpness, Some(42.5));
+        assert!(fetched.recipe.is_some());
+        let bundle = ro.read_snapshot_bundle().unwrap();
+        assert_eq!(bundle.studio_rev, rev_before);
+        drop(ro);
+
+        let mut rw = AtelierStore::open(dir.path()).unwrap();
+        assert_eq!(rw.studio_rev().unwrap(), rev_before);
+
+        assert_eq!(rw.reject_candidates("S1", &["c1".into()], false).unwrap(), 1);
+        assert!(rw.list_candidates("S1", false).unwrap().is_empty());
+        assert_eq!(rw.list_rejected_candidates("S1").unwrap().len(), 1);
+
+        assert_eq!(
+            rw.unreject_candidates("S1", &["c1".into()], false).unwrap(),
+            1
+        );
+        assert_eq!(rw.list_candidates("S1", false).unwrap().len(), 1);
+
+        assert_eq!(rw.reject_candidates("S1", &["c1".into()], false).unwrap(), 1);
+        fs::remove_file(&cand_file).unwrap();
+        assert!(matches!(
+            rw.unreject_candidates("S1", &["c1".into()], false),
+            Err(UibeniError::NotFound(_))
+        ));
+
+        rw.enqueue_batch(&[
+            sample_job("j_guard", "S1", "comfyui", vec![]),
+            sample_job("j_fenced", "S1", "novelai", vec![]),
+        ])
+        .unwrap();
+        rw.mark_job_submitting("j_guard").unwrap();
+        assert!(rw.mark_job_cancelled("j_guard").unwrap());
+        rw.fail_job("j_guard", "ERR", "late fail", None).unwrap();
+        assert!(!rw.fail_active_job("j_guard", "ERR", "late fail", None).unwrap());
+        rw.mark_job_uncertain("j_guard", "UNC", "late unc", None)
+            .unwrap();
+        assert_eq!(
+            rw.get_job("j_guard").unwrap().unwrap().status,
+            JobStatus::Cancelled
+        );
+
+        rw.mark_job_submitting("j_fenced").unwrap();
+        rw.mark_job_uncertain("j_fenced", "WORKER_LEASE_EXPIRED", "fenced", None)
+            .unwrap();
+        assert!(
+            !rw.fail_active_job("j_fenced", "NOVELAI_BUSY", "late backend err", None)
+                .unwrap()
+        );
+        assert_eq!(
+            rw.get_job("j_fenced").unwrap().unwrap().status,
+            JobStatus::Uncertain
+        );
+
+        let (acq, _) = rw.acquire_lease("w_clean", 99, 15_000).unwrap();
+        assert!(acq);
+        assert!(rw.release_lease_if_idle("w_clean").unwrap());
+        assert_eq!(rw.get_job("j_bad").unwrap().unwrap().status, JobStatus::Failed);
+    }
+
+    #[test]
+    fn concurrent_wal_readers_and_immediate_writers_never_busy_fail() {
+        use std::sync::Arc;
+        use std::thread;
+
+        let dir = tempdir().unwrap();
+        let mut init = AtelierStore::open(dir.path()).unwrap();
+        for i in 0..8 {
+            init.insert_candidate_standalone(&sample_candidate(
+                &format!("c{i}"),
+                &format!("S{i}"),
+            ))
+            .unwrap();
+        }
+        drop(init);
+
+        let ws = Arc::new(dir.path().to_path_buf());
+        let mut handles = Vec::new();
+
+        for t in 0..4 {
+            let ws_c = Arc::clone(&ws);
+            handles.push(thread::spawn(move || {
+                let mut st = AtelierStore::open(&ws_c).unwrap();
+                for iter in 0..20 {
+                    let slot = format!("S{}", (t + iter) % 8);
+                    let cid = format!("c{}", (t + iter) % 8);
+                    let _ = st.stage_pick(&slot, &cid).unwrap();
+                    let _ = st
+                        .set_slot_crop(
+                            &slot,
+                            Some(CropRect {
+                                x: 0.05,
+                                y: 0.05,
+                                w: 0.9,
+                                h: 0.9,
+                            }),
+                            false,
+                        )
+                        .unwrap();
+                }
+            }));
+        }
+        for _ in 0..4 {
+            let ws_c = Arc::clone(&ws);
+            handles.push(thread::spawn(move || {
+                let st = AtelierStore::open_read_only(&ws_c).unwrap().unwrap();
+                for _ in 0..40 {
+                    let _ = st.studio_db_fingerprint().unwrap();
+                    let _ = st.list_all_candidates(false).unwrap();
+                }
+            }));
+        }
+
+        for h in handles {
+            h.join().unwrap();
+        }
+    }
+}

@@ -1,6 +1,6 @@
 use crate::{
     error::{Result, UibeniError},
-    profile::{Position2D, NOVELAI_SAMPLERS},
+    profile::{split_prompt_segments as split_prompt_segments_shared, Position2D, NOVELAI_SAMPLERS},
 };
 use flate2::read::{GzDecoder, ZlibDecoder};
 use image::GenericImageView;
@@ -680,62 +680,7 @@ pub fn infer_novelai_model(source: Option<&str>, comment: Option<&Value>) -> Opt
 }
 
 pub fn split_prompt_segments(input: &str) -> Vec<String> {
-    let mut segments = Vec::new();
-    let chars: Vec<char> = input.chars().collect();
-    let mut start = 0usize;
-    let mut i = 0usize;
-    let mut emphasis_depth = 0usize;
-    let mut paren_depth = 0usize;
-    let mut brace_depth = 0usize;
-
-    while i < chars.len() {
-        let ch = chars[i];
-        if ch == '\\' && i + 1 < chars.len() {
-            i += 2;
-            continue;
-        }
-        if ch == ':' && i + 1 < chars.len() && chars[i + 1] == ':' {
-            let prefix: String = chars[start..i].iter().collect();
-            let prefix_trim = prefix.trim_end();
-            let looks_opening = prefix_trim
-                .rsplit(|c: char| c.is_whitespace() || matches!(c, ',' | '|' | '(' | '[' | '{'))
-                .next()
-                .is_some_and(|tok| {
-                    !tok.is_empty()
-                        && tok.parse::<f64>().is_ok()
-                        && (emphasis_depth == 0 || !prefix_trim.ends_with("::"))
-                });
-            if looks_opening {
-                emphasis_depth += 1;
-            } else {
-                emphasis_depth = emphasis_depth.saturating_sub(1);
-            }
-            i += 2;
-            continue;
-        }
-        match ch {
-            '(' => paren_depth += 1,
-            ')' => paren_depth = paren_depth.saturating_sub(1),
-            '{' => brace_depth += 1,
-            '}' => brace_depth = brace_depth.saturating_sub(1),
-            ',' | '\n' if emphasis_depth == 0 && paren_depth == 0 && brace_depth == 0 => {
-                let seg: String = chars[start..i].iter().collect();
-                let trimmed = seg.trim();
-                if !trimmed.is_empty() {
-                    segments.push(trimmed.to_string());
-                }
-                start = i + 1;
-            }
-            _ => {}
-        }
-        i += 1;
-    }
-    let tail: String = chars[start..].iter().collect();
-    let trimmed = tail.trim();
-    if !trimmed.is_empty() {
-        segments.push(trimmed.to_string());
-    }
-    segments
+    split_prompt_segments_shared(input)
 }
 
 fn is_style_marker_tag(lower_unweighted: &str) -> bool {

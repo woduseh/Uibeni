@@ -194,7 +194,7 @@ const EMOTION_SPICY: &[PresetEntryDef] = &[
         id: "FlusteredHeat",
         fields: &[
             ("framing", "portrait, close-up, depth of field"),
-            ("tags", "-calm, nsfw, suggestive, full-face blush, heavy breathing, watery eyes, sweat, parted lips, partially unbuttoned, off-shoulder"),
+            ("tags", "-calm, nsfw, suggestive, full-face blush, heavy breathing, watery eyes, sweat, parted lips, partially unbuttoned, off shoulder"),
             ("neg", "calm, expressionless, cold gaze, distant"),
             ("pose_hint", "Breathing raggedly with feverish flushed cheeks, dewy collarbone, and loosened collar slipping off one shoulder."),
             ("when_to_use", "고조된 흥분·달아오른 숨결·옷매무새가 흐트러진 밀착"),
@@ -262,7 +262,7 @@ const OUTFIT_STANDARD_STATES: &[PresetEntryDef] = &[
     PresetEntryDef {
         id: "Disheveled",
         fields: &[
-            ("tags", "messy hair, partially unbuttoned, off-shoulder, open clothes"),
+            ("tags", "messy hair, partially unbuttoned, off shoulder, open clothes"),
             ("neg", "neat, tidy"),
             ("prose_delta", "Rumpled loosened attire slipping slightly off one shoulder."),
         ],
@@ -437,7 +437,7 @@ pub fn enrich_outfit_virtual_fields(item: &mut AxisItem) {
         head,
         top,
         legs,
-        Some("partially unbuttoned, off-shoulder"),
+        Some("partially unbuttoned, off shoulder"),
     ]);
 
     item.fields.entry("portrait".to_string()).or_insert(portrait);

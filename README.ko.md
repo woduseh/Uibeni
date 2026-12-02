@@ -8,7 +8,7 @@ NovelAI(V4.5/V5)와 ComfyUI(Anima·Illustrious/ILXL 등)를 연계해 Uimori·Ui
 - **다중 규칙 슬롯 플래너(DAG)**: `4복장 × 28감정 + 예외 단건 + 대표 아이콘`처럼 복합적인 목표 에셋 세트를 선언하고 `@winner(<slot_id>)` 앵커 의존성과 순환 참조를 정적 검증합니다.
 - **3단 깔때기 & 비전 컨택트 시트**: 앵커 확정 → 파생 배치 → 좌측 기준(`REF`) + 번호 후보(`#1..#N`) 비교 시트 합성을 통해 AI 에이전트가 1차 가승인(`staged`)·리롤을 수행하고, 사용자가 Tauri 스튜디오에서 최종 확정(`locked`)합니다.
 - **기계적 비용·안전 가드레일**: 확인 토큰 절차 없이 샘플링·검수를 허용하되 유료 Anlas 기본 차단(`max_anlas = 0`), 장수 상한, NovelAI 동시성 1 + 랜덤 지터 딜레이, `submitting`/`uncertain` 저널링으로 중복 과금을 막습니다.
-- **경량 코덱 배포 & `uifumi` 단방향 연동**: 프레이밍 크롭·리사이즈·메타데이터 제거·손실/무손실 WebP 인코딩으로 타겟 `uifumi` 봇의 `assets/`에 배포하고 슬롯 카탈로그를 반환합니다.
+- **경량 코덱 배포 & `uifumi` 단방향 연동**: 프레이밍 크롭·리사이즈·메타데이터 제거·손실/무손실 WebP 인코딩으로 타겟 `uifumi` 봇의 `assets/`에 배포하고, 슬롯 카탈로그와 공방 루트 재현용 `uibeni.lock.yaml`을 자동 기록합니다.
 
 ## 주요 구성
 
@@ -19,11 +19,12 @@ NovelAI(V4.5/V5)와 ComfyUI(Anima·Illustrious/ILXL 등)를 연계해 Uimori·Ui
 ## CLI 사용법
 
 ```powershell
-# 새 평문 에셋 공방 폴더 초기화 (실전 프리셋: hybrid | nai-v45 | nai-v5 | comfy-anima-ilxl)
-.\target\release\uibeni.exe init .\my-atelier --name "히나노 화실" --target "..\works\bots\fujimiya-hinano" --preset hybrid
+# 새 평문 에셋 공방 폴더 초기화 (기본 0-Anlas nai-v5 | nai-v5-spicy | comfy-anima-ilxl | hybrid | nai-v45)
+.\target\release\uibeni.exe init .\my-atelier --name "히나노 화실" --target "..\works\bots\fujimiya-hinano"
 
-# 매니페스트 정적 검증 및 슬롯·앵커 DAG·예상 비용 미리보기
+# 매니페스트 정적 검증, 슬롯·앵커 DAG·예상 비용 및 컴파일 프롬프트·린트 드라이런
 .\target\release\uibeni.exe plan .\my-atelier
+.\target\release\uibeni.exe plan .\my-atelier --explain
 .\target\release\uibeni.exe plan .\my-atelier --json
 
 # NovelAI Persistent 토큰을 Windows 자격 증명 관리자(WinCred)에 안전 저장/조회

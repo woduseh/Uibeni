@@ -10,6 +10,7 @@ pub mod live_stream;
 pub mod manifest;
 pub mod meta;
 pub mod novelai;
+pub mod paths;
 pub mod planner;
 pub mod presets;
 pub mod profile;
@@ -35,25 +36,25 @@ use std::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum InitPreset {
     #[default]
-    Hybrid,
-    NaiV45,
     NaiV5,
     NaiV5Spicy,
+    Hybrid,
+    NaiV45,
     ComfyAnimaIlxl,
 }
 
 impl InitPreset {
     pub fn parse(raw: &str) -> Result<Self> {
         match raw.trim().to_ascii_lowercase().as_str() {
-            "hybrid" | "" => Ok(Self::Hybrid),
-            "nai-v45" | "nai_v45" | "v45" => Ok(Self::NaiV45),
-            "nai-v5" | "nai_v5" | "v5" => Ok(Self::NaiV5),
+            "" | "nai-v5" | "nai_v5" | "v5" => Ok(Self::NaiV5),
             "nai-v5-spicy" | "nai_v5_spicy" | "v5-spicy" | "v5_spicy" | "spicy" => {
                 Ok(Self::NaiV5Spicy)
             }
+            "hybrid" => Ok(Self::Hybrid),
+            "nai-v45" | "nai_v45" | "v45" => Ok(Self::NaiV45),
             "comfy-anima-ilxl" | "comfy_anima_ilxl" | "comfy" => Ok(Self::ComfyAnimaIlxl),
             other => Err(UibeniError::Manifest(format!(
-                "unknown init preset '{other}' (expected hybrid|nai-v45|nai-v5|nai-v5-spicy|comfy-anima-ilxl)"
+                "unknown init preset '{other}' (expected nai-v5|nai-v5-spicy|comfy-anima-ilxl|hybrid|nai-v45)"
             ))),
         }
     }
@@ -891,7 +892,7 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
 }
 
 pub fn init_workspace(dir: &Path, name: &str) -> Result<PathBuf> {
-    init_workspace_with_options(dir, name, None, InitPreset::Hybrid)
+    init_workspace_with_options(dir, name, None, InitPreset::default())
 }
 
 pub fn init_workspace_with_options(
@@ -942,39 +943,38 @@ pub fn init_workspace_with_options(
         tags: "deep blush, averting gaze, flustered"
         natural: "deeply blushing and averting her gaze in embarrassment""#;
 
-    let v5_axes_yaml = r#"axes:
+    let v5_axes_yaml = r#"characters:
+  - id: heroine
+    name: "히로인"
+    gender: girl
+    appearance: "long dark hair, amber eyes"
+    outfits_axis: outfit
+    active_outfit: Home
+    reference_image_id: Char_Home_Default
+
+axes:
   outfit:
     - id: Home
       fields:
-        framing: "cowboy shot, looking at viewer"
+        label: "실내복"
+        outer: "soft loungewear cardigan"
+        top: "white camisole"
+        bottom: "pleated lounge shorts"
+        legs: "bare legs"
+        feet: "indoor slippers"
         scene: "Warm sunlit apartment living room, soft afternoon light filtering through sheer curtains, cozy indoor atmosphere."
-        char: "Long dark hair, soft loungewear cardigan over a camisole, relaxed posture."
     - id: School
       fields:
-        framing: "cowboy shot, looking at viewer"
+        label: "교복"
+        outer: "tailored navy blazer"
+        top: "crisp white blouse, ribbon tie"
+        bottom: "pleated check skirt"
+        legs: "black kneehighs"
+        feet: "brown loafers"
         scene: "Bright school hallway by tall windows, crisp morning sunlight, gentle depth of field."
-        char: "Long dark hair, tailored navy blazer school uniform with a neat ribbon tie, poised posture."
   emotion:
-    - id: default
-      fields:
-        framing: "centered composition"
-        scene: "Calm peaceful ambiance."
-        char: "Calm neutral expression, gentle gaze toward the viewer."
-    - id: smile
-      fields:
-        framing: "centered composition"
-        scene: "Warm inviting ambiance."
-        char: "Warm genuine smile, softened eyes."
-    - id: angry
-      fields:
-        framing: "slight low angle"
-        scene: "Cool tense lighting."
-        char: "Furrowed brows, sharp glare, tightly pressed lips."
-    - id: embarrassed
-      fields:
-        framing: "upper body"
-        scene: "Soft warm glow."
-        char: "Deep blush across cheeks, averting gaze shyly, flustered expression.""#;
+    presets: [core6]
+    exclude: [Sad, Surprised]"#;
 
     let v5_spicy_axes_yaml = r#"characters:
   - id: heroine
@@ -1058,18 +1058,22 @@ axes:
     role: inline
     profile: profiles/nai_v5.yaml
     id_template: "Char_{{outfit.id}}_{{emotion.id}}"
+    when_to_use_template: "{{outfit.label}} — {{emotion.when_to_use}}"
     matrix:
       outfit: all
       emotion: all
     vars:
-      framing_tags: "{{outfit.framing}}, {{emotion.framing}}"
-      scene_prose: "{{outfit.scene}} {{emotion.scene}}"
-      char_prose: "{{outfit.char}} {{emotion.char}}"
+      cast_tags: "1girl, solo"
+      framing_tags: "{{emotion.framing}}"
+      scene_prose: "{{outfit.scene}}"
+      char_tags: "{{char.heroine.appearance}}, @visible_outfit(outfit, {{emotion.framing}}), {{emotion.tags}}"
+      char_prose: "{{emotion.pose_hint}}"
+      emotion_neg: "{{emotion.neg}}"
 
-  - name: Icon_Main
+slots:
+  - id: Icon_Main
     role: icon
     profile: profiles/nai_v5_icon.yaml
-    id_template: "Icon_Main"
     vars:
       framing_tags: "no humans, centered composition, emblem still life, depth of field"
       scene_prose: "A ribbon-tied school notebook and a warm teacup resting on a sunlit wooden desk by the window, soft bokeh, delicate specular highlights."
@@ -1278,23 +1282,51 @@ mod tests {
         assert!(dir.path().join("profiles").is_dir());
         assert!(dir.path().join("workflows").is_dir());
         assert!(dir.path().join("refs").is_dir());
-        assert!(dir.path().join("profiles/nai-v45-ref.yaml").is_file());
-        assert!(dir.path().join("profiles/nai-v5.yaml").is_file());
-        assert!(dir.path().join("profiles/comfy-anchor.yaml").is_file());
-        assert!(dir.path().join("profiles/comfy-emotion.yaml").is_file());
-        assert!(dir.path().join("workflows/anima_ilxl_anchor.json").is_file());
-        assert!(dir.path().join("workflows/anima_ilxl_emotion.json").is_file());
+        assert!(dir.path().join("profiles/nai_v5.yaml").is_file());
+        assert!(dir.path().join("profiles/nai_v5_icon.yaml").is_file());
 
-        let manifest = load_manifest(dir.path()).unwrap();
-        let plan = resolve_slot_plan(&manifest).unwrap();
-        assert_eq!(plan.total_slots, 9);
-        assert_eq!(plan.anchor_slots, 2);
-        assert_eq!(plan.max_depth, 1);
+        let default_plan = handle_plan(&PlanRequest {
+            workspace_dir: dir.path().to_string_lossy().to_string(),
+            profile: None,
+            slot_filter: None,
+            preflight: true,
+        })
+        .unwrap();
+        assert_eq!(default_plan.total_slots, 9);
+        assert_eq!(default_plan.estimated_anlas_total, 0);
+        assert!(default_plan.preflight_issues.is_empty());
 
-        load_profile(dir.path(), "profiles/nai-v45-ref.yaml").unwrap();
-        load_profile(dir.path(), "profiles/nai-v5.yaml").unwrap();
-        load_profile(dir.path(), "profiles/comfy-anchor.yaml").unwrap();
-        load_profile(dir.path(), "profiles/comfy-emotion.yaml").unwrap();
+        let hybrid_dir = tempdir().unwrap();
+        init_workspace_with_options(
+            hybrid_dir.path(),
+            "Hybrid Atelier",
+            None,
+            InitPreset::Hybrid,
+        )
+        .unwrap();
+        assert!(hybrid_dir.path().join("profiles/nai-v45-ref.yaml").is_file());
+        assert!(hybrid_dir.path().join("profiles/nai-v5.yaml").is_file());
+        assert!(hybrid_dir.path().join("profiles/comfy-anchor.yaml").is_file());
+        assert!(hybrid_dir.path().join("profiles/comfy-emotion.yaml").is_file());
+        assert!(hybrid_dir
+            .path()
+            .join("workflows/anima_ilxl_anchor.json")
+            .is_file());
+        assert!(hybrid_dir
+            .path()
+            .join("workflows/anima_ilxl_emotion.json")
+            .is_file());
+
+        let hybrid_manifest = load_manifest(hybrid_dir.path()).unwrap();
+        let hybrid_plan = resolve_slot_plan(&hybrid_manifest).unwrap();
+        assert_eq!(hybrid_plan.total_slots, 9);
+        assert_eq!(hybrid_plan.anchor_slots, 2);
+        assert_eq!(hybrid_plan.max_depth, 1);
+
+        load_profile(hybrid_dir.path(), "profiles/nai-v45-ref.yaml").unwrap();
+        load_profile(hybrid_dir.path(), "profiles/nai-v5.yaml").unwrap();
+        load_profile(hybrid_dir.path(), "profiles/comfy-anchor.yaml").unwrap();
+        load_profile(hybrid_dir.path(), "profiles/comfy-emotion.yaml").unwrap();
 
         let comfy_dir = tempdir().unwrap();
         init_workspace_with_options(
@@ -1333,6 +1365,7 @@ mod tests {
             manifest.default_profile.as_deref(),
             Some("profiles/nai_v5.yaml")
         );
+        assert_eq!(manifest.characters.len(), 1);
 
         let raw_plan = resolve_slot_plan(&manifest).unwrap();
         assert_eq!(raw_plan.total_slots, 9);
@@ -1343,12 +1376,12 @@ mod tests {
         let home_default = raw_plan
             .slots
             .iter()
-            .find(|s| s.id == "Char_Home_default")
+            .find(|s| s.id == "Char_Home_Default")
             .unwrap();
         assert_eq!(home_default.role, SlotRole::Inline);
         assert_eq!(
             home_default.output_rel_path,
-            "assets/other/image/Char_Home_default.webp"
+            "assets/other/image/Char_Home_Default.webp"
         );
         assert_eq!(estimate_slot_anlas(&main_prof, home_default).unwrap(), 0);
 
@@ -1372,6 +1405,18 @@ mod tests {
         let pos = resolved_main.characters[0].position.as_ref().unwrap();
         assert!((pos.x - 0.5).abs() < 1e-6);
         assert!((pos.y - 0.52).abs() < 1e-6);
+
+        let home_angry = raw_plan
+            .slots
+            .iter()
+            .find(|s| s.id == "Char_Home_Angry")
+            .unwrap();
+        let resolved_angry = resolve_novelai_spec(nai_main, home_angry).unwrap();
+        assert!(!resolved_angry.characters[0].prompt.contains("-smile"));
+        assert!(!resolved_angry.characters[0].prompt.contains("indoor slippers"));
+        assert!(resolved_angry.characters[0]
+            .negative_prompt
+            .contains("smile"));
 
         let icon_slot = raw_plan
             .slots

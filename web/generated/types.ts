@@ -18,11 +18,11 @@ export type LiveProgressInfo = { job_id: string, slot_id: string, backend: strin
 
 export type LivePreviewEvent = { job_id: string, slot_id: string, backend: string, step: number, max_steps: number, mime: string, data_b64: string, updated_at: number, };
 
-export type JobRecord = { id: string, batch_id: string, slot_id: string, profile_path: string, backend: string, sample_index: number, seed: number, status: JobStatus, depends_on: Array<string>, estimated_anlas: number, batch_size: number, stage: string, parent_candidate_id?: string | null, params_override?: JobParamsOverride | null, remote_job_id: string | null, candidate_id: string | null, error_code: string | null, error_message: string | null, diagnostic: unknown | null, created_at: number, updated_at: number, };
+export type JobRecord = { id: string, batch_id: string, slot_id: string, profile_path: string, backend: string, sample_index: number, seed: number, status: JobStatus, depends_on: Array<string>, estimated_anlas: number, batch_size: number, stage: string, parent_candidate_id?: string | null, params_override?: JobParamsOverride | null, auto_stage: boolean, remote_job_id: string | null, candidate_id: string | null, error_code: string | null, error_message: string | null, diagnostic: unknown | null, created_at: number, updated_at: number, };
 
 export type StudioCandidateView = { id: string, badge: string, sha256: string, abs_path: string, thumb_path?: string | null, width: number, height: number, seed: number, backend: string, rejected: boolean, stage: string, generation_hop: number, parent_candidate_id?: string | null, quality_hints?: Array<string>, recipe?: Record<string, unknown> | null, created_at: number, };
 
-export type StudioSlotView = { id: string, role: SlotRole, profile: string | null, output_rel_path: string, axis_values?: { [key in string]: string }, depends_on: Array<string>, depth: number, is_anchor: boolean, estimated_anlas: number, selection: SelectionState, crop: CropRect | null, has_uncertain_job: boolean, active_job_status: JobStatus | null, ref_image_path: string | null, ref_label: string | null, rejected_count: number, candidates: Array<StudioCandidateView>, };
+export type StudioSlotView = { id: string, role: SlotRole, profile: string | null, output_rel_path: string, axis_values?: { [key in string]: string }, depends_on: Array<string>, depth: number, is_anchor: boolean, estimated_anlas: number, selection: SelectionState, crop: CropRect | null, has_uncertain_job: boolean, has_unreviewed_refine: boolean, active_job_status: JobStatus | null, ref_image_path: string | null, ref_label: string | null, rejected_count: number, candidates: Array<StudioCandidateView>, };
 
 export type StudioQueueSummary = { paused: boolean, lease: WorkerLeaseInfo | null, live_progress?: LiveProgressInfo | null, counts: QueueCounts, recent_jobs: Array<JobRecord>, };
 
@@ -40,7 +40,7 @@ export type UimoriAppearanceProfile = { id: string, name: string, gender?: strin
 
 export type SlotCatalog = { workspace_name: string, inline_assets: Array<CatalogInlineAsset>, icon_asset: string | null, missing_slots: Array<string>, axes_summary: { [key in string]: Array<string> }, illustration_profiles?: Array<UimoriAppearanceProfile>, uifumi_lorebook_block: string, };
 
-export type ExportReport = { dry_run: boolean, include_staged: boolean, target_bot_dir: string, exported_count: number, unchanged_count: number, skipped_empty_count: number, skipped_staged_count: number, illustration_profiles_path?: string | null, orphaned_outputs?: Array<string>, pruned_orphans?: Array<string>, items: Array<ExportedAssetItem>, catalog: SlotCatalog, };
+export type ExportReport = { dry_run: boolean, include_staged: boolean, target_bot_dir: string, exported_count: number, unchanged_count: number, skipped_empty_count: number, skipped_staged_count: number, illustration_profiles_path?: string | null, lockfile_path?: string | null, orphaned_outputs?: Array<string>, pruned_orphans?: Array<string>, items: Array<ExportedAssetItem>, catalog: SlotCatalog, };
 
 export type GcReport = { dry_run: boolean, removed_rejected_files: number, removed_orphan_thumbs: number, removed_temp_sheets: number, freed_bytes: number, };
 

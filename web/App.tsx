@@ -140,8 +140,9 @@ export function App({ client: injectedClient }: AppProps = {}) {
 
   const [initDir, setInitDir] = useState('');
   const [initName, setInitName] = useState('');
-  const [initPreset, setInitPreset] = useState('comfy-anima-ilxl');
+  const [initPreset, setInitPreset] = useState('nai-v5');
   const [initTargetBot, setInitTargetBot] = useState('');
+  const [initFromImage, setInitFromImage] = useState('');
 
   const [loading, setLoading] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -398,10 +399,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
     if (picked) {
       setWorkspaceDir(picked);
       await refreshWorkspace(picked);
-    } else if (!client.isDesktop) {
-      pushToast('브라우저 미리보기 화실이 열려 있어요.');
     }
-  }, [client, refreshWorkspace, pushToast]);
+  }, [client, refreshWorkspace]);
 
   const handleCreateWorkspace = useCallback(
     async (event: React.FormEvent) => {
@@ -418,6 +417,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
           initName.trim(),
           initTargetBot.trim() || null,
           initPreset,
+          initFromImage.trim() || null,
         );
         await refreshWorkspace(initDir.trim());
         pushToast(`새 공방 ${initName.trim()} 초기화 완료`, { tone: 'ok' });
@@ -427,7 +427,16 @@ export function App({ client: injectedClient }: AppProps = {}) {
         setBusy(false);
       }
     },
-    [client, initDir, initName, initTargetBot, initPreset, refreshWorkspace, pushToast],
+    [
+      client,
+      initDir,
+      initName,
+      initTargetBot,
+      initPreset,
+      initFromImage,
+      refreshWorkspace,
+      pushToast,
+    ],
   );
 
   const advanceToNextUnconfirmed = useCallback(
@@ -1411,10 +1420,11 @@ export function App({ client: injectedClient }: AppProps = {}) {
               <label className="field-stack">
                 <span>프리셋</span>
                 <select value={initPreset} onChange={(e) => setInitPreset(e.target.value)}>
+                  <option value="nai-v5">NovelAI V5 Full (0 Anlas 기본)</option>
+                  <option value="nai-v5-spicy">NovelAI V5 Spicy (0 Anlas · 성인 팩)</option>
                   <option value="comfy-anima-ilxl">ComfyUI Anima + ILXL 2단</option>
                   <option value="hybrid">Hybrid (NAI V4.5 + ComfyUI)</option>
                   <option value="nai-v45">NovelAI V4.5 Precise Reference</option>
-                  <option value="nai-v5">NovelAI V5 Full</option>
                 </select>
               </label>
               <label className="field-stack">
@@ -1424,6 +1434,15 @@ export function App({ client: injectedClient }: AppProps = {}) {
                   value={initTargetBot}
                   onChange={(e) => setInitTargetBot(e.target.value)}
                   placeholder="예: ../works/bots/seo-riha"
+                />
+              </label>
+              <label className="field-stack">
+                <span>레퍼런스 이미지 부트스트랩 (선택)</span>
+                <input
+                  type="text"
+                  value={initFromImage}
+                  onChange={(e) => setInitFromImage(e.target.value)}
+                  placeholder="예: D:\refs\style_sample.png (메타·화풍 자동 추출)"
                 />
               </label>
               <button type="submit" className="btn-secondary" disabled={busy}>

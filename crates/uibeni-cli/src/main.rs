@@ -16,7 +16,8 @@ use uibeni_core::{
     init_workspace_from_image, init_workspace_with_options,
     meta::inspect_image_metadata_path,
     service::{
-        gc_workspace, handle_plan, resolve_candidate_id_or_badge, PlanRequest, WorkerLauncher,
+        gc_workspace, handle_explain_plan, handle_plan, resolve_candidate_id_or_badge,
+        CompiledSlotSpec, ExplainPlanRequest, PlanRequest, WorkerLauncher,
     },
     store::{AtelierStore, CropRect},
     worker::{ensure_worker_spawned, run_worker_until_idle, WorkerOptions},
@@ -42,7 +43,7 @@ enum Command {
         /// 배포 대상 uifumi 봇 폴더 경로
         #[arg(long)]
         target: Option<String>,
-        /// 시작 프리셋 (hybrid | nai-v45 | nai-v5 | nai-v5-spicy | comfy-anima-ilxl)
+        /// 시작 프리셋 (기본 nai-v5 [0 Anlas] | nai-v5-spicy | comfy-anima-ilxl | hybrid | nai-v45)
         #[arg(long)]
         preset: Option<String>,
         /// 기존 NovelAI/PNG 레퍼런스 이미지에서 화풍·파라미터를 역추출해 공방을 부트스트랩
@@ -70,6 +71,9 @@ enum Command {
         /// 정적 @image 파일과 ComfyUI 노드·모델 실존 여부를 사전 점검
         #[arg(long)]
         preflight: bool,
+        /// 각 슬롯의 최종 컴파일된 프롬프트·바인딩·태그 린트 경고를 드라이런 출력
+        #[arg(long)]
+        explain: bool,
         /// JSON 형식으로 출력
         #[arg(long)]
         json: bool,
@@ -103,6 +107,9 @@ enum Command {
         /// 매니페스트에서 제거된 과거 배포 에셋 정리
         #[arg(long)]
         prune_orphans: bool,
+        /// 공방 루트 uibeni.lock.yaml 자동 기록 생략
+        #[arg(long)]
+        no_lockfile: bool,
         /// 특정 슬롯 ID만 선택 배포 (반복 지정 가능)
         #[arg(long = "slot")]
         slot_ids: Vec<String>,
@@ -247,7 +254,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 );
             } else {
                 let parsed_preset =
-                    InitPreset::parse(preset.as_deref().unwrap_or("hybrid"))
+                    InitPreset::parse(preset.as_deref().unwrap_or("nai-v5"))
                         .map_err(|e| e.to_string())?;
                 let manifest_path =
                     init_workspace_with_options(&dir, &name, target.as_deref(), parsed_preset)
@@ -316,8 +323,82 @@ fn run(cli: Cli) -> Result<(), String> {
             profile,
             filter,
             preflight,
+            explain,
             json,
         } => {
+            if explain {
+                let report = handle_explain_plan(&ExplainPlanRequest {
+                    workspace_dir: dir.to_string_lossy().to_string(),
+                    profile,
+                    slot_ids: None,
+                    slot_filter: filter,
+                    lint_tags: true,
+                })
+                .map_err(|e| e.to_string())?;
+                if json {
+                    let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
+                    println!("{text}");
+                } else {
+                    println!(
+                        "Atelier Explain: {} (slots: {}, est_anlas: {}, lint_warnings: {})",
+                        report.workspace_name,
+                        report.total_slots,
+                        report.estimated_anlas_total,
+                        report.lint_warning_count
+                    );
+                    for slot in &report.slots {
+                        println!(
+                            "  {} [{}] ({} Anlas) -> {}",
+                            slot.slot_id,
+                            slot.profile.as_deref().unwrap_or("-"),
+                            slot.estimated_anlas,
+                            slot.output_rel_path
+                        );
+                        match &slot.compiled {
+                            Some(CompiledSlotSpec::Novelai {
+                                effective_model,
+                                base_caption,
+                                negative_prompt,
+                                characters,
+                                ..
+                            }) => {
+                                println!("    [novelai:{effective_model}] + {base_caption}");
+                                if !negative_prompt.is_empty() {
+                                    println!("    - {negative_prompt}");
+                                }
+                                for (idx, ch) in characters.iter().enumerate() {
+                                    println!("    char#{} + {}", idx + 1, ch.prompt);
+                                    if !ch.negative_prompt.is_empty() {
+                                        println!("    char#{} - {}", idx + 1, ch.negative_prompt);
+                                    }
+                                }
+                            }
+                            Some(CompiledSlotSpec::Comfyui {
+                                workflow_rel_path,
+                                bindings,
+                                ..
+                            }) => {
+                                println!(
+                                    "    [comfyui:{workflow_rel_path}] {} bindings",
+                                    bindings.len()
+                                );
+                                for b in bindings {
+                                    println!("    {}.{} ({}) = {}", b.node_id, b.field, b.kind, b.value);
+                                }
+                            }
+                            None => {}
+                        }
+                        for w in &slot.lint_warnings {
+                            println!(
+                                "    [LINT:{}] {}: {}",
+                                w.code, w.scope, w.message
+                            );
+                        }
+                    }
+                }
+                return Ok(());
+            }
+
             let summary = handle_plan(&PlanRequest {
                 workspace_dir: dir.to_string_lossy().to_string(),
                 profile,
@@ -367,6 +448,15 @@ fn run(cli: Cli) -> Result<(), String> {
                         );
                     }
                 }
+                if !summary.lint_warnings.is_empty() {
+                    println!("Prompt lint warnings ({}):", summary.lint_warnings.len());
+                    for warn in &summary.lint_warnings {
+                        println!(
+                            "  [{}] {}.{}: {}",
+                            warn.code, warn.slot_id, warn.scope, warn.message
+                        );
+                    }
+                }
             }
             Ok(())
         }
@@ -409,6 +499,7 @@ fn run(cli: Cli) -> Result<(), String> {
             dry_run,
             force,
             prune_orphans,
+            no_lockfile,
             slot_ids,
         } => {
             let report = export_workspace(
@@ -419,6 +510,7 @@ fn run(cli: Cli) -> Result<(), String> {
                     slot_ids: (!slot_ids.is_empty()).then_some(slot_ids),
                     force,
                     prune_orphans,
+                    write_lockfile: !no_lockfile,
                 },
             )
             .map_err(|e| e.to_string())?;

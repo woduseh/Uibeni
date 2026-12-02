@@ -40,7 +40,9 @@ export function slotStatusText(slot: StudioSlotView): string {
   if (slot.active_job_status === 'queued') return '대기 중';
   if (slot.active_job_status === 'waiting_anchor') return '앵커 대기';
   if (slot.selection.state === 'locked') return '잠금';
-  if (slot.selection.state === 'staged') return '가승인';
+  if (slot.selection.state === 'staged') {
+    return slot.has_unreviewed_refine ? '리파인 대기' : '가승인';
+  }
   return '미선정';
 }
 
@@ -109,7 +111,8 @@ function SlotCard({
     isGenerating && livePreview ? `data:${livePreview.mime};base64,${livePreview.data_b64}` : null;
   const previewSrc = liveSrc ?? resolveThumbSrc(previewCand);
   const rail = slotRailClass(slot);
-  const cue = candidateCueLabel(previewCand);
+  const baseCue = candidateCueLabel(previewCand);
+  const cue = baseCue ?? (slot.has_unreviewed_refine ? { text: 'NEW refine', warn: false } : null);
 
   const stepCurrent = livePreview?.step ?? slotProgress?.step ?? 0;
   const stepMax = livePreview?.max_steps ?? slotProgress?.max_steps ?? 0;

@@ -1,11 +1,13 @@
 use crate::{
     comfyui::sha256_hex,
     error::{Result, UibeniError},
+    from_yaml_str,
     imgops::{fit_dimensions, resize_rgb_fast, resize_rgba_fast, ResizeQuality},
     manifest::{
         load_manifest, sanitize_workspace_rel_path, AxisItem, ExportFormat, OutfitManifestSpec,
         SelectionState, SlotRole, StudioManifest,
     },
+    paths::path_to_clean_string,
     planner::{resolve_slot_plan, ResolvedSlot},
     store::{now_epoch_ms, AtelierStore, CandidateRecord, CropRect, ExportLedgerEntry},
     write_atomic,
@@ -20,7 +22,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub const LOCKFILE_FILENAME: &str = "uibeni.lock.yaml";
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExportOptions {
     #[serde(default)]
     pub include_staged: bool,
@@ -32,6 +41,52 @@ pub struct ExportOptions {
     pub force: bool,
     #[serde(default)]
     pub prune_orphans: bool,
+    #[serde(default = "default_true")]
+    pub write_lockfile: bool,
+}
+
+impl Default for ExportOptions {
+    fn default() -> Self {
+        Self {
+            include_staged: false,
+            dry_run: false,
+            slot_ids: None,
+            force: false,
+            prune_orphans: false,
+            write_lockfile: true,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LockedSlotProvenance {
+    pub selection_state: String,
+    pub candidate_id: String,
+    pub output_rel_path: String,
+    pub sha256: String,
+    pub backend: String,
+    pub profile_path: String,
+    pub seed: u64,
+    pub width: u32,
+    pub height: u32,
+    pub stage: String,
+    pub generation_hop: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_candidate_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub crop: Option<CropRect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recipe: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AtelierLockfile {
+    pub version: u32,
+    pub workspace_name: String,
+    #[serde(default)]
+    pub slots: BTreeMap<String, LockedSlotProvenance>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -143,6 +198,8 @@ pub struct ExportReport {
     pub skipped_staged_count: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub illustration_profiles_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lockfile_path: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub orphaned_outputs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -172,6 +229,7 @@ struct ProcessedExportRow {
     inline_asset: Option<CatalogInlineAsset>,
     icon: Option<String>,
     ledger_entry: Option<ExportLedgerEntry>,
+    provenance: LockedSlotProvenance,
 }
 
 fn compute_export_input_hash(
@@ -390,6 +448,23 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
                 None
             };
 
+            let provenance = LockedSlotProvenance {
+                selection_state: spec.sel_label.to_string(),
+                candidate_id: spec.cand.id.clone(),
+                output_rel_path: spec.norm_output.clone(),
+                sha256: spec.cand.sha256,
+                backend: spec.cand.backend,
+                profile_path: spec.cand.profile_path,
+                seed: spec.cand.seed,
+                width: out_w,
+                height: out_h,
+                stage: spec.cand.stage,
+                generation_hop: spec.cand.generation_hop,
+                parent_candidate_id: spec.cand.parent_candidate_id,
+                crop: spec.crop,
+                recipe: spec.cand.recipe,
+            };
+
             let item = ExportedAssetItem {
                 slot_id: spec.slot.id,
                 role: spec.slot.role,
@@ -409,6 +484,7 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
                 inline_asset,
                 icon,
                 ledger_entry,
+                provenance,
             })
         })
         .collect();
@@ -417,6 +493,7 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
     let mut inline_assets = Vec::new();
     let mut icon_asset = None;
     let mut ledger_updates = Vec::new();
+    let mut exported_provenances: BTreeMap<String, LockedSlotProvenance> = BTreeMap::new();
     let mut unchanged_count = 0usize;
 
     for res in processed {
@@ -433,6 +510,7 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
         if let Some(entry) = row.ledger_entry {
             ledger_updates.push(entry);
         }
+        exported_provenances.insert(row.item.slot_id.clone(), row.provenance);
         items.push(row.item);
     }
 
@@ -476,15 +554,27 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
     }
     let uifumi_lorebook_block = build_uifumi_lorebook_block(&inline_assets, &axes_summary);
 
+    let lockfile_path = if !options.dry_run && options.write_lockfile {
+        write_atelier_lockfile(
+            workspace_dir,
+            &manifest.name,
+            options.slot_ids.is_some(),
+            exported_provenances,
+        )?
+    } else {
+        None
+    };
+
     Ok(ExportReport {
         dry_run: options.dry_run,
         include_staged: options.include_staged,
-        target_bot_dir: target_bot_dir.to_string_lossy().to_string(),
+        target_bot_dir: path_to_clean_string(&target_bot_dir),
         exported_count: items.len(),
         unchanged_count,
         skipped_empty_count,
         skipped_staged_count,
         illustration_profiles_path,
+        lockfile_path,
         orphaned_outputs,
         pruned_orphans,
         items,
@@ -498,6 +588,49 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
             uifumi_lorebook_block,
         },
     })
+}
+
+fn write_atelier_lockfile(
+    workspace_dir: &Path,
+    workspace_name: &str,
+    is_partial: bool,
+    exported_provenances: BTreeMap<String, LockedSlotProvenance>,
+) -> Result<Option<String>> {
+    let lock_path = workspace_dir.join(LOCKFILE_FILENAME);
+    let existing_bytes = fs::read(&lock_path).ok();
+
+    let mut merged_slots = if is_partial {
+        existing_bytes
+            .as_deref()
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+            .and_then(|raw| from_yaml_str::<AtelierLockfile>(raw).ok())
+            .map(|lf| lf.slots)
+            .unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
+    for (slot_id, prov) in exported_provenances {
+        merged_slots.insert(slot_id, prov);
+    }
+
+    if merged_slots.is_empty() && existing_bytes.is_none() {
+        return Ok(None);
+    }
+
+    let lockfile = AtelierLockfile {
+        version: 1,
+        workspace_name: workspace_name.to_string(),
+        slots: merged_slots,
+    };
+    let mut rendered = serde_saphyr::to_string(&lockfile)
+        .map_err(|err| UibeniError::Export(format!("failed to serialize {LOCKFILE_FILENAME}: {err}")))?;
+    if !rendered.ends_with('\n') {
+        rendered.push('\n');
+    }
+    if existing_bytes.as_deref() != Some(rendered.as_bytes()) {
+        write_atomic(&lock_path, rendered.as_bytes())?;
+    }
+    Ok(Some(path_to_clean_string(&lock_path)))
 }
 
 fn non_empty_trimmed(val: Option<&str>, max_chars: usize) -> Option<String> {
@@ -1349,5 +1482,116 @@ slots:
         assert_eq!(written_json[0]["activeOutfitId"], "SaintessGown");
         assert_eq!(written_json[0]["referenceImageId"], "Temaia_Default");
         assert!(written_json[0]["outfits"][0]["parts"].get("outer").is_none());
+    }
+
+    #[test]
+    fn export_writes_deterministic_lockfile_merges_partial_and_skips_dry_run() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("atelier");
+        let bot = dir.path().join("bot");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&bot).unwrap();
+
+        let manifest_yaml = format!(
+            r#"
+version: 1
+name: lockfile-test
+target:
+  uifumi_bot_dir: "{}"
+axes:
+  emotion:
+    - id: Default
+      fields: {{ tags: "neutral" }}
+    - id: Smile
+      fields: {{ tags: "smile" }}
+rules:
+  - id_template: "Hero_{{{{emotion.id}}}}"
+    role: inline
+    matrix:
+      emotion: all
+"#,
+            bot.to_string_lossy().replace('\\', "/")
+        );
+        fs::write(ws.join("uibeni.yaml"), manifest_yaml).unwrap();
+
+        let mut store = AtelierStore::open(&ws).unwrap();
+        let raw_png = png_with_secret_text_chunk(32, 32, 255, "none");
+        for (cid, sid, seed) in [("c1", "Hero_Default", 101u64), ("c2", "Hero_Smile", 202u64)] {
+            let rel = format!("candidates/{sid}/{cid}.png");
+            write_atomic(&store.runtime_dir().join(&rel), &raw_png).unwrap();
+            let mut rec = make_cand(cid, sid, &rel, &raw_png, 32, 32);
+            rec.seed = seed;
+            rec.recipe = Some(serde_json::json!({ "model": "nai-diffusion-5-full", "seed": seed }));
+            store.insert_candidate_standalone(&rec).unwrap();
+            store.lock_pick(sid, cid).unwrap();
+        }
+        store
+            .set_slot_crop(
+                "Hero_Default",
+                Some(CropRect {
+                    x: 0.0,
+                    y: 0.0,
+                    w: 0.8,
+                    h: 0.8,
+                }),
+                false,
+            )
+            .unwrap();
+
+        let lock_path = ws.join(LOCKFILE_FILENAME);
+
+        let dry = export_workspace(
+            &ws,
+            &ExportOptions {
+                dry_run: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(dry.lockfile_path.is_none());
+        assert!(!lock_path.exists());
+
+        let disabled = export_workspace(
+            &ws,
+            &ExportOptions {
+                write_lockfile: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(disabled.lockfile_path.is_none());
+        assert!(!lock_path.exists());
+
+        let first = export_workspace(&ws, &ExportOptions::default()).unwrap();
+        assert!(first.lockfile_path.is_some());
+        assert!(lock_path.is_file());
+        let first_yaml = fs::read_to_string(&lock_path).unwrap();
+        let parsed: AtelierLockfile = from_yaml_str(&first_yaml).unwrap();
+        assert_eq!(parsed.version, 1);
+        assert_eq!(parsed.workspace_name, "lockfile-test");
+        assert_eq!(parsed.slots.len(), 2);
+        assert_eq!(parsed.slots["Hero_Default"].seed, 101);
+        assert!(parsed.slots["Hero_Default"].crop.is_some());
+        assert_eq!(parsed.slots["Hero_Smile"].seed, 202);
+
+        let repeat = export_workspace(&ws, &ExportOptions::default()).unwrap();
+        assert!(repeat.lockfile_path.is_some());
+        let repeat_yaml = fs::read_to_string(&lock_path).unwrap();
+        assert_eq!(first_yaml, repeat_yaml);
+
+        let partial = export_workspace(
+            &ws,
+            &ExportOptions {
+                slot_ids: Some(vec!["Hero_Smile".into()]),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert!(partial.lockfile_path.is_some());
+        let after_partial: AtelierLockfile =
+            from_yaml_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+        assert_eq!(after_partial.slots.len(), 2);
+        assert!(after_partial.slots.contains_key("Hero_Default"));
+        assert!(after_partial.slots.contains_key("Hero_Smile"));
     }
 }

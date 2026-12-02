@@ -9,6 +9,7 @@ pub const MANIFEST_FILENAME: &str = "uibeni.yaml";
 pub const MANIFEST_VERSION: u32 = 1;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct StudioManifest {
     #[serde(default = "default_version")]
     pub version: u32,
@@ -27,6 +28,8 @@ pub struct StudioManifest {
     pub rules: Vec<SlotRule>,
     #[serde(default)]
     pub slots: Vec<CustomSlot>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub meta: BTreeMap<String, serde_json::Value>,
 }
 
 fn default_version() -> u32 {
@@ -34,6 +37,7 @@ fn default_version() -> u32 {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExportTarget {
     pub uifumi_bot_dir: String,
     #[serde(default = "default_assets_subdir")]
@@ -74,6 +78,7 @@ impl ExportFormat {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AxisItem {
     pub id: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -83,6 +88,7 @@ pub struct AxisItem {
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct AxisPresetSpec {
     #[serde(default)]
     presets: Vec<String>,
@@ -175,6 +181,7 @@ impl<'de> Deserialize<'de> for AxisSelector {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SlotOverride {
     pub when: BTreeMap<String, Vec<String>>,
     #[serde(default)]
@@ -194,6 +201,7 @@ pub struct SlotOverride {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SlotRule {
     #[serde(default)]
     pub name: Option<String>,
@@ -221,6 +229,7 @@ pub struct SlotRule {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OutfitManifestSpec {
     pub id: String,
     #[serde(default)]
@@ -242,6 +251,7 @@ pub struct OutfitManifestSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CharacterManifestSpec {
     pub id: String,
     pub name: String,
@@ -259,6 +269,7 @@ pub struct CharacterManifestSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CustomSlot {
     pub id: String,
     #[serde(default)]
@@ -568,5 +579,44 @@ characters:
 "#;
         let err = parse_manifest(bad_yaml).unwrap_err().to_string();
         assert!(err.contains("active_outfit 'TypoOutfit'"), "err={err}");
+    }
+
+    #[test]
+    fn denies_unknown_fields_and_allows_explicit_meta() {
+        let typo_root = r#"
+version: 1
+name: typo-test
+character: []
+"#;
+        assert!(parse_manifest(typo_root).is_err());
+
+        let typo_axis_item = r#"
+version: 1
+name: typo-axis
+axes:
+  outfit:
+    - id: Home
+      top: "missing fields wrapper"
+"#;
+        assert!(parse_manifest(typo_axis_item).is_err());
+
+        let typo_rule = r#"
+version: 1
+name: typo-rule
+rules:
+  - id_template: "Hero"
+    exclude_combo: []
+"#;
+        assert!(parse_manifest(typo_rule).is_err());
+
+        let with_meta = r#"
+version: 1
+name: meta-ok
+meta:
+  author: "jaeyeon"
+  notes: "custom metadata allowed here"
+"#;
+        let parsed = parse_manifest(with_meta).unwrap();
+        assert_eq!(parsed.meta["author"], serde_json::json!("jaeyeon"));
     }
 }
