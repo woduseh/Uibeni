@@ -9,6 +9,8 @@
     "test:web": "vitest run",
     "check": "biome check web && tsc --noEmit",
     "format": "biome check --write web",
+    "verify": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify.ps1",
+    "verify:release": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify.ps1 -Release",
     "install:local": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1 -InstallOnly",
     "release": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/release.ps1"
   },

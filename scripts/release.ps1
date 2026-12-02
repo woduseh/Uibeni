@@ -99,14 +99,11 @@ try {
   if ($InstallOnly) {
     $targetVersion = $currentVersion
     if (-not $SkipChecks) {
-      Run-Step 'Frontend check' { npm.cmd run check }
+      Run-Step 'Verify workspace & release build' { & (Join-Path $PSScriptRoot 'verify.ps1') -Release }
+    } else {
+      Run-Step 'Frontend build' { npm.cmd run build:web }
+      Run-Step 'Incremental release build' { cargo build --workspace --release }
     }
-    Run-Step 'Frontend build' { npm.cmd run build:web }
-    if (-not $SkipChecks) {
-      Run-Step 'Rust clippy' { cargo clippy --workspace --all-targets -- -D warnings }
-      Run-Step 'Rust tests' { cargo test --workspace }
-    }
-    Run-Step 'Incremental release build' { cargo build --workspace --release }
     $relDir = Join-Path $RepoRoot 'target\release'
     Verify-McpBinary (Join-Path $relDir $CliExeName) $targetVersion
     if ($DryRun) {
@@ -156,10 +153,7 @@ try {
     Write-Output "  Version: $currentVersion -> $Version (tag $tag)"
     Write-Output "  BinDir:  $BinDir"
     if (-not $SkipChecks) {
-      Run-Step 'Frontend check' { npm.cmd run check }
-      Run-Step 'Frontend build' { npm.cmd run build:web }
-      Run-Step 'Rust clippy' { cargo clippy --workspace --all-targets -- -D warnings }
-      Run-Step 'Rust tests' { cargo test --workspace }
+      Run-Step 'Verify workspace' { & (Join-Path $PSScriptRoot 'verify.ps1') }
     }
     Write-Output "DRY RUN PASS"
     return
@@ -201,15 +195,11 @@ for fname in ('package.json', 'package-lock.json'):
   }
 
   if (-not $SkipChecks) {
-    Run-Step 'Frontend check' { npm.cmd run check }
+    Run-Step 'Verify workspace & release build' { & (Join-Path $PSScriptRoot 'verify.ps1') -Release }
+  } else {
+    Run-Step 'Frontend build' { npm.cmd run build:web }
+    Run-Step 'Incremental release build' { cargo build --workspace --release }
   }
-  Run-Step 'Frontend build' { npm.cmd run build:web }
-  if (-not $SkipChecks) {
-    Run-Step 'Rust clippy' { cargo clippy --workspace --all-targets -- -D warnings }
-    Run-Step 'Rust tests' { cargo test --workspace }
-  }
-
-  Run-Step 'Incremental release build' { cargo build --workspace --release }
   $relDir = Join-Path $RepoRoot 'target\release'
   $cliExe = Join-Path $relDir $CliExeName
   $studioExe = Join-Path $relDir $StudioExeName

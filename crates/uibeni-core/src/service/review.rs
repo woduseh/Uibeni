@@ -114,6 +114,128 @@ pub struct ReviewRequest {
     pub dialogue_bar: Option<bool>,
 }
 
+pub fn review_summary(req: &ReviewRequest) -> Result<Value> {
+    let ws = Path::new(&req.workspace_dir);
+    let manifest = load_manifest(ws)?;
+    let plan = resolve_slot_plan(&manifest)?;
+    let ws_display = clean_display_path(ws);
+    let rt_clean_path = PathBuf::from(&ws_display).join(UIBENI_RUNTIME_DIR);
+    let store_opt = AtelierStore::open_read_only(ws)?;
+    let selections = match &store_opt {
+        Some(s) => s.list_selections()?,
+        None => BTreeMap::new(),
+    };
+    let counts = match &store_opt {
+        Some(s) => s.queue_counts(None)?,
+        None => QueueCounts::default(),
+    };
+    let last_errors = match &store_opt {
+        Some(s) => s.latest_error_jobs_by_slot(req.slot_id.as_deref())?,
+        None => BTreeMap::new(),
+    };
+    let include_rejected = req.include_rejected.unwrap_or(false);
+    let mut all_cands = if req.slot_id.is_none() {
+        match &store_opt {
+            Some(s) => Some(s.list_all_candidates(include_rejected)?),
+            None => Some(BTreeMap::new()),
+        }
+    } else {
+        None
+    };
+    let slot_ids_filter: Option<BTreeSet<&str>> = req
+        .slot_ids
+        .as_ref()
+        .filter(|ids| !ids.is_empty())
+        .map(|ids| ids.iter().map(String::as_str).collect());
+    let slot_needle = req
+        .slot_filter
+        .as_deref()
+        .map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| !s.is_empty());
+
+    let mut slots_json = Vec::new();
+    for slot in &plan.slots {
+        if let Some(ref target_id) = req.slot_id {
+            if &slot.id != target_id {
+                continue;
+            }
+        } else {
+            if let Some(ref set) = slot_ids_filter {
+                if !set.contains(slot.id.as_str()) {
+                    continue;
+                }
+            }
+            if let Some(ref needle) = slot_needle {
+                if !slot.id.to_ascii_lowercase().contains(needle) {
+                    continue;
+                }
+            }
+        }
+        let sel = selections
+            .get(&slot.id)
+            .map(|s| s.state.clone())
+            .unwrap_or_default();
+        let cands = if let Some(ref mut map) = all_cands {
+            map.remove(&slot.id).unwrap_or_default()
+        } else {
+            match &store_opt {
+                Some(s) => s.list_candidates(&slot.id, include_rejected)?,
+                None => Vec::new(),
+            }
+        };
+        let selected_image_path = match sel.candidate_id() {
+            Some(cid) => cands
+                .iter()
+                .find(|c| c.id == cid)
+                .map(|c| c.file_rel_path.clone())
+                .or_else(|| {
+                    store_opt
+                        .as_ref()
+                        .and_then(|s| s.get_candidate(cid).ok().flatten())
+                        .map(|c| c.file_rel_path)
+                })
+                .map(|rel| Value::String(join_clean_path(&rt_clean_path, &rel)))
+                .unwrap_or(Value::Null),
+            None => Value::Null,
+        };
+        let latest_cand = cands
+            .iter()
+            .rev()
+            .find(|c| !c.rejected)
+            .or_else(|| cands.last());
+        let latest_candidate_id = latest_cand
+            .map(|c| Value::String(c.id.clone()))
+            .unwrap_or(Value::Null);
+        let latest_candidate_path = latest_cand
+            .map(|c| Value::String(join_clean_path(&rt_clean_path, &c.file_rel_path)))
+            .unwrap_or(Value::Null);
+        let last_error = last_errors
+            .get(&slot.id)
+            .map(serde_json::to_value)
+            .transpose()?
+            .unwrap_or(Value::Null);
+        slots_json.push(json!({
+            "slot_id": slot.id,
+            "role": slot.role,
+            "depth": slot.depth,
+            "is_anchor": slot.is_anchor,
+            "depends_on": slot.depends_on,
+            "selection": sel,
+            "selected_image_path": selected_image_path,
+            "latest_candidate_id": latest_candidate_id,
+            "latest_candidate_path": latest_candidate_path,
+            "last_error": last_error,
+            "candidate_count": cands.len(),
+            "candidates": cands,
+        }));
+    }
+    Ok(json!({
+        "workspace_name": manifest.name,
+        "queue_counts": counts,
+        "slots": slots_json,
+    }))
+}
+
 pub fn handle_review(
     req: &ReviewRequest,
     runtime: &RuntimeConfig,
@@ -121,126 +243,7 @@ pub fn handle_review(
 ) -> Result<Value> {
     let ws = Path::new(&req.workspace_dir);
     match req.action.as_str() {
-        "summary" => {
-            let manifest = load_manifest(ws)?;
-            let plan = resolve_slot_plan(&manifest)?;
-            let ws_display = clean_display_path(ws);
-            let rt_clean_path = PathBuf::from(&ws_display).join(UIBENI_RUNTIME_DIR);
-            let store_opt = AtelierStore::open_read_only(ws)?;
-            let selections = match &store_opt {
-                Some(s) => s.list_selections()?,
-                None => BTreeMap::new(),
-            };
-            let counts = match &store_opt {
-                Some(s) => s.queue_counts(None)?,
-                None => QueueCounts::default(),
-            };
-            let last_errors = match &store_opt {
-                Some(s) => s.latest_error_jobs_by_slot(req.slot_id.as_deref())?,
-                None => BTreeMap::new(),
-            };
-            let include_rejected = req.include_rejected.unwrap_or(false);
-            let mut all_cands = if req.slot_id.is_none() {
-                match &store_opt {
-                    Some(s) => Some(s.list_all_candidates(include_rejected)?),
-                    None => Some(BTreeMap::new()),
-                }
-            } else {
-                None
-            };
-            let slot_ids_filter: Option<BTreeSet<&str>> = req
-                .slot_ids
-                .as_ref()
-                .filter(|ids| !ids.is_empty())
-                .map(|ids| ids.iter().map(String::as_str).collect());
-            let slot_needle = req
-                .slot_filter
-                .as_deref()
-                .map(|s| s.trim().to_ascii_lowercase())
-                .filter(|s| !s.is_empty());
-
-            let mut slots_json = Vec::new();
-            for slot in &plan.slots {
-                if let Some(ref target_id) = req.slot_id {
-                    if &slot.id != target_id {
-                        continue;
-                    }
-                } else {
-                    if let Some(ref set) = slot_ids_filter {
-                        if !set.contains(slot.id.as_str()) {
-                            continue;
-                        }
-                    }
-                    if let Some(ref needle) = slot_needle {
-                        if !slot.id.to_ascii_lowercase().contains(needle) {
-                            continue;
-                        }
-                    }
-                }
-                let sel = selections
-                    .get(&slot.id)
-                    .map(|s| s.state.clone())
-                    .unwrap_or_default();
-                let cands = if let Some(ref mut map) = all_cands {
-                    map.remove(&slot.id).unwrap_or_default()
-                } else {
-                    match &store_opt {
-                        Some(s) => s.list_candidates(&slot.id, include_rejected)?,
-                        None => Vec::new(),
-                    }
-                };
-                let selected_image_path = match sel.candidate_id() {
-                    Some(cid) => cands
-                        .iter()
-                        .find(|c| c.id == cid)
-                        .map(|c| c.file_rel_path.clone())
-                        .or_else(|| {
-                            store_opt
-                                .as_ref()
-                                .and_then(|s| s.get_candidate(cid).ok().flatten())
-                                .map(|c| c.file_rel_path)
-                        })
-                        .map(|rel| Value::String(join_clean_path(&rt_clean_path, &rel)))
-                        .unwrap_or(Value::Null),
-                    None => Value::Null,
-                };
-                let latest_cand = cands
-                    .iter()
-                    .rev()
-                    .find(|c| !c.rejected)
-                    .or_else(|| cands.last());
-                let latest_candidate_id = latest_cand
-                    .map(|c| Value::String(c.id.clone()))
-                    .unwrap_or(Value::Null);
-                let latest_candidate_path = latest_cand
-                    .map(|c| Value::String(join_clean_path(&rt_clean_path, &c.file_rel_path)))
-                    .unwrap_or(Value::Null);
-                let last_error = last_errors
-                    .get(&slot.id)
-                    .map(serde_json::to_value)
-                    .transpose()?
-                    .unwrap_or(Value::Null);
-                slots_json.push(json!({
-                    "slot_id": slot.id,
-                    "role": slot.role,
-                    "depth": slot.depth,
-                    "is_anchor": slot.is_anchor,
-                    "depends_on": slot.depends_on,
-                    "selection": sel,
-                    "selected_image_path": selected_image_path,
-                    "latest_candidate_id": latest_candidate_id,
-                    "latest_candidate_path": latest_candidate_path,
-                    "last_error": last_error,
-                    "candidate_count": cands.len(),
-                    "candidates": cands,
-                }));
-            }
-            Ok(json!({
-                "workspace_name": manifest.name,
-                "queue_counts": counts,
-                "slots": slots_json,
-            }))
-        }
+        "summary" => review_summary(req),
         "contact_sheet" => {
             let include_rejected = req.include_rejected.unwrap_or(false);
             let sheet_opts = ContactSheetOptions {
