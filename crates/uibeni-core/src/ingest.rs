@@ -106,7 +106,7 @@ pub struct IngestReport {
 pub fn prepare_edit(workspace_dir: &Path, req: &PrepareEditRequest) -> Result<PrepareEditReport> {
     let manifest = load_manifest(workspace_dir)?;
     let plan = resolve_slot_plan(&manifest)?;
-    let store = AtelierStore::open(workspace_dir)?;
+    let store_opt = AtelierStore::open_read_only(workspace_dir)?;
 
     let mut requested_ids = Vec::new();
     if let Some(ref single) = req.slot_id {
@@ -153,39 +153,13 @@ pub fn prepare_edit(workspace_dir: &Path, req: &PrepareEditRequest) -> Result<Pr
         let mut anchor_width = None;
         let mut anchor_height = None;
 
-        if let Some(ref dep_slot) = anchor_slot_id {
-            if let Some((cand, src_path)) = store.resolve_winner_file(dep_slot)? {
-                let resolved_path = if let Some(ref dir) = stage_path {
-                    let ext = src_path
-                        .extension()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("png");
-                    let dest = dir.join(format!("{}__REF.{ext}", slot.id));
-                    fs::copy(&src_path, &dest)?;
-                    dest
-                } else {
-                    src_path
-                };
-                anchor_candidate_id = Some(cand.id);
-                anchor_image_path = Some(path_to_clean_string(&resolved_path));
-                anchor_width = Some(cand.width);
-                anchor_height = Some(cand.height);
-            }
-        }
-
         let explicit_target = if requested_ids.len() == 1 {
-            req.candidate_id.as_deref()
+            req.candidate_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
         } else {
             None
-        };
-        let target_cand_id = if let Some(raw_cid) = explicit_target {
-            Some(resolve_candidate_id_or_badge(&store, &slot.id, raw_cid)?)
-        } else {
-            store
-                .get_selection(&slot.id)?
-                .state
-                .candidate_id()
-                .map(ToString::to_string)
         };
 
         let mut target_candidate_id = None;
@@ -193,27 +167,65 @@ pub fn prepare_edit(workspace_dir: &Path, req: &PrepareEditRequest) -> Result<Pr
         let mut target_width = None;
         let mut target_height = None;
 
-        if let Some(ref cid) = target_cand_id {
-            if let Some(cand) = store.get_candidate(cid)? {
-                let src_path = store.runtime_dir().join(&cand.file_rel_path);
-                if src_path.is_file() {
+        if let Some(ref store) = store_opt {
+            if let Some(ref dep_slot) = anchor_slot_id {
+                if let Some((cand, src_path)) = store.resolve_winner_file(dep_slot)? {
                     let resolved_path = if let Some(ref dir) = stage_path {
                         let ext = src_path
                             .extension()
                             .and_then(|s| s.to_str())
                             .unwrap_or("png");
-                        let dest = dir.join(format!("{}__TARGET_{}.{ext}", slot.id, cand.id));
+                        let dest = dir.join(format!("{}__REF.{ext}", slot.id));
                         fs::copy(&src_path, &dest)?;
                         dest
                     } else {
                         src_path
                     };
-                    target_candidate_id = Some(cand.id);
-                    target_image_path = Some(path_to_clean_string(&resolved_path));
-                    target_width = Some(cand.width);
-                    target_height = Some(cand.height);
+                    anchor_candidate_id = Some(cand.id);
+                    anchor_image_path = Some(path_to_clean_string(&resolved_path));
+                    anchor_width = Some(cand.width);
+                    anchor_height = Some(cand.height);
                 }
             }
+
+            let target_cand_id = if let Some(raw_cid) = explicit_target {
+                Some(resolve_candidate_id_or_badge(store, &slot.id, raw_cid)?)
+            } else if let Some(cid) = store.get_selection(&slot.id)?.state.candidate_id() {
+                Some(cid.to_string())
+            } else {
+                store
+                    .list_candidates(&slot.id, false)?
+                    .last()
+                    .map(|c| c.id.clone())
+            };
+
+            if let Some(ref cid) = target_cand_id {
+                if let Some(cand) = store.get_candidate(cid)? {
+                    let src_path = store.runtime_dir().join(&cand.file_rel_path);
+                    if src_path.is_file() {
+                        let resolved_path = if let Some(ref dir) = stage_path {
+                            let ext = src_path
+                                .extension()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("png");
+                            let dest = dir.join(format!("{}__TARGET_{}.{ext}", slot.id, cand.id));
+                            fs::copy(&src_path, &dest)?;
+                            dest
+                        } else {
+                            src_path
+                        };
+                        target_candidate_id = Some(cand.id);
+                        target_image_path = Some(path_to_clean_string(&resolved_path));
+                        target_width = Some(cand.width);
+                        target_height = Some(cand.height);
+                    }
+                }
+            }
+        } else if let Some(raw_cid) = explicit_target {
+            return Err(UibeniError::NotFound(format!(
+                "candidate '{raw_cid}' not found for slot '{}'",
+                slot.id
+            )));
         }
 
         items.push(PrepareEditItem {
@@ -233,7 +245,7 @@ pub fn prepare_edit(workspace_dir: &Path, req: &PrepareEditRequest) -> Result<Pr
     }
 
     Ok(PrepareEditReport {
-        stage_dir: stage_path.map(|p| p.to_string_lossy().to_string()),
+        stage_dir: stage_path.as_deref().map(path_to_clean_string),
         items,
     })
 }
@@ -1155,5 +1167,66 @@ mod tests {
         assert_eq!(blended.get_pixel(150, 190), base.get_pixel(150, 190));
         let center_px = blended.get_pixel(80, 70).0;
         assert!(center_px[0] > 180, "expected edited core red pixel, got {center_px:?}");
+    }
+
+    #[test]
+    fn prepare_edit_is_read_only_and_falls_back_to_latest_active_candidate() {
+        let dir = tempdir().expect("tempdir");
+        init_workspace_with_options(dir.path(), "prep-test", None, InitPreset::Hybrid)
+            .expect("init");
+
+        let empty_report = prepare_edit(
+            dir.path(),
+            &PrepareEditRequest {
+                slot_id: Some("Char_Home_default".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("prepare_edit on fresh atelier");
+        assert!(!dir.path().join(".uibeni").exists());
+        assert_eq!(empty_report.items.len(), 1);
+        assert!(empty_report.items[0].target_candidate_id.is_none());
+        assert!(empty_report.items[0].target_image_path.is_none());
+
+        let mut store = AtelierStore::open(dir.path()).expect("open");
+        let img = RgbaImage::from_pixel(64, 64, Rgba([80, 120, 160, 255]));
+        let bytes = make_png_bytes(&img);
+        for (cid, ts_offset) in [("cand_first", 0i64), ("cand_latest", 50i64)] {
+            let rel = format!("candidates/Char_Home_default/{cid}.png");
+            write_atomic(&store.runtime_dir().join(&rel), &bytes).expect("write cand");
+            let mut rec = base_cand(cid, "Char_Home_default", &rel, &bytes);
+            rec.created_at += ts_offset;
+            store.insert_candidate_standalone(&rec).expect("insert");
+        }
+
+        let fallback = prepare_edit(
+            dir.path(),
+            &PrepareEditRequest {
+                slot_ids: Some(vec!["Char_Home_default".to_string()]),
+                ..Default::default()
+            },
+        )
+        .expect("prepare_edit fallback");
+        assert_eq!(
+            fallback.items[0].target_candidate_id.as_deref(),
+            Some("cand_latest")
+        );
+        assert!(fallback.items[0].target_image_path.is_some());
+
+        store
+            .stage_pick("Char_Home_default", "cand_first")
+            .expect("stage first");
+        let staged = prepare_edit(
+            dir.path(),
+            &PrepareEditRequest {
+                slot_id: Some("Char_Home_default".to_string()),
+                ..Default::default()
+            },
+        )
+        .expect("prepare_edit prefers staged");
+        assert_eq!(
+            staged.items[0].target_candidate_id.as_deref(),
+            Some("cand_first")
+        );
     }
 }

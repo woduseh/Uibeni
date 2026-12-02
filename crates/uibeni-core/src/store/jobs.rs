@@ -364,6 +364,58 @@ impl AtelierStore {
         Ok(())
     }
 
+    pub fn mark_novelai_job_sending(&mut self, job_id: &str) -> Result<()> {
+        let now = now_epoch_ms();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE jobs SET status = 'running', updated_at = ?1
+             WHERE id = ?2 AND status = 'queued'",
+            params![now, job_id],
+        )?;
+        if updated == 0 {
+            let current_status: Option<String> = tx
+                .query_row(
+                    "SELECT status FROM jobs WHERE id = ?1",
+                    params![job_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if current_status.as_deref() == Some("cancelled") {
+                return Err(UibeniError::Backend {
+                    backend: "novelai",
+                    code: "NOVELAI_CANCELLED".to_string(),
+                    message: "job cancelled before send".to_string(),
+                    uncertain: false,
+                });
+            }
+            return Err(UibeniError::Database(format!(
+                "job '{job_id}' could not transition queued -> running"
+            )));
+        }
+        bump_studio_rev_in_tx(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn requeue_running_job_for_retry(&mut self, job_id: &str) -> Result<bool> {
+        let now = now_epoch_ms();
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let updated = tx.execute(
+            "UPDATE jobs SET status = 'queued', updated_at = ?1
+             WHERE id = ?2 AND status = 'running'",
+            params![now, job_id],
+        )?;
+        if updated > 0 {
+            bump_studio_rev_in_tx(&tx)?;
+        }
+        tx.commit()?;
+        Ok(updated > 0)
+    }
+
     pub fn complete_job_with_candidate(
         &mut self,
         job_id: &str,

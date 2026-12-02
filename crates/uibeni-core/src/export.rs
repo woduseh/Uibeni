@@ -554,11 +554,15 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
     }
     let uifumi_lorebook_block = build_uifumi_lorebook_block(&inline_assets, &axes_summary);
 
+    let planned_slot_ids: BTreeSet<&str> = plan.slots.iter().map(|s| s.id.as_str()).collect();
+    let pruned_set: BTreeSet<&str> = pruned_orphans.iter().map(String::as_str).collect();
     let lockfile_path = if !options.dry_run && options.write_lockfile {
         write_atelier_lockfile(
             workspace_dir,
+            &target_bot_dir,
             &manifest.name,
-            options.slot_ids.is_some(),
+            &planned_slot_ids,
+            &pruned_set,
             exported_provenances,
         )?
     } else {
@@ -592,23 +596,35 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
 
 fn write_atelier_lockfile(
     workspace_dir: &Path,
+    target_bot_dir: &Path,
     workspace_name: &str,
-    is_partial: bool,
+    planned_slot_ids: &BTreeSet<&str>,
+    pruned_orphans: &BTreeSet<&str>,
     exported_provenances: BTreeMap<String, LockedSlotProvenance>,
 ) -> Result<Option<String>> {
     let lock_path = workspace_dir.join(LOCKFILE_FILENAME);
     let existing_bytes = fs::read(&lock_path).ok();
 
-    let mut merged_slots = if is_partial {
-        existing_bytes
-            .as_deref()
-            .and_then(|bytes| std::str::from_utf8(bytes).ok())
-            .and_then(|raw| from_yaml_str::<AtelierLockfile>(raw).ok())
-            .map(|lf| lf.slots)
-            .unwrap_or_default()
-    } else {
-        BTreeMap::new()
-    };
+    let mut merged_slots: BTreeMap<String, LockedSlotProvenance> = existing_bytes
+        .as_deref()
+        .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        .and_then(|raw| from_yaml_str::<AtelierLockfile>(raw).ok())
+        .map(|lf| {
+            lf.slots
+                .into_iter()
+                .filter(|(slot_id, prov)| {
+                    planned_slot_ids.contains(slot_id.as_str())
+                        && !pruned_orphans.contains(prov.output_rel_path.as_str())
+                        && target_bot_dir
+                            .join(
+                                prov.output_rel_path
+                                    .replace('/', std::path::MAIN_SEPARATOR_STR),
+                            )
+                            .is_file()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     for (slot_id, prov) in exported_provenances {
         merged_slots.insert(slot_id, prov);
     }
@@ -1593,5 +1609,46 @@ rules:
         assert_eq!(after_partial.slots.len(), 2);
         assert!(after_partial.slots.contains_key("Hero_Default"));
         assert!(after_partial.slots.contains_key("Hero_Smile"));
+
+        store.unlock_slot("Hero_Smile").unwrap();
+        let after_unlock_export = export_workspace(&ws, &ExportOptions::default()).unwrap();
+        assert_eq!(after_unlock_export.skipped_staged_count, 1);
+        let after_unlock_lock: AtelierLockfile =
+            from_yaml_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+        assert_eq!(after_unlock_lock.slots.len(), 2);
+        assert_eq!(after_unlock_lock.slots["Hero_Smile"].seed, 202);
+
+        let reduced_manifest = format!(
+            r#"
+version: 1
+name: lockfile-test
+target:
+  uifumi_bot_dir: "{}"
+axes:
+  emotion:
+    - id: Default
+      fields: {{ tags: "neutral" }}
+rules:
+  - id_template: "Hero_{{{{emotion.id}}}}"
+    role: inline
+    matrix:
+      emotion: all
+"#,
+            bot.to_string_lossy().replace('\\', "/")
+        );
+        fs::write(ws.join("uibeni.yaml"), reduced_manifest).unwrap();
+        export_workspace(
+            &ws,
+            &ExportOptions {
+                prune_orphans: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let after_remove_lock: AtelierLockfile =
+            from_yaml_str(&fs::read_to_string(&lock_path).unwrap()).unwrap();
+        assert_eq!(after_remove_lock.slots.len(), 1);
+        assert!(after_remove_lock.slots.contains_key("Hero_Default"));
+        assert!(!after_remove_lock.slots.contains_key("Hero_Smile"));
     }
 }

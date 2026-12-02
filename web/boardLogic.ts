@@ -44,14 +44,79 @@ export function reconcileAxisSelection(
   return { rowAxis: nextRow, colAxis: nextCol };
 }
 
+export function computeHasUnreviewedRefine(slot: StudioSlotView): boolean {
+  if (slot.selection.state !== 'staged') {
+    return false;
+  }
+  const selectedId = slot.selection.candidate_id;
+  return slot.candidates.some((c) => !c.rejected && c.parent_candidate_id === selectedId);
+}
+
 export function recalcSnapshot(snap: StudioSnapshot): StudioSnapshot {
+  const winnerPathBySlot = new Map<string, string>();
+  for (const slot of snap.slots) {
+    const cid = slotSelectionCandidateId(slot);
+    if (!cid) continue;
+    const cand = slot.candidates.find((c) => c.id === cid);
+    if (cand) {
+      winnerPathBySlot.set(slot.id, cand.abs_path);
+    }
+  }
+
+  let slotsChanged = false;
+  const nextSlots = snap.slots.map((slot) => {
+    const nextRefine = computeHasUnreviewedRefine(slot);
+    let nextRefPath = slot.ref_image_path;
+    let nextRefLabel = slot.ref_label;
+
+    if (slot.depends_on.length > 0) {
+      let matchedDep: string | null = null;
+      let matchedPath: string | null = null;
+      for (const dep of slot.depends_on) {
+        const depPath = winnerPathBySlot.get(dep);
+        if (depPath) {
+          matchedDep = dep;
+          matchedPath = depPath;
+          break;
+        }
+      }
+      if (matchedDep && matchedPath) {
+        nextRefPath = matchedPath;
+        nextRefLabel = matchedDep;
+      } else if (slot.ref_label && slot.depends_on.includes(slot.ref_label)) {
+        nextRefPath = null;
+        nextRefLabel = null;
+      }
+    }
+
+    if (
+      slot.has_unreviewed_refine !== nextRefine ||
+      slot.ref_image_path !== nextRefPath ||
+      slot.ref_label !== nextRefLabel
+    ) {
+      slotsChanged = true;
+      return {
+        ...slot,
+        has_unreviewed_refine: nextRefine,
+        ref_image_path: nextRefPath,
+        ref_label: nextRefLabel,
+      };
+    }
+    return slot;
+  });
+
+  const resolvedSlots = slotsChanged ? nextSlots : snap.slots;
   let empty = 0;
   let staged = 0;
   let locked = 0;
   let uncertain = 0;
+  let anchors = 0;
   let anlas = 0;
 
-  for (const slot of snap.slots) {
+  for (const slot of resolvedSlots) {
+    if (slot.is_anchor) {
+      anchors += 1;
+    }
     if (slot.selection.state === 'empty') {
       empty += 1;
       anlas += slot.estimated_anlas;
@@ -67,8 +132,9 @@ export function recalcSnapshot(snap: StudioSnapshot): StudioSnapshot {
 
   return {
     ...snap,
-    total_slots: snap.slots.length,
-    anchor_slots: snap.slots.filter((s) => s.is_anchor).length,
+    slots: resolvedSlots,
+    total_slots: resolvedSlots.length,
+    anchor_slots: anchors,
     empty_slots: empty,
     staged_slots: staged,
     locked_slots: locked,

@@ -6,6 +6,7 @@ import {
   isSameWorkspaceDir,
   navigateBoardKey,
   patchSnapshotThumbs,
+  recalcSnapshot,
   reconcileAxisSelection,
 } from '../boardLogic';
 import { slotStatusText } from '../components/SlotBoard';
@@ -295,5 +296,66 @@ describe('boardLogic & slotStatusText', () => {
     const plainStaged = snap.slots.find((s) => s.id === 'Char_School_Smile');
     expect(withRefine && slotStatusText(withRefine)).toBe('리파인 대기');
     expect(plainStaged && slotStatusText(plainStaged)).toBe('가승인');
+  });
+
+  it('recomputes has_unreviewed_refine and dependent winner refs during optimistic recalcSnapshot', () => {
+    const snap = makeTestSnapshot();
+    const synced = recalcSnapshot(snap);
+    const schoolSmileRef = synced.slots.find((s) => s.id === 'Char_School_Smile');
+    expect(schoolSmileRef?.ref_label).toBe('Char_School_Default');
+    expect(schoolSmileRef?.ref_image_path).toBe('C:/atelier/.uibeni/candidates/c_school_def.png');
+
+    const stagedChild = recalcSnapshot({
+      ...synced,
+      slots: synced.slots.map((s) =>
+        s.id === 'Char_Home_Smile'
+          ? { ...s, selection: { state: 'staged', candidate_id: 'c_smile_2' } }
+          : s,
+      ),
+    });
+    expect(stagedChild.slots.find((s) => s.id === 'Char_Home_Smile')?.has_unreviewed_refine).toBe(
+      false,
+    );
+    expect(stagedChild.slots.find((s) => s.id === 'Char_School_Smile')).toBe(schoolSmileRef);
+
+    const lockedParent = recalcSnapshot({
+      ...synced,
+      slots: synced.slots.map((s) =>
+        s.id === 'Char_Home_Smile'
+          ? { ...s, selection: { state: 'locked', candidate_id: 'c_smile_1' } }
+          : s,
+      ),
+    });
+    expect(lockedParent.slots.find((s) => s.id === 'Char_Home_Smile')?.has_unreviewed_refine).toBe(
+      false,
+    );
+
+    const rejectedChild = recalcSnapshot({
+      ...synced,
+      slots: synced.slots.map((s) =>
+        s.id === 'Char_Home_Smile'
+          ? { ...s, candidates: s.candidates.filter((c) => c.id !== 'c_smile_2') }
+          : s,
+      ),
+    });
+    expect(rejectedChild.slots.find((s) => s.id === 'Char_Home_Smile')?.has_unreviewed_refine).toBe(
+      false,
+    );
+
+    const clearedAnchor = recalcSnapshot({
+      ...synced,
+      slots: synced.slots.map((s) =>
+        s.id === 'Char_Home_Default'
+          ? { ...s, selection: { state: 'empty' } }
+          : s.id === 'Char_School_Smile'
+            ? { ...s, ref_image_path: 'C:/atelier/refs/static.png', ref_label: 'static.png' }
+            : s,
+      ),
+    });
+    expect(clearedAnchor.slots.find((s) => s.id === 'Char_Home_Smile')?.ref_image_path).toBeNull();
+    expect(clearedAnchor.slots.find((s) => s.id === 'Char_Home_Smile')?.ref_label).toBeNull();
+    expect(clearedAnchor.slots.find((s) => s.id === 'Char_School_Smile')?.ref_label).toBe(
+      'Char_School_Default',
+    );
   });
 });

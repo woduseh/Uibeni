@@ -1636,3 +1636,103 @@ rules:
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
 }
+
+#[test]
+fn novelai_429_busy_retries_with_backoff_and_succeeds() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", server.server_addr());
+
+    let gen_hits = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let gen_hits_bg = Arc::clone(&gen_hits);
+    let stop_bg = Arc::clone(&stop);
+
+    let sample_zip = zip_single_png(&make_png_bytes(320, 480, [140, 180, 220, 255]));
+
+    let handle = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            let Ok(Some(req)) = server.recv_timeout(std::time::Duration::from_millis(50)) else {
+                continue;
+            };
+            if req.url() == "/ai/generate-image" {
+                let attempt = gen_hits_bg.fetch_add(1, Ordering::SeqCst);
+                if attempt < 2 {
+                    let resp = Response::from_string(
+                        r#"{"statusCode":429,"message":"Concurrent generation is locked"}"#,
+                    )
+                    .with_status_code(429)
+                    .with_header(
+                        Header::from_bytes("Content-Type", "application/json").unwrap(),
+                    );
+                    let _ = req.respond(resp);
+                } else {
+                    let resp = Response::from_data(sample_zip.clone()).with_header(
+                        Header::from_bytes("Content-Type", "application/zip").unwrap(),
+                    );
+                    let _ = req.respond(resp);
+                }
+            } else {
+                let _ = req.respond(Response::from_string("not found").with_status_code(404));
+            }
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let ws = dir.path();
+    fs::create_dir_all(ws.join("profiles")).unwrap();
+    fs::write(
+        ws.join("uibeni.yaml"),
+        r#"
+version: 1
+name: nai-busy-retry
+default_profile: profiles/nai.yaml
+rules:
+  - id_template: "Hero_default"
+"#,
+    )
+    .unwrap();
+    fs::write(
+        ws.join("profiles/nai.yaml"),
+        r#"
+backend: novelai
+model: nai-diffusion-5-full
+width: 832
+height: 1216
+steps: 28
+jitter_min_ms: 0
+jitter_max_ms: 0
+base_caption: "1girl, solo"
+"#,
+    )
+    .unwrap();
+
+    let runtime = RuntimeConfig::for_tests(
+        base_url,
+        Some("pst-fake".into()),
+        "http://127.0.0.1:1".into(),
+    );
+    let res = handle_batch(
+        &BatchRequest {
+            workspace_dir: ws.to_string_lossy().to_string(),
+            action: "enqueue".into(),
+            slot_ids: Some(vec!["Hero_default".into()]),
+            samples_per_slot: Some(1),
+            ..Default::default()
+        },
+        &runtime,
+        &fast_worker_launcher(),
+    )
+    .unwrap();
+
+    assert_eq!(gen_hits.load(Ordering::SeqCst), 3);
+    assert_eq!(res["counts"]["completed"], json!(1));
+    assert_eq!(res["counts"]["failed"], json!(0));
+    assert_eq!(res["counts"]["uncertain"], json!(0));
+
+    let store = AtelierStore::open_read_only(ws).unwrap().unwrap();
+    let cands = store.list_candidates("Hero_default", false).unwrap();
+    assert_eq!(cands.len(), 1);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}

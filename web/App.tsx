@@ -493,28 +493,19 @@ export function App({ client: injectedClient }: AppProps = {}) {
     async (slot: StudioSlotView, candidateId: string) => {
       if (!snapshot) return;
       const prevSnap = snapshot;
-      const pickedCand = slot.candidates.find((c) => c.id === candidateId);
       setErrorMessage(null);
       setSnapshot((prev) =>
         prev
           ? recalcSnapshot({
               ...prev,
-              slots: prev.slots.map((s) => {
-                if (s.id === slot.id) {
-                  return {
-                    ...s,
-                    selection: { state: 'locked', candidate_id: candidateId },
-                  };
-                }
-                if (s.depends_on.includes(slot.id) && pickedCand) {
-                  return {
-                    ...s,
-                    ref_image_path: pickedCand.abs_path,
-                    ref_label: slot.id,
-                  };
-                }
-                return s;
-              }),
+              slots: prev.slots.map((s) =>
+                s.id === slot.id
+                  ? {
+                      ...s,
+                      selection: { state: 'locked', candidate_id: candidateId },
+                    }
+                  : s,
+              ),
             })
           : prev,
       );
