@@ -19,6 +19,49 @@
       }
     }
   },
+  "overrides": [
+    {
+      "include": ["web/**/*.ts", "web/**/*.tsx"],
+      "ignore": ["web/api.ts"],
+      "linter": {
+        "rules": {
+          "nursery": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "@tauri-apps/api": "Route Tauri IPC through web/api.ts and TauriStudioClient.",
+                  "@tauri-apps/api/core": "Route Tauri IPC through web/api.ts and TauriStudioClient.",
+                  "@tauri-apps/api/event": "Route Tauri IPC through web/api.ts and TauriStudioClient."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "include": ["web/__tests__/**/*.ts", "web/__tests__/**/*.tsx"],
+      "linter": {
+        "rules": {
+          "nursery": {
+            "noRestrictedImports": {
+              "level": "error",
+              "options": {
+                "paths": {
+                  "@tauri-apps/api": "Route Tauri IPC through web/api.ts and TauriStudioClient.",
+                  "@tauri-apps/api/core": "Route Tauri IPC through web/api.ts and TauriStudioClient.",
+                  "@tauri-apps/api/event": "Route Tauri IPC through web/api.ts and TauriStudioClient.",
+                  "../App": "Keep pure filter/state logic in web/boardLogic.ts or web/cropMath.ts instead of importing App.tsx in tests.",
+                  "../App.tsx": "Keep pure filter/state logic in web/boardLogic.ts or web/cropMath.ts instead of importing App.tsx in tests."
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  ],
   "formatter": {
     "enabled": true,
     "indentStyle": "space",

@@ -22,6 +22,7 @@ pub enum TokenSource {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct AppConfig {
     #[serde(default = "default_comfyui_url")]
     pub comfyui_url: String,

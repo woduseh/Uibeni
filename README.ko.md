@@ -12,7 +12,7 @@ NovelAI(V4.5/V5)와 ComfyUI(Anima·Illustrious/ILXL 등)를 연계해 Uimori·Ui
 
 ## 주요 구성
 
-- **`crates/uibeni-core`**: 매니페스트 파서, 다중 규칙 슬롯 플래너(DAG), RPC 계약을 제공하는 Rust 핵심 엔진입니다. (상세 설계: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md))
+- **`crates/uibeni-core`**: 매니페스트 파서, 다중 규칙 슬롯 플래너(DAG), RPC 계약을 제공하는 Rust 핵심 엔진입니다.
 - **`crates/uibeni-cli` (`uibeni.exe`)**: 터미널 CLI(`init`, `plan`, `status`, `call`, `ingest`, `lock`/`unlock`, `auth`), 초경량 6-Tool stdio MCP 서버(`uibeni mcp`), 온디맨드 분리 큐 워커(`uibeni worker`).
 - **`src-tauri` (`uibeni-studio.exe`) + `web/`**: Tauri v2와 React 19 + TypeScript 기반 경량 검수·선별 스튜디오(`notify` 실시간 갱신, 슬롯 상태 필터, `1~4`/`Enter`/`R` 키보드 선별, `REF` 나란히 비교 라이트박스, 프레이밍 크롭 조절, 원클릭 WebP 배포).
 

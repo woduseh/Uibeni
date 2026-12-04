@@ -276,6 +276,18 @@ pub struct SelectionRecord {
     pub updated_at: i64,
 }
 
+impl SelectionRecord {
+    pub fn empty(slot_id: impl Into<String>) -> Self {
+        Self {
+            slot_id: slot_id.into(),
+            state: SelectionState::Empty,
+            crop: None,
+            updated_by: "system".to_string(),
+            updated_at: 0,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export_to = "generated/types.ts"))]
@@ -472,6 +484,13 @@ impl AtelierStore {
         runtime_dir(&self.workspace_dir)
     }
 
+    #[expect(clippy::disallowed_methods)]
+    pub(super) fn write_tx(&mut self) -> Result<rusqlite::Transaction<'_>> {
+        Ok(self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?)
+    }
+
     pub fn studio_rev(&self) -> Result<i64> {
         let rev: i64 = self.conn.query_row(
             "SELECT COALESCE((SELECT CAST(value AS INTEGER) FROM schema_meta WHERE key = 'studio_rev'), 0)",
@@ -495,9 +514,7 @@ impl AtelierStore {
 
     pub fn set_paused(&mut self, paused: bool) -> Result<()> {
         let val = if paused { "1" } else { "0" };
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
         tx.execute(
             "INSERT INTO schema_meta (key, value) VALUES ('queue_paused', ?1)
              ON CONFLICT(key) DO UPDATE SET value = excluded.value",
@@ -819,13 +836,7 @@ pub(super) fn get_selection_in_tx(
             row_to_selection,
         )
         .optional()?;
-    Ok(row.unwrap_or(SelectionRecord {
-        slot_id: slot_id.to_string(),
-        state: SelectionState::Empty,
-        crop: None,
-        updated_by: "system".to_string(),
-        updated_at: 0,
-    }))
+    Ok(row.unwrap_or_else(|| SelectionRecord::empty(slot_id)))
 }
 
 pub(super) fn get_candidate_in_tx(

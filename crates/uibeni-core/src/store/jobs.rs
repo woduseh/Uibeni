@@ -7,7 +7,7 @@ use crate::{
     error::{Result, UibeniError},
     manifest::SelectionState,
 };
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, OptionalExtension};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -176,9 +176,7 @@ pub(super) fn reconcile_waiting_and_queued_in_tx(
 impl AtelierStore {
     pub fn enqueue_batch(&mut self, jobs: &[NewJobInput]) -> Result<Vec<JobRecord>> {
         let now = now_epoch_ms();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
         let inserted = enqueue_batch_in_tx(&tx, jobs, now)?;
         if !inserted.is_empty() {
             bump_studio_rev_in_tx(&tx)?;
@@ -194,9 +192,7 @@ impl AtelierStore {
         by_agent: bool,
     ) -> Result<Vec<JobRecord>> {
         let now = now_epoch_ms();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
         let mut mutated = false;
 
         for slot_id in clear_slots {
@@ -233,9 +229,7 @@ impl AtelierStore {
 
     pub fn promote_waiting_jobs(&mut self) -> Result<usize> {
         let now = now_epoch_ms();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
         let (promoted, demoted) = reconcile_waiting_and_queued_in_tx(&tx, now)?;
         if promoted > 0 || demoted > 0 {
             bump_studio_rev_in_tx(&tx)?;
@@ -246,9 +240,7 @@ impl AtelierStore {
 
     pub fn demote_queued_job_to_waiting(&mut self, job_id: &str) -> Result<bool> {
         let now = now_epoch_ms();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
         let updated = tx.execute(
             "UPDATE jobs SET status = 'waiting_anchor', updated_at = ?1
              WHERE id = ?2 AND status = 'queued'",
@@ -276,9 +268,7 @@ impl AtelierStore {
         if self.is_paused()? {
             return Ok(None);
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
         let (promoted, demoted) = reconcile_waiting_and_queued_in_tx(&tx, now_epoch_ms())?;
         if promoted > 0 || demoted > 0 {
             bump_studio_rev_in_tx(&tx)?;
@@ -308,9 +298,7 @@ impl AtelierStore {
 
     pub fn fail_unknown_backend_jobs(&mut self) -> Result<usize> {
         let now = now_epoch_ms();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
         let updated = tx.execute(
             "UPDATE jobs
              SET status = 'failed',
@@ -329,9 +317,7 @@ impl AtelierStore {
 
     pub fn mark_job_submitting(&mut self, job_id: &str) -> Result<()> {
         let now = now_epoch_ms();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
         let updated = tx.execute(
             "UPDATE jobs SET status = 'submitting', updated_at = ?1
              WHERE id = ?2 AND status = 'queued'",
@@ -349,9 +335,7 @@ impl AtelierStore {
 
     pub fn mark_job_running(&mut self, job_id: &str, remote_job_id: Option<&str>) -> Result<()> {
         let now = now_epoch_ms();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
         let updated = tx.execute(
             "UPDATE jobs SET status = 'running', remote_job_id = COALESCE(?1, remote_job_id), updated_at = ?2
              WHERE id = ?3 AND status IN ('submitting', 'running', 'uncertain')",
@@ -366,9 +350,7 @@ impl AtelierStore {
 
     pub fn mark_novelai_job_sending(&mut self, job_id: &str) -> Result<()> {
         let now = now_epoch_ms();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
         let updated = tx.execute(
             "UPDATE jobs SET status = 'running', updated_at = ?1
              WHERE id = ?2 AND status = 'queued'",
@@ -401,9 +383,7 @@ impl AtelierStore {
 
     pub fn requeue_running_job_for_retry(&mut self, job_id: &str) -> Result<bool> {
         let now = now_epoch_ms();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
         let updated = tx.execute(
             "UPDATE jobs SET status = 'queued', updated_at = ?1
              WHERE id = ?2 AND status = 'running'",
@@ -460,9 +440,7 @@ impl AtelierStore {
             )));
         };
         let now = now_epoch_ms();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
         let job_meta: Option<(String, bool)> = tx
             .query_row(
                 "SELECT slot_id, auto_stage FROM jobs WHERE id = ?1",
@@ -520,9 +498,7 @@ impl AtelierStore {
     ) -> Result<()> {
         let now = now_epoch_ms();
         let diag_str = diagnostic.map(serde_json::to_string).transpose()?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
         let updated = tx.execute(
             "UPDATE jobs
              SET status = 'failed', error_code = ?1, error_message = ?2, diagnostic_json = COALESCE(?3, diagnostic_json), updated_at = ?4
@@ -546,9 +522,7 @@ impl AtelierStore {
     ) -> Result<bool> {
         let now = now_epoch_ms();
         let diag_str = diagnostic.map(serde_json::to_string).transpose()?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
         let updated = tx.execute(
             "UPDATE jobs
              SET status = 'failed', error_code = ?1, error_message = ?2, diagnostic_json = COALESCE(?3, diagnostic_json), updated_at = ?4
@@ -572,9 +546,7 @@ impl AtelierStore {
     ) -> Result<()> {
         let now = now_epoch_ms();
         let diag_str = diagnostic.map(serde_json::to_string).transpose()?;
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
         let updated = tx.execute(
             "UPDATE jobs
              SET status = 'uncertain', error_code = ?1, error_message = ?2, diagnostic_json = COALESCE(?3, diagnostic_json), updated_at = ?4
@@ -591,9 +563,7 @@ impl AtelierStore {
 
     pub fn mark_job_cancelled(&mut self, job_id: &str) -> Result<bool> {
         let now = now_epoch_ms();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
         let updated = tx.execute(
             "UPDATE jobs
              SET status = 'cancelled', updated_at = ?1
@@ -616,9 +586,7 @@ impl AtelierStore {
         let now = now_epoch_ms();
         let slot_filter: Option<BTreeSet<&str>> =
             slot_ids.map(|ids| ids.iter().map(String::as_str).collect());
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
 
         let jobs = list_jobs_in_tx(&tx, batch_id)?;
         let mut cancelled = 0usize;

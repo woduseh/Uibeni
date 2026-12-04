@@ -223,13 +223,7 @@ fn plan_slot_row(
     let selection = selections
         .get(&slot.id)
         .cloned()
-        .unwrap_or(SelectionRecord {
-            slot_id: slot.id.clone(),
-            state: SelectionState::Empty,
-            crop: None,
-            updated_by: "system".to_string(),
-            updated_at: 0,
-        });
+        .unwrap_or_else(|| SelectionRecord::empty(slot.id.clone()));
 
     let mut ref_source: Option<String> = None;
     let mut ref_path: Option<PathBuf> = None;

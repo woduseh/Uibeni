@@ -9,7 +9,7 @@ use crate::{
     error::{Result, UibeniError},
     manifest::SelectionState,
 };
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, OptionalExtension};
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::PathBuf,
@@ -22,9 +22,7 @@ impl AtelierStore {
     ) -> Result<ReviewDecisionTxOutput> {
         let now = now_epoch_ms();
         let actor = if input.by_agent { "agent" } else { "user" };
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
 
         let mut affected_slots: BTreeSet<&str> = BTreeSet::new();
         for slot_id in input.rejects.keys() {
@@ -252,9 +250,7 @@ impl AtelierStore {
     }
 
     pub fn insert_candidate_standalone(&mut self, candidate: &CandidateRecord) -> Result<()> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
         insert_candidate_in_tx(&tx, candidate)?;
         bump_studio_rev_in_tx(&tx)?;
         tx.commit()?;
@@ -266,9 +262,7 @@ impl AtelierStore {
         items: &[(CandidateRecord, bool)],
     ) -> Result<(Vec<(String, SelectionState)>, usize)> {
         let now = now_epoch_ms();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
 
         for (cand, auto_stage) in items {
             if *auto_stage {
@@ -322,9 +316,7 @@ impl AtelierStore {
         if updates.is_empty() {
             return Ok(0);
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
         let mut changed = 0usize;
         for (cid, dhash, sharpness) in updates {
             changed += tx.execute(
@@ -522,13 +514,7 @@ impl AtelierStore {
                 row_to_selection,
             )
             .optional()?;
-        Ok(row.unwrap_or(SelectionRecord {
-            slot_id: slot_id.to_string(),
-            state: SelectionState::Empty,
-            crop: None,
-            updated_by: "system".to_string(),
-            updated_at: 0,
-        }))
+        Ok(row.unwrap_or_else(|| SelectionRecord::empty(slot_id)))
     }
 
     pub fn list_selections(&self) -> Result<BTreeMap<String, SelectionRecord>> {
@@ -564,9 +550,7 @@ impl AtelierStore {
 
     pub fn stage_pick(&mut self, slot_id: &str, candidate_id: &str) -> Result<(SelectionRecord, usize)> {
         let now = now_epoch_ms();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
         let current = get_selection_in_tx(&tx, slot_id)?;
         if !current.state.can_agent_update() {
             return Err(UibeniError::SlotLocked(slot_id.to_string()));
@@ -605,9 +589,7 @@ impl AtelierStore {
 
     pub fn lock_pick(&mut self, slot_id: &str, candidate_id: &str) -> Result<(SelectionRecord, usize)> {
         let now = now_epoch_ms();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
         let cand = get_candidate_in_tx(&tx, candidate_id)?.ok_or_else(|| {
             UibeniError::NotFound(format!("candidate '{candidate_id}' not found"))
         })?;
@@ -641,9 +623,7 @@ impl AtelierStore {
 
     pub fn lock_all_staged(&mut self) -> Result<(Vec<SelectionRecord>, usize)> {
         let now = now_epoch_ms();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
         let staged_ids: Vec<String> = {
             let mut stmt = tx.prepare(
                 "SELECT slot_id FROM selections WHERE state = 'staged' AND candidate_id IS NOT NULL ORDER BY slot_id ASC",
@@ -679,9 +659,7 @@ impl AtelierStore {
 
     pub fn unlock_slot(&mut self, slot_id: &str) -> Result<SelectionRecord> {
         let now = now_epoch_ms();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
         let current = get_selection_in_tx(&tx, slot_id)?;
         match current.state {
             SelectionState::Locked { candidate_id } => {
@@ -701,9 +679,7 @@ impl AtelierStore {
 
     pub fn clear_staged_for_reroll(&mut self, slot_id: &str) -> Result<()> {
         let now = now_epoch_ms();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
         let current = get_selection_in_tx(&tx, slot_id)?;
         if !current.state.can_agent_update() {
             return Err(UibeniError::SlotLocked(slot_id.to_string()));
@@ -728,9 +704,7 @@ impl AtelierStore {
         by_agent: bool,
     ) -> Result<usize> {
         let now = now_epoch_ms();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
         let current = get_selection_in_tx(&tx, slot_id)?;
         if by_agent && !current.state.can_agent_update() {
             return Err(UibeniError::SlotLocked(slot_id.to_string()));
@@ -792,9 +766,7 @@ impl AtelierStore {
         by_agent: bool,
     ) -> Result<usize> {
         let rt_dir = self.runtime_dir();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
         if by_agent {
             let current = get_selection_in_tx(&tx, slot_id)?;
             if !current.state.can_agent_update() {
@@ -858,9 +830,7 @@ impl AtelierStore {
         let crop_json = crop.as_ref().map(serde_json::to_string).transpose()?;
         let now = now_epoch_ms();
         let actor = if by_agent { "agent" } else { "user" };
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
 
         let mut currents = Vec::with_capacity(slot_ids.len());
         for slot_id in slot_ids {
@@ -931,9 +901,7 @@ impl AtelierStore {
         if candidate_ids.is_empty() {
             return Ok(0);
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
         let mut deleted = 0usize;
         for cid in candidate_ids {
             deleted += tx.execute(
