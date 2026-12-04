@@ -93,9 +93,8 @@ fn novelai_fake_server_budget_zip_contact_sheet_precise_ref_and_uncertain() {
                     }
                 })
                 .to_string();
-                let resp = Response::from_string(body).with_header(
-                    Header::from_bytes("Content-Type", "application/json").unwrap(),
-                );
+                let resp = Response::from_string(body)
+                    .with_header(Header::from_bytes("Content-Type", "application/json").unwrap());
                 let _ = req.respond(resp);
             } else if url == "/ai/generate-image" {
                 gen_hits_bg.fetch_add(1, Ordering::SeqCst);
@@ -281,7 +280,9 @@ reference_images:
 
     let payloads = captured_payloads.lock().unwrap();
     assert_eq!(payloads.len(), 2);
-    assert!(payloads[0]["parameters"].get("director_reference_images").is_none());
+    assert!(payloads[0]["parameters"]
+        .get("director_reference_images")
+        .is_none());
     let ref_b64 = payloads[1]["parameters"]["director_reference_images"][0]
         .as_str()
         .unwrap();
@@ -376,7 +377,11 @@ reference_images:
     ));
     let check_store = AtelierStore::open(ws).unwrap();
     assert_eq!(
-        check_store.get_selection("Hina_smile").unwrap().state.candidate_id(),
+        check_store
+            .get_selection("Hina_smile")
+            .unwrap()
+            .state
+            .candidate_id(),
         Some(smile_cid.as_str())
     );
     drop(check_store);
@@ -426,7 +431,8 @@ fn comfyui_native_batch_size_refine_extends_and_preflight() {
                 let _ = req.respond(Response::from_string(body));
             } else if url == "/upload/image" {
                 let n = upload_bg.fetch_add(1, Ordering::SeqCst) + 1;
-                let body = json!({ "name": format!("uploaded_{n}.png"), "subfolder": "" }).to_string();
+                let body =
+                    json!({ "name": format!("uploaded_{n}.png"), "subfolder": "" }).to_string();
                 let _ = req.respond(Response::from_string(body));
             } else if url == "/prompt" {
                 let mut raw = String::new();
@@ -444,7 +450,9 @@ fn comfyui_native_batch_size_refine_extends_and_preflight() {
                     format!("draft-{seq}")
                 };
                 batch_sizes.insert(pid.clone(), bs);
-                let _ = req.respond(Response::from_string(json!({ "prompt_id": pid }).to_string()));
+                let _ = req.respond(Response::from_string(
+                    json!({ "prompt_id": pid }).to_string(),
+                ));
             } else if let Some(pid) = url.strip_prefix("/history/") {
                 let count = batch_sizes.get(pid).copied().unwrap_or(1);
                 let images: Vec<Value> = (0..count)
@@ -632,7 +640,10 @@ rules:
     {
         let payloads = prompt_payloads.lock().unwrap();
         assert_eq!(payloads.len(), 1);
-        assert_eq!(payloads[0]["prompt"]["10"]["inputs"]["batch_size"], json!(3));
+        assert_eq!(
+            payloads[0]["prompt"]["10"]["inputs"]["batch_size"],
+            json!(3)
+        );
         assert_eq!(
             payloads[0]["prompt"]["6"]["inputs"]["text"],
             json!("draft prompt, calm")
@@ -956,7 +967,11 @@ fn comfyui_fake_server_upload_cache_recover_and_cancel() {
     fs::create_dir_all(ws.join("profiles")).unwrap();
     fs::create_dir_all(ws.join("workflows")).unwrap();
     fs::create_dir_all(ws.join("refs")).unwrap();
-    fs::write(ws.join("refs/master.png"), make_png_bytes(64, 64, [255, 0, 0, 255])).unwrap();
+    fs::write(
+        ws.join("refs/master.png"),
+        make_png_bytes(64, 64, [255, 0, 0, 255]),
+    )
+    .unwrap();
     fs::write(
         ws.join("workflows/api.json"),
         r#"{
@@ -1010,11 +1025,23 @@ rules:
     .unwrap();
     assert_eq!(inspected["checkpoints"], json!(["ilxl.safetensors"]));
     assert_eq!(inspected["unets"], json!(["anima.safetensors"]));
-    assert_eq!(inspected["text_encoders"], json!(["qwen_3_06b_base.safetensors"]));
-    assert_eq!(inspected["upscale_models"], json!(["2x-AnimeSharpV4.safetensors"]));
-    assert_eq!(inspected["loras"], json!(["style.safetensors", "turbo.safetensors"]));
+    assert_eq!(
+        inspected["text_encoders"],
+        json!(["qwen_3_06b_base.safetensors"])
+    );
+    assert_eq!(
+        inspected["upscale_models"],
+        json!(["2x-AnimeSharpV4.safetensors"])
+    );
+    assert_eq!(
+        inspected["loras"],
+        json!(["style.safetensors", "turbo.safetensors"])
+    );
     assert_eq!(inspected["node_schemas"]["KSampler"]["found"], json!(true));
-    assert_eq!(inspected["node_schemas"]["MissingNode"]["found"], json!(false));
+    assert_eq!(
+        inspected["node_schemas"]["MissingNode"]["found"],
+        json!(false)
+    );
 
     let batch = handle_batch(
         &BatchRequest {
@@ -1159,8 +1186,7 @@ fn dual_lane_worker_wakes_idle_comfyui_lane_while_novelai_is_running() {
             if req.url() == "/ai/generate-image" {
                 nai_started_bg.store(true, Ordering::SeqCst);
                 let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-                while !release_nai_bg.load(Ordering::SeqCst)
-                    && std::time::Instant::now() < deadline
+                while !release_nai_bg.load(Ordering::SeqCst) && std::time::Instant::now() < deadline
                 {
                     thread::sleep(std::time::Duration::from_millis(25));
                 }
@@ -1450,7 +1476,10 @@ fn seed_params_override_provenance_unreject_and_per_class_preflight() {
     )
     .unwrap();
     let store = AtelierStore::open_read_only(ws).unwrap().unwrap();
-    assert!(store.list_candidates("Hero_default", false).unwrap().is_empty());
+    assert!(store
+        .list_candidates("Hero_default", false)
+        .unwrap()
+        .is_empty());
     drop(store);
 
     let restored = handle_review(
@@ -1467,7 +1496,10 @@ fn seed_params_override_provenance_unreject_and_per_class_preflight() {
     .unwrap();
     assert_eq!(restored["restored_count"], json!(1));
     let store = AtelierStore::open_read_only(ws).unwrap().unwrap();
-    assert_eq!(store.list_candidates("Hero_default", false).unwrap().len(), 1);
+    assert_eq!(
+        store.list_candidates("Hero_default", false).unwrap().len(),
+        1
+    );
 
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
@@ -1573,7 +1605,11 @@ rules:
         .strip_prefix("multipart/form-data; boundary=")
         .unwrap()
         .to_string();
-    let raw = captured_body.lock().unwrap().clone().expect("body captured");
+    let raw = captured_body
+        .lock()
+        .unwrap()
+        .clone()
+        .expect("body captured");
     let delimiter = format!("--{boundary}").into_bytes();
     let mut request_json: Option<Value> = None;
     let mut ref_png_bytes: Option<Vec<u8>> = None;
@@ -1611,7 +1647,9 @@ rules:
 
     let req_json = request_json.expect("request part");
     assert_eq!(req_json["model"], json!("nai-diffusion-5-full"));
-    assert!(req_json["parameters"].get("director_reference_images").is_none());
+    assert!(req_json["parameters"]
+        .get("director_reference_images")
+        .is_none());
     assert_eq!(
         req_json["parameters"]["director_reference_images_cached"][0]["data"],
         json!("director_ref_0")
@@ -1661,9 +1699,7 @@ fn novelai_429_busy_retries_with_backoff_and_succeeds() {
                         r#"{"statusCode":429,"message":"Concurrent generation is locked"}"#,
                     )
                     .with_status_code(429)
-                    .with_header(
-                        Header::from_bytes("Content-Type", "application/json").unwrap(),
-                    );
+                    .with_header(Header::from_bytes("Content-Type", "application/json").unwrap());
                     let _ = req.respond(resp);
                 } else {
                     let resp = Response::from_data(sample_zip.clone()).with_header(

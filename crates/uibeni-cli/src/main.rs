@@ -26,7 +26,11 @@ use uibeni_core::{
 };
 
 #[derive(Parser)]
-#[command(name = "uibeni", version, about = "Uibeni chatbot asset atelier CLI & MCP")]
+#[command(
+    name = "uibeni",
+    version,
+    about = "Uibeni chatbot asset atelier CLI & MCP"
+)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
@@ -274,9 +278,8 @@ fn run(cli: Cli) -> Result<(), String> {
                     report.metadata.artist_tags.len()
                 );
             } else {
-                let parsed_preset =
-                    InitPreset::parse(preset.as_deref().unwrap_or("nai-v5"))
-                        .map_err(|e| e.to_string())?;
+                let parsed_preset = InitPreset::parse(preset.as_deref().unwrap_or("nai-v5"))
+                    .map_err(|e| e.to_string())?;
                 let manifest_path =
                     init_workspace_with_options(&dir, &name, target.as_deref(), parsed_preset)
                         .map_err(|e| e.to_string())?;
@@ -405,16 +408,16 @@ fn run(cli: Cli) -> Result<(), String> {
                                     bindings.len()
                                 );
                                 for b in bindings {
-                                    println!("    {}.{} ({}) = {}", b.node_id, b.field, b.kind, b.value);
+                                    println!(
+                                        "    {}.{} ({}) = {}",
+                                        b.node_id, b.field, b.kind, b.value
+                                    );
                                 }
                             }
                             None => {}
                         }
                         for w in &slot.lint_warnings {
-                            println!(
-                                "    [LINT:{}] {}: {}",
-                                w.code, w.scope, w.message
-                            );
+                            println!("    [LINT:{}] {}: {}", w.code, w.scope, w.message);
                         }
                     }
                 }
@@ -464,7 +467,11 @@ fn run(cli: Cli) -> Result<(), String> {
                     summary.estimated_anlas_total
                 );
                 for slot in &summary.slots {
-                    let badge = if slot.is_anchor { "[ANCHOR]" } else { "        " };
+                    let badge = if slot.is_anchor {
+                        "[ANCHOR]"
+                    } else {
+                        "        "
+                    };
                     let deps = if slot.depends_on.is_empty() {
                         String::new()
                     } else {
@@ -521,14 +528,14 @@ fn run(cli: Cli) -> Result<(), String> {
             })
             .map_err(|e| e.to_string())?;
 
-            let (paused, lease) = match AtelierStore::open_read_only(&dir).map_err(|e| e.to_string())?
-            {
-                Some(store) => (
-                    store.is_paused().map_err(|e| e.to_string())?,
-                    store.read_lease().map_err(|e| e.to_string())?,
-                ),
-                None => (false, None),
-            };
+            let (paused, lease) =
+                match AtelierStore::open_read_only(&dir).map_err(|e| e.to_string())? {
+                    Some(store) => (
+                        store.is_paused().map_err(|e| e.to_string())?,
+                        store.read_lease().map_err(|e| e.to_string())?,
+                    ),
+                    None => (false, None),
+                };
             let live_progress = read_live_progress(&dir);
 
             let slots_arr = summary["slots"].as_array().cloned().unwrap_or_default();
@@ -632,8 +639,7 @@ fn run(cli: Cli) -> Result<(), String> {
             let args_val: serde_json::Value =
                 serde_json::from_str(raw_json.strip_prefix('\u{feff}').unwrap_or(&raw_json))
                     .map_err(|e| format!("invalid JSON arguments: {e}"))?;
-            let result =
-                mcp::dispatch_tool(&tool, args_val, None, &WorkerLauncher::SpawnDetached)?;
+            let result = mcp::dispatch_tool(&tool, args_val, None, &WorkerLauncher::SpawnDetached)?;
             println!(
                 "{}",
                 serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
@@ -741,8 +747,8 @@ fn run(cli: Cli) -> Result<(), String> {
                 );
                 return Ok(());
             }
-            let slot_id = slot_id
-                .ok_or_else(|| "missing <SLOT_ID> (or pass --all-staged)".to_string())?;
+            let slot_id =
+                slot_id.ok_or_else(|| "missing <SLOT_ID> (or pass --all-staged)".to_string())?;
             let candidate_id = candidate_id
                 .ok_or_else(|| "missing <CANDIDATE_ID> (or pass --all-staged)".to_string())?;
             let resolved_cid = resolve_candidate_id_or_badge(&store, &slot_id, &candidate_id)

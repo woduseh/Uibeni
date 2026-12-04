@@ -153,9 +153,7 @@ pub fn handle_batch(
     }
 }
 
-fn normalize_params_override(
-    raw: Option<&JobParamsOverride>,
-) -> Result<Option<JobParamsOverride>> {
+fn normalize_params_override(raw: Option<&JobParamsOverride>) -> Result<Option<JobParamsOverride>> {
     let Some(ov) = raw else {
         return Ok(None);
     };
@@ -215,11 +213,9 @@ pub(super) fn prepare_batch_jobs(
             if !seen.insert(id.as_str()) {
                 continue;
             }
-            let slot = plan
-                .slots
-                .iter()
-                .find(|s| &s.id == id)
-                .ok_or_else(|| UibeniError::NotFound(format!("slot '{id}' not found in manifest")))?;
+            let slot = plan.slots.iter().find(|s| &s.id == id).ok_or_else(|| {
+                UibeniError::NotFound(format!("slot '{id}' not found in manifest"))
+            })?;
             if let Some(sel) = selections.get(&slot.id) {
                 if !sel.state.can_agent_update() {
                     return Err(UibeniError::SlotLocked(slot.id.clone()));
@@ -305,15 +301,12 @@ pub(super) fn prepare_batch_jobs(
         let mut next_sample_idx = 1usize;
         while remaining > 0 {
             let chunk = remaining.min(native_chunk);
-            let job_seed = match resolve_job_base_seed(
-                &slot.id,
-                slot.seed,
-                req.seed,
-                req.slot_seeds.as_ref(),
-            ) {
-                Some(base) => base.saturating_add((next_sample_idx - 1) as u64),
-                None => random_seed_u64(),
-            };
+            let job_seed =
+                match resolve_job_base_seed(&slot.id, slot.seed, req.seed, req.slot_seeds.as_ref())
+                {
+                    Some(base) => base.saturating_add((next_sample_idx - 1) as u64),
+                    None => random_seed_u64(),
+                };
             new_jobs.push(NewJobInput {
                 id: format!("job_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
                 batch_id: batch_id.clone(),
@@ -381,7 +374,10 @@ pub(super) fn finish_enqueued_batch(
         let deadline = Duration::from_millis(wait_ms);
         while start.elapsed() < deadline {
             let current_jobs = store.list_jobs(Some(&prepared.batch_id), None)?;
-            if current_jobs.iter().all(|j| j.status.is_terminal_or_parked()) {
+            if current_jobs
+                .iter()
+                .all(|j| j.status.is_terminal_or_parked())
+            {
                 break;
             }
             thread::sleep(Duration::from_millis(100));
@@ -444,54 +440,49 @@ fn batch_refine(
     let mut store = AtelierStore::open(ws)?;
     let selections = store.list_selections()?;
 
-    let target_slots: Vec<(&crate::planner::ResolvedSlot, String)> =
-        if let Some(ref requested) = req.slot_ids {
-            if requested.is_empty() {
-                return Err(UibeniError::Manifest(
-                    "slot_ids must not be empty when specified".to_string(),
-                ));
+    let target_slots: Vec<(&crate::planner::ResolvedSlot, String)> = if let Some(ref requested) =
+        req.slot_ids
+    {
+        if requested.is_empty() {
+            return Err(UibeniError::Manifest(
+                "slot_ids must not be empty when specified".to_string(),
+            ));
+        }
+        let mut out = Vec::with_capacity(requested.len());
+        let mut seen = BTreeSet::new();
+        for id in requested {
+            if !seen.insert(id.as_str()) {
+                continue;
             }
-            let mut out = Vec::with_capacity(requested.len());
-            let mut seen = BTreeSet::new();
-            for id in requested {
-                if !seen.insert(id.as_str()) {
-                    continue;
+            let slot = plan.slots.iter().find(|s| &s.id == id).ok_or_else(|| {
+                UibeniError::NotFound(format!("slot '{id}' not found in manifest"))
+            })?;
+            let sel = selections.get(&slot.id);
+            match sel.map(|s| &s.state) {
+                Some(SelectionState::Locked { .. }) => {
+                    return Err(UibeniError::SlotLocked(slot.id.clone()));
                 }
-                let slot = plan
-                    .slots
-                    .iter()
-                    .find(|s| &s.id == id)
-                    .ok_or_else(|| {
-                        UibeniError::NotFound(format!("slot '{id}' not found in manifest"))
-                    })?;
-                let sel = selections.get(&slot.id);
-                match sel.map(|s| &s.state) {
-                    Some(SelectionState::Locked { .. }) => {
-                        return Err(UibeniError::SlotLocked(slot.id.clone()));
-                    }
-                    Some(SelectionState::Staged { candidate_id }) => {
-                        out.push((slot, candidate_id.clone()));
-                    }
-                    _ => {
-                        return Err(UibeniError::Manifest(format!(
+                Some(SelectionState::Staged { candidate_id }) => {
+                    out.push((slot, candidate_id.clone()));
+                }
+                _ => {
+                    return Err(UibeniError::Manifest(format!(
                             "slot '{}' has no staged candidate to refine (stage a draft candidate first)",
                             slot.id
                         )));
-                    }
                 }
             }
-            out
-        } else {
-            plan.slots
-                .iter()
-                .filter_map(|slot| match selections.get(&slot.id).map(|s| &s.state) {
-                    Some(SelectionState::Staged { candidate_id }) => {
-                        Some((slot, candidate_id.clone()))
-                    }
-                    _ => None,
-                })
-                .collect()
-        };
+        }
+        out
+    } else {
+        plan.slots
+            .iter()
+            .filter_map(|slot| match selections.get(&slot.id).map(|s| &s.state) {
+                Some(SelectionState::Staged { candidate_id }) => Some((slot, candidate_id.clone())),
+                _ => None,
+            })
+            .collect()
+    };
 
     if target_slots.is_empty() {
         return Ok(json!({
@@ -568,15 +559,12 @@ fn batch_refine(
         let mut next_sample_idx = 1usize;
         while remaining > 0 {
             let chunk = remaining.min(native_chunk);
-            let job_seed = match resolve_job_base_seed(
-                &slot.id,
-                slot.seed,
-                req.seed,
-                req.slot_seeds.as_ref(),
-            ) {
-                Some(base) => base.saturating_add((next_sample_idx - 1) as u64),
-                None => random_seed_u64(),
-            };
+            let job_seed =
+                match resolve_job_base_seed(&slot.id, slot.seed, req.seed, req.slot_seeds.as_ref())
+                {
+                    Some(base) => base.saturating_add((next_sample_idx - 1) as u64),
+                    None => random_seed_u64(),
+                };
             new_jobs.push(NewJobInput {
                 id: format!("job_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
                 batch_id: batch_id.clone(),
@@ -668,13 +656,7 @@ fn batch_recover(ws: &Path, req: &BatchRequest, runtime: &RuntimeConfig) -> Resu
                     Ok(ComfyHistoryPoll::Completed(images)) => {
                         if !images.is_empty() {
                             save_comfy_outputs_and_complete(
-                                &mut store,
-                                &job,
-                                &images,
-                                None,
-                                prompt_id,
-                                None,
-                                true,
+                                &mut store, &job, &images, None, prompt_id, None, true,
                             )?;
                             recovered_completed.push(job.id.clone());
                         }

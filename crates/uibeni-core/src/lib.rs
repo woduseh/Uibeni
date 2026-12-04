@@ -1196,8 +1196,14 @@ target:
             ("profiles/nai-v5-spicy.yaml", STARTER_NAI_V5_SPICY_PROFILE),
             ("profiles/comfy-anchor.yaml", STARTER_COMFY_ANCHOR_PROFILE),
             ("profiles/comfy-emotion.yaml", STARTER_COMFY_EMOTION_PROFILE),
-            ("workflows/anima_ilxl_anchor.json", STARTER_COMFY_ANCHOR_WORKFLOW),
-            ("workflows/anima_ilxl_emotion.json", STARTER_COMFY_EMOTION_WORKFLOW),
+            (
+                "workflows/anima_ilxl_anchor.json",
+                STARTER_COMFY_ANCHOR_WORKFLOW,
+            ),
+            (
+                "workflows/anima_ilxl_emotion.json",
+                STARTER_COMFY_EMOTION_WORKFLOW,
+            ),
         ],
     };
     for &(rel, content) in starter_files {
@@ -1304,10 +1310,19 @@ mod tests {
             InitPreset::Hybrid,
         )
         .unwrap();
-        assert!(hybrid_dir.path().join("profiles/nai-v45-ref.yaml").is_file());
+        assert!(hybrid_dir
+            .path()
+            .join("profiles/nai-v45-ref.yaml")
+            .is_file());
         assert!(hybrid_dir.path().join("profiles/nai-v5.yaml").is_file());
-        assert!(hybrid_dir.path().join("profiles/comfy-anchor.yaml").is_file());
-        assert!(hybrid_dir.path().join("profiles/comfy-emotion.yaml").is_file());
+        assert!(hybrid_dir
+            .path()
+            .join("profiles/comfy-anchor.yaml")
+            .is_file());
+        assert!(hybrid_dir
+            .path()
+            .join("profiles/comfy-emotion.yaml")
+            .is_file());
         assert!(hybrid_dir
             .path()
             .join("workflows/anima_ilxl_anchor.json")
@@ -1413,16 +1428,14 @@ mod tests {
             .unwrap();
         let resolved_angry = resolve_novelai_spec(nai_main, home_angry).unwrap();
         assert!(!resolved_angry.characters[0].prompt.contains("-smile"));
-        assert!(!resolved_angry.characters[0].prompt.contains("indoor slippers"));
+        assert!(!resolved_angry.characters[0]
+            .prompt
+            .contains("indoor slippers"));
         assert!(resolved_angry.characters[0]
             .negative_prompt
             .contains("smile"));
 
-        let icon_slot = raw_plan
-            .slots
-            .iter()
-            .find(|s| s.id == "Icon_Main")
-            .unwrap();
+        let icon_slot = raw_plan.slots.iter().find(|s| s.id == "Icon_Main").unwrap();
         assert_eq!(icon_slot.role, SlotRole::Icon);
         assert_eq!(
             icon_slot.profile.as_deref(),
@@ -1491,9 +1504,13 @@ mod tests {
         let resolved_heat = resolve_novelai_spec(nai_spicy, heat_slot).unwrap();
         assert_eq!(resolved_heat.characters.len(), 1);
         assert!(resolved_heat.characters[0].prompt.contains("nsfw"));
-        assert!(resolved_heat.characters[0].prompt.contains("full-face blush"));
+        assert!(resolved_heat.characters[0]
+            .prompt
+            .contains("full-face blush"));
         assert!(!resolved_heat.characters[0].prompt.contains("loafers"));
-        assert!(!resolved_heat.characters[0].prompt.contains("pleated mini skirt"));
+        assert!(!resolved_heat.characters[0]
+            .prompt
+            .contains("pleated mini skirt"));
         assert!(resolved_heat.characters[0].negative_prompt.contains("calm"));
 
         let bespoke_slot = plan
@@ -1580,7 +1597,10 @@ mod tests {
         )
         .unwrap();
 
-        assert!(atelier_dir.path().join(&init_report.copied_ref_rel_path).is_file());
+        assert!(atelier_dir
+            .path()
+            .join(&init_report.copied_ref_rel_path)
+            .is_file());
         assert_eq!(init_report.metadata.source_kind, "png_chunks");
         assert_eq!(
             init_report.metadata.artist_tags,
@@ -1590,7 +1610,8 @@ mod tests {
             ]
         );
 
-        let prof = load_profile(atelier_dir.path(), &init_report.imported_profile_rel_path).unwrap();
+        let prof =
+            load_profile(atelier_dir.path(), &init_report.imported_profile_rel_path).unwrap();
         let RenderProfile::Novelai(nai) = prof else {
             panic!("expected novelai profile");
         };
@@ -1599,7 +1620,9 @@ mod tests {
         assert!((nai.cfg_rescale - 0.28).abs() < 1e-6);
         assert!(nai.base_caption.contains("0.55::artist:atie1225 ::"));
         assert!(nai.base_caption.contains("0.45::artist:anmi ::"));
-        assert!(nai.negative_prompt.contains("lowres, worst quality, blurry"));
+        assert!(nai
+            .negative_prompt
+            .contains("lowres, worst quality, blurry"));
 
         let plan = handle_plan(&PlanRequest {
             workspace_dir: atelier_dir.path().to_string_lossy().to_string(),

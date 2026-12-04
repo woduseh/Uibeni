@@ -1,6 +1,9 @@
 use super::{
     parse_image_binding_ref,
-    prompt::{extract_and_apply_inline_negatives, lint_prompt_pair, render_slot_template, PromptLintWarning},
+    prompt::{
+        extract_and_apply_inline_negatives, lint_prompt_pair, render_slot_template,
+        PromptLintWarning,
+    },
     ImageBindingRef, NovelAiProfile, ResolvedNovelAiCharacter, ResolvedNovelAiImg2Img,
     ResolvedNovelAiRef, ResolvedNovelAiSpec, NOVELAI_EFFORTS, NOVELAI_FREE_MAX_PIXELS,
     NOVELAI_FREE_MAX_STEPS, NOVELAI_MAX_CHARACTERS, NOVELAI_MEDIUM_EFFORT_MODEL,
@@ -96,10 +99,9 @@ pub fn resolve_novelai_reference_caption(
 
 pub(super) fn validate_novelai_profile(nai: &NovelAiProfile) -> Result<()> {
     if nai.model.trim().is_empty()
-        || !nai
-            .model
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-'))
+        || !nai.model.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
     {
         return Err(UibeniError::Profile(format!(
             "invalid NovelAI model '{}'",

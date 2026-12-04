@@ -399,7 +399,10 @@ mod tests {
 
         thread::sleep(Duration::from_millis(40));
         server.publish_event("progress", &json!({ "step": 3, "max_steps": 20 }));
-        server.publish_event("preview", &json!({ "mime": "image/jpeg", "data_b64": "AAAA" }));
+        server.publish_event(
+            "preview",
+            &json!({ "mime": "image/jpeg", "data_b64": "AAAA" }),
+        );
 
         let _ = client.join();
         let events = received.lock().unwrap();

@@ -51,7 +51,10 @@ pub(super) fn enqueue_batch_in_tx(
         if let Some(ref ov) = job.params_override {
             ov.validate()?;
         }
-        let deps_ready = job.depends_on.iter().all(|dep| selected_slots.contains(dep));
+        let deps_ready = job
+            .depends_on
+            .iter()
+            .all(|dep| selected_slots.contains(dep));
         let status = if deps_ready {
             JobStatus::Queued
         } else {
@@ -257,7 +260,10 @@ impl AtelierStore {
         self.claim_next_queued_job_filtered(None)
     }
 
-    pub fn claim_next_queued_job_for_backend(&mut self, backend: &str) -> Result<Option<JobRecord>> {
+    pub fn claim_next_queued_job_for_backend(
+        &mut self,
+        backend: &str,
+    ) -> Result<Option<JobRecord>> {
         self.claim_next_queued_job_filtered(Some(backend))
     }
 

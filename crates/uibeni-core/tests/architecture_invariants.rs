@@ -37,7 +37,10 @@ fn collect_files(dir: &Path, exts: &[&str], out: &mut Vec<PathBuf>) {
         let path = entry.path();
         if path.is_dir() {
             let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
-            if matches!(name, "target" | "node_modules" | "dist" | ".git" | ".uibeni") {
+            if matches!(
+                name,
+                "target" | "node_modules" | "dist" | ".git" | ".uibeni"
+            ) {
                 continue;
             }
             collect_files(&path, exts, out);
@@ -270,6 +273,7 @@ fn workspace_versions_and_verify_gates_stay_in_sync() {
         "run check",
         "run test:web",
         "run build:web",
+        "cargo fmt --all -- --check",
         "cargo clippy --workspace --all-targets -- -D warnings",
         "cargo test --workspace",
     ] {
@@ -541,7 +545,9 @@ fn safety_guardrails_defaults_and_batch_limits() {
     );
 
     let mut store = AtelierStore::open(dir.path()).unwrap();
-    let cand_path = dir.path().join(".uibeni/candidates/Char_Home_Default/c1.png");
+    let cand_path = dir
+        .path()
+        .join(".uibeni/candidates/Char_Home_Default/c1.png");
     fs::create_dir_all(cand_path.parent().unwrap()).unwrap();
     fs::write(&cand_path, make_tiny_png(64, 64)).unwrap();
     store
@@ -636,8 +642,12 @@ fn locked_slot_blocks_all_agent_mutation_paths() {
 
     let slot = "Char_Home_Default";
     let png = make_tiny_png(64, 64);
-    let cand1 = dir.path().join(".uibeni/candidates/Char_Home_Default/c1.png");
-    let cand2 = dir.path().join(".uibeni/candidates/Char_Home_Default/c2.png");
+    let cand1 = dir
+        .path()
+        .join(".uibeni/candidates/Char_Home_Default/c1.png");
+    let cand2 = dir
+        .path()
+        .join(".uibeni/candidates/Char_Home_Default/c2.png");
     let ext_edit = dir.path().join("edited.png");
     fs::create_dir_all(cand1.parent().unwrap()).unwrap();
     fs::write(&cand1, &png).unwrap();
@@ -807,8 +817,8 @@ fn profiles_reject_unknown_yaml_fields() {
     .unwrap();
 
     for rel in ["profiles/bad_nai.yaml", "profiles/bad_comfy.yaml"] {
-        let err = load_profile(dir.path(), rel)
-            .expect_err(&format!("{rel} must reject unknown fields"));
+        let err =
+            load_profile(dir.path(), rel).expect_err(&format!("{rel} must reject unknown fields"));
         assert!(
             err.to_string().contains("unknown field"),
             "{rel} unexpected error: {err}"

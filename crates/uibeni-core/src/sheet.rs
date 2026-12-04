@@ -12,9 +12,7 @@ use crate::{
     profile::{
         first_profile_static_ref_image, load_profile, resolve_slot_profile_path, RenderProfile,
     },
-    store::{
-        now_epoch_ms, runtime_dir, AtelierStore, CandidateRecord, CropRect, SelectionRecord,
-    },
+    store::{now_epoch_ms, runtime_dir, AtelierStore, CandidateRecord, CropRect, SelectionRecord},
     write_atomic,
 };
 use image::{
@@ -299,11 +297,13 @@ fn materialize_slot_rows_parallel(
 
     let decoded_refs: HashMap<PathBuf, (Arc<RgbImage>, u64)> = unique_refs
         .into_par_iter()
-        .map(|(path, cached_dh)| -> Result<(PathBuf, (Arc<RgbImage>, u64))> {
-            let img = load_tile_rgb(&path, None, runtime_dir, max_side, inspect_roi)?;
-            let dhash = cached_dh.unwrap_or_else(|| compute_dhash64_rgb(&img));
-            Ok((path, (Arc::new(img), dhash)))
-        })
+        .map(
+            |(path, cached_dh)| -> Result<(PathBuf, (Arc<RgbImage>, u64))> {
+                let img = load_tile_rgb(&path, None, runtime_dir, max_side, inspect_roi)?;
+                let dhash = cached_dh.unwrap_or_else(|| compute_dhash64_rgb(&img));
+                Ok((path, (Arc::new(img), dhash)))
+            },
+        )
         .collect::<Result<HashMap<_, _>>>()?;
 
     row_plans
@@ -367,11 +367,7 @@ fn materialize_slot_rows_parallel(
 
                     let is_ingested = cand.stage == "ingest"
                         || cand.backend.eq_ignore_ascii_case("nanobanana")
-                        || cand
-                            .meta
-                            .get("source_kind")
-                            .and_then(|v| v.as_str())
-                            == Some("ingest");
+                        || cand.meta.get("source_kind").and_then(|v| v.as_str()) == Some("ingest");
                     let base_label = if is_ingested {
                         format!("{badge} NB")
                     } else if cand.stage == "refine" {
@@ -530,23 +526,22 @@ pub fn build_contact_sheet_with_options(
     }
     let manifest = load_manifest(workspace_dir)?;
     let plan = resolve_slot_plan(&manifest)?;
-    let slot = plan
-        .slots
-        .iter()
-        .find(|s| s.id == slot_id)
-        .ok_or_else(|| UibeniError::NotFound(format!("slot '{slot_id}' not found in manifest")))?;
-
-    let store = AtelierStore::open_read_only(workspace_dir)?
-        .ok_or_else(|| {
-            UibeniError::NotFound(format!(
-                "slot '{slot_id}' has no candidates to render in contact sheet"
-            ))
+    let slot =
+        plan.slots.iter().find(|s| s.id == slot_id).ok_or_else(|| {
+            UibeniError::NotFound(format!("slot '{slot_id}' not found in manifest"))
         })?;
+
+    let store = AtelierStore::open_read_only(workspace_dir)?.ok_or_else(|| {
+        UibeniError::NotFound(format!(
+            "slot '{slot_id}' has no candidates to render in contact sheet"
+        ))
+    })?;
     let selections = store.list_selections()?;
     let mut needed_slots = Vec::with_capacity(1 + slot.depends_on.len());
     needed_slots.push(slot.id.clone());
     needed_slots.extend(slot.depends_on.iter().cloned());
-    let scoped_candidates = store.list_candidates_for_slots(&needed_slots, options.include_rejected)?;
+    let scoped_candidates =
+        store.list_candidates_for_slots(&needed_slots, options.include_rejected)?;
     let mut profile_cache = HashMap::new();
     let rt_dir = store.runtime_dir();
 
@@ -666,11 +661,10 @@ pub fn build_mega_contact_sheets_with_options(
 
     let mut needed_slots: Vec<String> = Vec::with_capacity(slot_ids.len() * 2);
     for id in slot_ids {
-        let slot = plan
-            .slots
-            .iter()
-            .find(|s| &s.id == id)
-            .ok_or_else(|| UibeniError::NotFound(format!("slot '{id}' not found in manifest")))?;
+        let slot =
+            plan.slots.iter().find(|s| &s.id == id).ok_or_else(|| {
+                UibeniError::NotFound(format!("slot '{id}' not found in manifest"))
+            })?;
         needed_slots.push(slot.id.clone());
         needed_slots.extend(slot.depends_on.iter().cloned());
     }
@@ -726,10 +720,8 @@ pub fn build_mega_contact_sheets_with_options(
         .join(",");
     let short_hash = sha256_hex(key_concat.as_bytes())[..8].to_string();
 
-    let chunks: Vec<(usize, &[PreparedSlotRow])> = prepared_rows
-        .chunks(per_sheet)
-        .enumerate()
-        .collect();
+    let chunks: Vec<(usize, &[PreparedSlotRow])> =
+        prepared_rows.chunks(per_sheet).enumerate().collect();
 
     let sheets: Vec<MegaSheetPage> = chunks
         .into_par_iter()
@@ -944,10 +936,7 @@ fn pick_slot_candidate(
     Ok(None)
 }
 
-pub fn build_lookbook(
-    workspace_dir: &Path,
-    options: &LookbookOptions,
-) -> Result<LookbookReport> {
+pub fn build_lookbook(workspace_dir: &Path, options: &LookbookOptions) -> Result<LookbookReport> {
     let manifest = load_manifest(workspace_dir)?;
     let plan = resolve_slot_plan(&manifest)?;
     let store = AtelierStore::open_read_only(workspace_dir)?.ok_or_else(|| {
@@ -1504,8 +1493,8 @@ pub fn build_stage_preview(
         let (bg_w, bg_h) = stage.dimensions();
         let target_h = ((f64::from(bg_h) * 0.85).round() as u32).max(1);
         for (idx, sprite) in decoded_sprites.iter().enumerate() {
-            let center_x = (((idx as f64 + 1.0) / (count as f64 + 1.0)) * f64::from(bg_w))
-                .round() as i32;
+            let center_x =
+                (((idx as f64 + 1.0) / (count as f64 + 1.0)) * f64::from(bg_w)).round() as i32;
             composite_sprite_over_rgb(&mut stage, sprite, center_x, bg_h as i32, target_h, bg_w)?;
         }
         if show_dialogue_bar {
@@ -1600,7 +1589,14 @@ pub fn build_stage_preview(
             let tag_w = (idx_tag.len() as u32) * 12;
             let avail_for_label = frame_w.saturating_sub(24 + tag_w);
             let banner_label = truncate_label_for_width(label, avail_for_label, 2);
-            draw_text(&mut grid, inner_x + 10, inner_y + 10, &banner_label, 2, TEXT_WHITE);
+            draw_text(
+                &mut grid,
+                inner_x + 10,
+                inner_y + 10,
+                &banner_label,
+                2,
+                TEXT_WHITE,
+            );
             if frame_w > tag_w + 20 {
                 draw_text(
                     &mut grid,
@@ -1685,8 +1681,9 @@ fn load_tile_rgb(
         let cropped_rgb = crop_imm(&img, rx, ry, rw, rh).to_image();
         let cropped_dyn = image::DynamicImage::ImageRgba8(cropped_rgb);
         let inset_max = ((tile.width().min(tile.height())) * 42 / 100).max(48);
-        let inset = resize_dynamic_to_rgb_fit(&cropped_dyn, inset_max, BG_COLOR, ResizeQuality::High)
-            .or_else(|_| resize_rgb_fast(&tile, inset_max, inset_max, ResizeQuality::Fast))?;
+        let inset =
+            resize_dynamic_to_rgb_fit(&cropped_dyn, inset_max, BG_COLOR, ResizeQuality::High)
+                .or_else(|_| resize_rgb_fast(&tile, inset_max, inset_max, ResizeQuality::Fast))?;
         let bw = 2u32;
         let box_w = inset.width() + bw * 2;
         let box_h = inset.height() + bw * 2;
@@ -1729,7 +1726,10 @@ fn fill_rect(canvas: &mut RgbImage, x0: u32, y0: u32, w: u32, h: u32, color: Rgb
 
     let first_start = (y0 as usize) * stride + (x0 as usize) * 3;
     let row_len = span_px * 3;
-    for chunk in raw[first_start..first_start + row_len].as_chunks_mut::<3>().0 {
+    for chunk in raw[first_start..first_start + row_len]
+        .as_chunks_mut::<3>()
+        .0
+    {
         chunk.copy_from_slice(&c);
     }
     for y in (y0 + 1)..max_y {
@@ -1816,62 +1816,174 @@ fn draw_text(canvas: &mut RgbImage, x0: u32, y0: u32, text: &str, scale: u32, co
 
 fn glyph_5x7(ch: char) -> [u8; 7] {
     match ch {
-        '0' => [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110],
-        '1' => [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        '2' => [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111],
-        '3' => [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110],
-        '4' => [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010],
-        '5' => [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110],
-        '6' => [0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110],
-        '7' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000],
-        '8' => [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110],
-        '9' => [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110],
-        'A' => [0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        'B' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110],
-        'C' => [0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110],
-        'D' => [0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100],
-        'E' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111],
-        'F' => [0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000],
-        'G' => [0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110],
-        'H' => [0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001],
-        'I' => [0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110],
-        'J' => [0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100],
-        'K' => [0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001],
-        'L' => [0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111],
-        'M' => [0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001],
-        'N' => [0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001],
-        'O' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-        'P' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000],
-        'Q' => [0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101],
-        'R' => [0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001],
-        'S' => [0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110],
-        'T' => [0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
-        'U' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110],
-        'V' => [0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100],
-        'W' => [0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001],
-        'X' => [0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001],
-        'Y' => [0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100],
-        'Z' => [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111],
-        '#' => [0b01010, 0b01010, 0b11111, 0b01010, 0b11111, 0b01010, 0b01010],
-        '-' => [0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000],
-        '_' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111],
-        ':' => [0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000],
-        '.' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00100, 0b00100],
-        '/' => [0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000],
-        '?' => [0b01110, 0b10001, 0b00001, 0b00110, 0b00100, 0b00000, 0b00100],
-        '[' => [0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110],
-        ']' => [0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110],
-        '(' => [0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010],
-        ')' => [0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000],
-        '|' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100],
-        '+' => [0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000],
-        '=' => [0b00000, 0b00000, 0b11111, 0b00000, 0b11111, 0b00000, 0b00000],
-        ',' => [0b00000, 0b00000, 0b00000, 0b00000, 0b00100, 0b00100, 0b01000],
-        '!' => [0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100],
-        '@' => [0b01110, 0b10001, 0b10111, 0b10101, 0b10111, 0b10000, 0b01110],
-        '%' => [0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011],
-        '&' => [0b01100, 0b10010, 0b10100, 0b01000, 0b10101, 0b10010, 0b01101],
-        '*' => [0b00000, 0b10101, 0b01110, 0b11111, 0b01110, 0b10101, 0b00000],
+        '0' => [
+            0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+        ],
+        '1' => [
+            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        '2' => [
+            0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
+        ],
+        '3' => [
+            0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        '4' => [
+            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+        ],
+        '5' => [
+            0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+        ],
+        '6' => [
+            0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        '7' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+        ],
+        '8' => [
+            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+        ],
+        '9' => [
+            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110,
+        ],
+        'A' => [
+            0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'B' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110,
+        ],
+        'C' => [
+            0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110,
+        ],
+        'D' => [
+            0b11100, 0b10010, 0b10001, 0b10001, 0b10001, 0b10010, 0b11100,
+        ],
+        'E' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111,
+        ],
+        'F' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'G' => [
+            0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110,
+        ],
+        'H' => [
+            0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'I' => [
+            0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        'J' => [
+            0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100,
+        ],
+        'K' => [
+            0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001,
+        ],
+        'L' => [
+            0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111,
+        ],
+        'M' => [
+            0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001,
+        ],
+        'N' => [
+            0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001,
+        ],
+        'O' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'P' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'Q' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101,
+        ],
+        'R' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001,
+        ],
+        'S' => [
+            0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        'T' => [
+            0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'U' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'V' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100,
+        ],
+        'W' => [
+            0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001,
+        ],
+        'X' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001,
+        ],
+        'Y' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'Z' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111,
+        ],
+        '#' => [
+            0b01010, 0b01010, 0b11111, 0b01010, 0b11111, 0b01010, 0b01010,
+        ],
+        '-' => [
+            0b00000, 0b00000, 0b00000, 0b11111, 0b00000, 0b00000, 0b00000,
+        ],
+        '_' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b11111,
+        ],
+        ':' => [
+            0b00000, 0b00100, 0b00100, 0b00000, 0b00100, 0b00100, 0b00000,
+        ],
+        '.' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00000, 0b00100, 0b00100,
+        ],
+        '/' => [
+            0b00001, 0b00010, 0b00010, 0b00100, 0b01000, 0b01000, 0b10000,
+        ],
+        '?' => [
+            0b01110, 0b10001, 0b00001, 0b00110, 0b00100, 0b00000, 0b00100,
+        ],
+        '[' => [
+            0b01110, 0b01000, 0b01000, 0b01000, 0b01000, 0b01000, 0b01110,
+        ],
+        ']' => [
+            0b01110, 0b00010, 0b00010, 0b00010, 0b00010, 0b00010, 0b01110,
+        ],
+        '(' => [
+            0b00010, 0b00100, 0b01000, 0b01000, 0b01000, 0b00100, 0b00010,
+        ],
+        ')' => [
+            0b01000, 0b00100, 0b00010, 0b00010, 0b00010, 0b00100, 0b01000,
+        ],
+        '|' => [
+            0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        '+' => [
+            0b00000, 0b00100, 0b00100, 0b11111, 0b00100, 0b00100, 0b00000,
+        ],
+        '=' => [
+            0b00000, 0b00000, 0b11111, 0b00000, 0b11111, 0b00000, 0b00000,
+        ],
+        ',' => [
+            0b00000, 0b00000, 0b00000, 0b00000, 0b00100, 0b00100, 0b01000,
+        ],
+        '!' => [
+            0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00000, 0b00100,
+        ],
+        '@' => [
+            0b01110, 0b10001, 0b10111, 0b10101, 0b10111, 0b10000, 0b01110,
+        ],
+        '%' => [
+            0b11001, 0b11010, 0b00010, 0b00100, 0b01000, 0b01011, 0b10011,
+        ],
+        '&' => [
+            0b01100, 0b10010, 0b10100, 0b01000, 0b10101, 0b10010, 0b01101,
+        ],
+        '*' => [
+            0b00000, 0b10101, 0b01110, 0b11111, 0b01110, 0b10101, 0b00000,
+        ],
         _ => [0b00000; 7],
     }
 }

@@ -206,7 +206,10 @@ impl NovelAiClient {
         let (content_type, body_bytes) = if uses_v5_reference_multipart(payload) {
             let (boundary, multipart) =
                 build_v5_reference_multipart_body(payload, &self.image_cache_key)?;
-            (format!("multipart/form-data; boundary={boundary}"), multipart)
+            (
+                format!("multipart/form-data; boundary={boundary}"),
+                multipart,
+            )
         } else {
             ("application/json".to_string(), serde_json::to_vec(payload)?)
         };
@@ -296,23 +299,32 @@ pub fn parse_subscription_json(body: &Value) -> Result<NovelAiAccountStatus> {
         .map(|s| (*s).to_string());
     let active = obj.get("active").and_then(Value::as_bool).unwrap_or(false);
 
-    let anlas = obj.get("trainingStepsLeft").and_then(Value::as_object).and_then(|ts| {
-        let fixed = ts.get("fixedTrainingStepsLeft").and_then(Value::as_u64);
-        let purchased = ts.get("purchasedTrainingSteps").and_then(Value::as_u64);
-        if fixed.is_none() && purchased.is_none() {
-            None
-        } else {
-            Some(NovelAiAnlasBalance {
-                subscription: fixed.unwrap_or(0),
-                purchased: purchased.unwrap_or(0),
-            })
-        }
-    });
+    let anlas = obj
+        .get("trainingStepsLeft")
+        .and_then(Value::as_object)
+        .and_then(|ts| {
+            let fixed = ts.get("fixedTrainingStepsLeft").and_then(Value::as_u64);
+            let purchased = ts.get("purchasedTrainingSteps").and_then(Value::as_u64);
+            if fixed.is_none() && purchased.is_none() {
+                None
+            } else {
+                Some(NovelAiAnlasBalance {
+                    subscription: fixed.unwrap_or(0),
+                    purchased: purchased.unwrap_or(0),
+                })
+            }
+        });
 
     let usage = obj.get("usage").and_then(Value::as_object).and_then(|u| {
         let pct = u.get("percent").and_then(Value::as_f64)?;
-        let is_neg = u.get("isNegative").and_then(Value::as_bool).unwrap_or(false);
-        let secs = u.get("timeUntilNextPercent").and_then(Value::as_u64).unwrap_or(0);
+        let is_neg = u
+            .get("isNegative")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let secs = u
+            .get("timeUntilNextPercent")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
         Some(NovelAiV5Usage {
             percent: if is_neg { -pct.abs() } else { pct },
             seconds_until_next_percent: secs,
@@ -389,7 +401,9 @@ fn crop_reference_image(img: DynamicImage, crop: &CropRect) -> Result<DynamicIma
 fn normalize_nai_reference_image(img: &DynamicImage) -> Result<Vec<u8>> {
     let (src_w, src_h) = img.dimensions();
     if src_w == 0 || src_h == 0 {
-        return Err(UibeniError::Codec("reference image has zero dimensions".to_string()));
+        return Err(UibeniError::Codec(
+            "reference image has zero dimensions".to_string(),
+        ));
     }
     let ratio = f64::from(src_w) / f64::from(src_h);
     let (canvas_w, canvas_h) = NOVELAI_REFERENCE_CANVASES
@@ -402,7 +416,8 @@ fn normalize_nai_reference_image(img: &DynamicImage) -> Result<Vec<u8>> {
         })
         .unwrap_or((1024, 1536));
 
-    let scale = (f64::from(canvas_w) / f64::from(src_w)).min(f64::from(canvas_h) / f64::from(src_h));
+    let scale =
+        (f64::from(canvas_w) / f64::from(src_w)).min(f64::from(canvas_h) / f64::from(src_h));
     let target_w = ((f64::from(src_w) * scale).round() as u32).clamp(1, canvas_w);
     let target_h = ((f64::from(src_h) * scale).round() as u32).clamp(1, canvas_h);
     let resized = resize_rgba_fast(&img.to_rgba8(), target_w, target_h, ResizeQuality::High)?;
@@ -453,7 +468,9 @@ fn normalize_nai_v5_reference_image(
 ) -> Result<Vec<u8>> {
     let (src_w, src_h) = img.dimensions();
     if src_w == 0 || src_h == 0 {
-        return Err(UibeniError::Codec("reference image has zero dimensions".to_string()));
+        return Err(UibeniError::Codec(
+            "reference image has zero dimensions".to_string(),
+        ));
     }
     let log_ratio = (f64::from(src_w) / f64::from(src_h)).ln();
     let (bucket_w, bucket_h) = NOVELAI_V5_REFERENCE_BUCKETS
@@ -509,12 +526,16 @@ fn normalize_nai_v5_reference_image(
     if img.color().has_alpha() {
         DynamicImage::ImageRgba8(resized)
             .write_to(&mut out, ImageFormat::Png)
-            .map_err(|err| UibeniError::Codec(format!("failed to encode V5 reference PNG: {err}")))?;
+            .map_err(|err| {
+                UibeniError::Codec(format!("failed to encode V5 reference PNG: {err}"))
+            })?;
     } else {
         DynamicImage::ImageRgba8(resized)
             .to_rgb8()
             .write_to(&mut out, ImageFormat::Png)
-            .map_err(|err| UibeniError::Codec(format!("failed to encode V5 reference PNG: {err}")))?;
+            .map_err(|err| {
+                UibeniError::Codec(format!("failed to encode V5 reference PNG: {err}"))
+            })?;
     }
     Ok(out.into_inner())
 }
@@ -595,17 +616,23 @@ pub fn build_v5_reference_multipart_body(
     let params = req
         .get_mut("parameters")
         .and_then(Value::as_object_mut)
-        .ok_or_else(|| UibeniError::Codec("NovelAI request missing parameters object".to_string()))?;
+        .ok_or_else(|| {
+            UibeniError::Codec("NovelAI request missing parameters object".to_string())
+        })?;
     let refs_val = params
         .remove("director_reference_images")
         .ok_or_else(|| UibeniError::Codec("missing director_reference_images".to_string()))?;
-    let refs = refs_val
-        .as_array()
-        .ok_or_else(|| UibeniError::Codec("director_reference_images must be an array".to_string()))?;
+    let refs = refs_val.as_array().ok_or_else(|| {
+        UibeniError::Codec("director_reference_images must be an array".to_string())
+    })?;
 
     let mut parts: Vec<(String, Vec<u8>, &'static str)> = Vec::with_capacity(refs.len() + 2);
 
-    if let Some(img_b64) = params.get("image").and_then(Value::as_str).map(String::from) {
+    if let Some(img_b64) = params
+        .get("image")
+        .and_then(Value::as_str)
+        .map(String::from)
+    {
         let img_bytes = B64
             .decode(img_b64.as_bytes())
             .map_err(|err| UibeniError::Codec(format!("invalid img2img base64: {err}")))?;
@@ -620,9 +647,9 @@ pub fn build_v5_reference_multipart_body(
         let encoded = val.as_str().ok_or_else(|| {
             UibeniError::Codec(format!("director_reference_images[{idx}] must be a string"))
         })?;
-        let png_bytes = B64.decode(encoded.as_bytes()).map_err(|err| {
-            UibeniError::Codec(format!("invalid reference[{idx}] base64: {err}"))
-        })?;
+        let png_bytes = B64
+            .decode(encoded.as_bytes())
+            .map_err(|err| UibeniError::Codec(format!("invalid reference[{idx}] base64: {err}")))?;
         let part_name = format!("director_ref_{idx}");
         let key_hex = hmac_sha256_hex(cache_key, encoded.as_bytes());
         cached.push(json!({
@@ -680,7 +707,10 @@ pub fn build_novelai_request<B: AsRef<[u8]>>(
     let use_coords =
         !spec.characters.is_empty() && spec.characters.iter().any(|c| c.position.is_some());
     let mut params = serde_json::Map::new();
-    params.insert("params_version".into(), json!(if medium_effort { 4 } else { 3 }));
+    params.insert(
+        "params_version".into(),
+        json!(if medium_effort { 4 } else { 3 }),
+    );
     params.insert("width".into(), json!(spec.width));
     params.insert("height".into(), json!(spec.height));
     params.insert("scale".into(), json!(spec.scale));
@@ -692,7 +722,10 @@ pub fn build_novelai_request<B: AsRef<[u8]>>(
             spec.sampler.as_str()
         }),
     );
-    params.insert("steps".into(), json!(if medium_effort { 14 } else { spec.steps }));
+    params.insert(
+        "steps".into(),
+        json!(if medium_effort { 14 } else { spec.steps }),
+    );
     params.insert("seed".into(), json!(seed));
     params.insert("extra_noise_seed".into(), json!(seed));
     params.insert("n_samples".into(), json!(1));
@@ -704,7 +737,11 @@ pub fn build_novelai_request<B: AsRef<[u8]>>(
     params.insert("deliberate_euler_ancestral_bug".into(), json!(false));
     params.insert(
         "negative_prompt".into(),
-        json!(if medium_effort { "" } else { spec.negative_prompt.as_str() }),
+        json!(if medium_effort {
+            ""
+        } else {
+            spec.negative_prompt.as_str()
+        }),
     );
     params.insert(
         "v4_prompt".into(),
@@ -782,7 +819,13 @@ pub fn build_novelai_request<B: AsRef<[u8]>>(
             .references
             .iter()
             .take(normalized_reference_pngs.len())
-            .map(|r| if is_v5_ref { 1.0 } else { r.information_extracted })
+            .map(|r| {
+                if is_v5_ref {
+                    1.0
+                } else {
+                    r.information_extracted
+                }
+            })
             .collect();
         let strengths: Vec<f64> = spec
             .references
@@ -803,7 +846,10 @@ pub fn build_novelai_request<B: AsRef<[u8]>>(
             "director_reference_information_extracted".into(),
             json!(info_extracted),
         );
-        params.insert("director_reference_strength_values".into(), json!(strengths));
+        params.insert(
+            "director_reference_strength_values".into(),
+            json!(strengths),
+        );
         params.insert(
             "director_reference_secondary_strength_values".into(),
             json!(secondary),
@@ -917,13 +963,22 @@ mod tests {
     #[test]
     fn normalizes_reference_images_to_official_novelai_canvases() {
         let portrait = normalize_nai_reference_canvas(&make_png(400, 600)).unwrap();
-        assert_eq!(image::load_from_memory(&portrait).unwrap().dimensions(), (1024, 1536));
+        assert_eq!(
+            image::load_from_memory(&portrait).unwrap().dimensions(),
+            (1024, 1536)
+        );
 
         let landscape = normalize_nai_reference_canvas(&make_png(800, 500)).unwrap();
-        assert_eq!(image::load_from_memory(&landscape).unwrap().dimensions(), (1536, 1024));
+        assert_eq!(
+            image::load_from_memory(&landscape).unwrap().dimensions(),
+            (1536, 1024)
+        );
 
         let square = normalize_nai_reference_canvas(&make_png(512, 512)).unwrap();
-        assert_eq!(image::load_from_memory(&square).unwrap().dimensions(), (1472, 1472));
+        assert_eq!(
+            image::load_from_memory(&square).unwrap().dimensions(),
+            (1472, 1472)
+        );
 
         let png = make_png(32, 32);
         let passthrough = encode_image_as_png(&png).unwrap();
@@ -1199,7 +1254,10 @@ characters:
         assert_eq!(mp["ucPresetId"], json!("heavy"));
         assert_eq!(mp["qualityPresetId"], json!("standard"));
         assert_eq!(mp["negative_prompt"], json!(""));
-        assert_eq!(mp["v4_negative_prompt"]["caption"]["base_caption"], json!(""));
+        assert_eq!(
+            mp["v4_negative_prompt"]["caption"]["base_caption"],
+            json!("")
+        );
         assert_eq!(
             mp["v4_negative_prompt"]["caption"]["char_captions"][0]["char_caption"],
             json!("")
@@ -1209,12 +1267,10 @@ characters:
 
         // 4. Rejects invalid uc_preset, medium effort on V4.5, and unknown position strings
         assert!(parse_profile_str("backend: novelai\nbase_caption: x\nuc_preset: 3\n").is_err());
-        assert!(
-            parse_profile_str(
-                "backend: novelai\nmodel: nai-diffusion-4-5-full\neffort: medium\nbase_caption: x\n"
-            )
-            .is_err()
-        );
+        assert!(parse_profile_str(
+            "backend: novelai\nmodel: nai-diffusion-4-5-full\neffort: medium\nbase_caption: x\n"
+        )
+        .is_err());
         assert!(
             parse_profile_str(
                 "backend: novelai\nbase_caption: x\ncharacters:\n  - prompt: girl\n    position: left\n"

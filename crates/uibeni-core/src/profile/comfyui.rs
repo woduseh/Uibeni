@@ -4,8 +4,8 @@ use super::{
         extract_and_apply_inline_negatives, lint_prompt_pair, merge_negative_prompts,
         render_slot_template, PromptLintWarning,
     },
-    ComfyBindingValue, ComfyNodeSelector, ComfyUiProfile, ComfyWorkflowNodeCheck,
-    ImageBindingRef, ResolvedComfyBinding, ResolvedComfyUiSpec, ResolvedComfyValue,
+    ComfyBindingValue, ComfyNodeSelector, ComfyUiProfile, ComfyWorkflowNodeCheck, ImageBindingRef,
+    ResolvedComfyBinding, ResolvedComfyUiSpec, ResolvedComfyValue,
 };
 use crate::{
     error::{Result, UibeniError},
@@ -104,7 +104,10 @@ pub fn parse_comfy_binding_path(path: &str) -> Result<(ComfyNodeSelector, String
                 "invalid ComfyUI binding path '{path}' (expected '@title(<Node Title>).inputs.<field>')"
             )));
         }
-        return Ok((ComfyNodeSelector::Title(title.to_string()), field.to_string()));
+        return Ok((
+            ComfyNodeSelector::Title(title.to_string()),
+            field.to_string(),
+        ));
     }
 
     let mut parts = trimmed.splitn(3, '.');
@@ -567,8 +570,13 @@ pub fn resolve_comfyui_output_node(
     };
     let workflow_template = load_comfy_workflow(workspace_dir, &comfy.workflow)?;
     let selector = parse_comfy_node_selector(out_sel)?;
-    resolve_comfy_node_selector(&workflow_template, &selector, &comfy.workflow, "output_node")
-        .map(Some)
+    resolve_comfy_node_selector(
+        &workflow_template,
+        &selector,
+        &comfy.workflow,
+        "output_node",
+    )
+    .map(Some)
 }
 
 fn is_comfy_prompt_binding(
@@ -750,17 +758,9 @@ fn resolve_comfy_binding_value_detailed(
     is_prompt: bool,
 ) -> Result<Option<(ResolvedComfyValue, Option<String>)>> {
     match value {
-        ComfyBindingValue::Bool(b) => {
-            Ok(Some((ResolvedComfyValue::Json(Value::Bool(*b)), None)))
-        }
-        ComfyBindingValue::Int(i) => Ok(Some((
-            ResolvedComfyValue::Json(Value::from(*i)),
-            None,
-        ))),
-        ComfyBindingValue::Float(f) => Ok(Some((
-            ResolvedComfyValue::Json(Value::from(*f)),
-            None,
-        ))),
+        ComfyBindingValue::Bool(b) => Ok(Some((ResolvedComfyValue::Json(Value::Bool(*b)), None))),
+        ComfyBindingValue::Int(i) => Ok(Some((ResolvedComfyValue::Json(Value::from(*i)), None))),
+        ComfyBindingValue::Float(f) => Ok(Some((ResolvedComfyValue::Json(Value::from(*f)), None))),
         ComfyBindingValue::ImageSpec {
             image,
             fallback,

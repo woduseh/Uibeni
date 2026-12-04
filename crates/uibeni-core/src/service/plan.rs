@@ -312,9 +312,7 @@ pub fn handle_plan_cached(
                                         needed_classes.insert(check.class_type.clone());
                                         let slot_entry = bound_comfy_checks
                                             .entry((comfy.workflow.clone(), check.node_id))
-                                            .or_insert_with(|| {
-                                                (check.class_type, BTreeSet::new())
-                                            });
+                                            .or_insert_with(|| (check.class_type, BTreeSet::new()));
                                         for pair in check.combo_inputs {
                                             slot_entry.1.insert(pair);
                                         }
@@ -436,11 +434,9 @@ pub fn handle_explain_plan_cached(
             if !seen.insert(id.as_str()) {
                 continue;
             }
-            let slot = plan
-                .slots
-                .iter()
-                .find(|s| &s.id == id)
-                .ok_or_else(|| UibeniError::NotFound(format!("slot '{id}' not found in manifest")))?;
+            let slot = plan.slots.iter().find(|s| &s.id == id).ok_or_else(|| {
+                UibeniError::NotFound(format!("slot '{id}' not found in manifest"))
+            })?;
             out.push(slot.clone());
         }
         out

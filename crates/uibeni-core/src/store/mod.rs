@@ -21,12 +21,14 @@ pub const QUEUE_DB_FILENAME: &str = "queue.db";
 pub const DEFAULT_LEASE_TTL_MS: i64 = 15_000;
 pub const SCHEMA_VERSION: i32 = 4;
 
-pub(super) const JOB_SELECT_COLS: &str = "id, batch_id, slot_id, profile_path, backend, sample_index, seed,
+pub(super) const JOB_SELECT_COLS: &str =
+    "id, batch_id, slot_id, profile_path, backend, sample_index, seed,
     status, depends_on_json, estimated_anlas, remote_job_id, candidate_id,
     error_code, error_message, diagnostic_json, created_at, updated_at,
     batch_size, stage, parent_candidate_id, params_override_json, auto_stage";
 
-pub(super) const CANDIDATE_SELECT_COLS: &str = "id, slot_id, job_id, backend, profile_path, file_rel_path,
+pub(super) const CANDIDATE_SELECT_COLS: &str =
+    "id, slot_id, job_id, backend, profile_path, file_rel_path,
     sha256, width, height, seed, rejected, meta_json, created_at,
     dhash, sharpness, stage, parent_candidate_id, generation_hop, recipe_json";
 
@@ -69,7 +71,9 @@ impl JobStatus {
             "failed" => Ok(Self::Failed),
             "cancelled" => Ok(Self::Cancelled),
             "uncertain" => Ok(Self::Uncertain),
-            other => Err(UibeniError::Database(format!("unknown job status '{other}'"))),
+            other => Err(UibeniError::Database(format!(
+                "unknown job status '{other}'"
+            ))),
         }
     }
 
@@ -98,10 +102,8 @@ pub struct CropRect {
 
 impl CropRect {
     pub fn validate(&self) -> Result<()> {
-        let finite = self.x.is_finite()
-            && self.y.is_finite()
-            && self.w.is_finite()
-            && self.h.is_finite();
+        let finite =
+            self.x.is_finite() && self.y.is_finite() && self.w.is_finite() && self.h.is_finite();
         if !finite
             || self.x < 0.0
             || self.y < 0.0
@@ -787,7 +789,11 @@ pub(super) fn insert_candidate_in_tx(
     candidate: &CandidateRecord,
 ) -> Result<()> {
     let meta_json = serde_json::to_string(&candidate.meta)?;
-    let recipe_json = candidate.recipe.as_ref().map(serde_json::to_string).transpose()?;
+    let recipe_json = candidate
+        .recipe
+        .as_ref()
+        .map(serde_json::to_string)
+        .transpose()?;
     let stage = if candidate.stage.trim().is_empty() {
         "final"
     } else {
@@ -931,7 +937,9 @@ pub(super) fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRecord>
         created_at: row.get(15)?,
         updated_at: row.get(16)?,
         batch_size: row.get::<_, i64>(17).unwrap_or(1).max(1) as u32,
-        stage: row.get::<_, String>(18).unwrap_or_else(|_| "final".to_string()),
+        stage: row
+            .get::<_, String>(18)
+            .unwrap_or_else(|_| "final".to_string()),
         parent_candidate_id: row.get(19)?,
         params_override,
         auto_stage,
@@ -943,7 +951,9 @@ pub(super) fn row_to_candidate(row: &rusqlite::Row<'_>) -> rusqlite::Result<Cand
     let meta: Value = serde_json::from_str(&meta_raw).unwrap_or(Value::Null);
     let dhash_raw: Option<i64> = row.get(13)?;
     let sharpness_raw: Option<f64> = row.get(14)?;
-    let stage_col: String = row.get::<_, String>(15).unwrap_or_else(|_| "final".to_string());
+    let stage_col: String = row
+        .get::<_, String>(15)
+        .unwrap_or_else(|_| "final".to_string());
     let parent_col: Option<String> = row.get(16)?;
     let hop_col: i64 = row.get::<_, i64>(17).unwrap_or(0);
     let recipe_raw: Option<String> = row.get(18)?;
@@ -1079,7 +1089,9 @@ mod tests {
         let cand1 = sample_candidate("cand-1", "Char_default");
         let cand2 = sample_candidate("cand-2", "Char_default");
         store.mark_job_submitting("job-anchor").unwrap();
-        store.complete_job_with_candidate("job-anchor", &cand1).unwrap();
+        store
+            .complete_job_with_candidate("job-anchor", &cand1)
+            .unwrap();
         store.insert_candidate_standalone(&cand2).unwrap();
 
         assert!(store.claim_next_queued_job().unwrap().is_none());
@@ -1126,8 +1138,13 @@ mod tests {
             JobStatus::Queued
         );
 
-        store.reject_candidates("Anchor", &["c-a1".into()], true).unwrap();
-        assert_eq!(store.get_selection("Anchor").unwrap().state, SelectionState::Empty);
+        store
+            .reject_candidates("Anchor", &["c-a1".into()], true)
+            .unwrap();
+        assert_eq!(
+            store.get_selection("Anchor").unwrap().state,
+            SelectionState::Empty
+        );
         assert_eq!(
             store.get_job("j-child").unwrap().unwrap().status,
             JobStatus::WaitingAnchor
@@ -1162,7 +1179,9 @@ mod tests {
             w: 0.8,
             h: 0.85,
         };
-        store.set_slot_crop("Hero", Some(crop.clone()), false).unwrap();
+        store
+            .set_slot_crop("Hero", Some(crop.clone()), false)
+            .unwrap();
 
         let mut refine_job = sample_job("j-ref", "Hero", "comfyui", vec![]);
         refine_job.stage = "refine".into();
@@ -1174,7 +1193,9 @@ mod tests {
         let mut refined = sample_candidate("c-ref", "Hero");
         refined.stage = "refine".into();
         refined.parent_candidate_id = Some("c-draft".into());
-        store.complete_job_with_candidate("j-ref", &refined).unwrap();
+        store
+            .complete_job_with_candidate("j-ref", &refined)
+            .unwrap();
 
         let sel = store.get_selection("Hero").unwrap();
         assert_eq!(
@@ -1191,7 +1212,9 @@ mod tests {
         store.enqueue_batch(&[job2]).unwrap();
         store.mark_job_submitting("j-after-lock").unwrap();
         let c3 = sample_candidate("c-after", "Hero");
-        store.complete_job_with_candidate("j-after-lock", &c3).unwrap();
+        store
+            .complete_job_with_candidate("j-after-lock", &c3)
+            .unwrap();
         assert_eq!(
             store.get_selection("Hero").unwrap().state,
             SelectionState::Locked {
@@ -1220,7 +1243,9 @@ mod tests {
             .unwrap();
         store.mark_job_submitting("job-sub").unwrap();
         store.mark_job_submitting("job-run").unwrap();
-        store.mark_job_running("job-run", Some("prompt-xyz")).unwrap();
+        store
+            .mark_job_running("job-run", Some("prompt-xyz"))
+            .unwrap();
 
         store.force_expire_lease_for_test().unwrap();
         let (reacquired, fenced_count) = store.acquire_lease("worker-b", 1002, 15_000).unwrap();
@@ -1349,7 +1374,10 @@ mod tests {
         let mut rw = AtelierStore::open(dir.path()).unwrap();
         assert_eq!(rw.studio_rev().unwrap(), rev_before);
 
-        assert_eq!(rw.reject_candidates("S1", &["c1".into()], false).unwrap(), 1);
+        assert_eq!(
+            rw.reject_candidates("S1", &["c1".into()], false).unwrap(),
+            1
+        );
         assert!(rw.list_candidates("S1", false).unwrap().is_empty());
         assert_eq!(rw.list_rejected_candidates("S1").unwrap().len(), 1);
 
@@ -1359,7 +1387,10 @@ mod tests {
         );
         assert_eq!(rw.list_candidates("S1", false).unwrap().len(), 1);
 
-        assert_eq!(rw.reject_candidates("S1", &["c1".into()], false).unwrap(), 1);
+        assert_eq!(
+            rw.reject_candidates("S1", &["c1".into()], false).unwrap(),
+            1
+        );
         fs::remove_file(&cand_file).unwrap();
         assert!(matches!(
             rw.unreject_candidates("S1", &["c1".into()], false),
@@ -1374,7 +1405,9 @@ mod tests {
         rw.mark_job_submitting("j_guard").unwrap();
         assert!(rw.mark_job_cancelled("j_guard").unwrap());
         rw.fail_job("j_guard", "ERR", "late fail", None).unwrap();
-        assert!(!rw.fail_active_job("j_guard", "ERR", "late fail", None).unwrap());
+        assert!(!rw
+            .fail_active_job("j_guard", "ERR", "late fail", None)
+            .unwrap());
         rw.mark_job_uncertain("j_guard", "UNC", "late unc", None)
             .unwrap();
         assert_eq!(
@@ -1385,10 +1418,9 @@ mod tests {
         rw.mark_job_submitting("j_fenced").unwrap();
         rw.mark_job_uncertain("j_fenced", "WORKER_LEASE_EXPIRED", "fenced", None)
             .unwrap();
-        assert!(
-            !rw.fail_active_job("j_fenced", "NOVELAI_BUSY", "late backend err", None)
-                .unwrap()
-        );
+        assert!(!rw
+            .fail_active_job("j_fenced", "NOVELAI_BUSY", "late backend err", None)
+            .unwrap());
         assert_eq!(
             rw.get_job("j_fenced").unwrap().unwrap().status,
             JobStatus::Uncertain
@@ -1397,7 +1429,10 @@ mod tests {
         let (acq, _) = rw.acquire_lease("w_clean", 99, 15_000).unwrap();
         assert!(acq);
         assert!(rw.release_lease_if_idle("w_clean").unwrap());
-        assert_eq!(rw.get_job("j_bad").unwrap().unwrap().status, JobStatus::Failed);
+        assert_eq!(
+            rw.get_job("j_bad").unwrap().unwrap().status,
+            JobStatus::Failed
+        );
     }
 
     #[test]
@@ -1408,11 +1443,8 @@ mod tests {
         let dir = tempdir().unwrap();
         let mut init = AtelierStore::open(dir.path()).unwrap();
         for i in 0..8 {
-            init.insert_candidate_standalone(&sample_candidate(
-                &format!("c{i}"),
-                &format!("S{i}"),
-            ))
-            .unwrap();
+            init.insert_candidate_standalone(&sample_candidate(&format!("c{i}"), &format!("S{i}")))
+                .unwrap();
         }
         drop(init);
 

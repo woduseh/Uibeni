@@ -269,8 +269,13 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
     let mut skipped_empty_count = 0usize;
     let mut skipped_staged_count = 0usize;
     let mut planned_outputs: BTreeSet<String> = BTreeSet::new();
-    let mut pending_slots: Vec<(&ResolvedSlot, String, &'static str, String, Option<CropRect>)> =
-        Vec::new();
+    let mut pending_slots: Vec<(
+        &ResolvedSlot,
+        String,
+        &'static str,
+        String,
+        Option<CropRect>,
+    )> = Vec::new();
     let mut needed_cand_ids: Vec<String> = Vec::new();
 
     for slot in &plan.slots {
@@ -323,7 +328,8 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
             ))
         })?;
         let src_path = rt_dir.join(&cand.file_rel_path);
-        let dest_path = target_bot_dir.join(norm_output.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let dest_path =
+            target_bot_dir.join(norm_output.replace('/', std::path::MAIN_SEPARATOR_STR));
         let dest_existed_before = dest_path.is_file();
         let effective_format = slot
             .export_format
@@ -339,9 +345,7 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
         )?;
         let prev_entry = ledger.get(&norm_output);
         let ledger_hit = if !options.force && dest_existed_before {
-            prev_entry
-                .filter(|e| e.input_hash == input_hash)
-                .cloned()
+            prev_entry.filter(|e| e.input_hash == input_hash).cloned()
         } else {
             None
         };
@@ -638,8 +642,9 @@ fn write_atelier_lockfile(
         workspace_name: workspace_name.to_string(),
         slots: merged_slots,
     };
-    let mut rendered = serde_saphyr::to_string(&lockfile)
-        .map_err(|err| UibeniError::Export(format!("failed to serialize {LOCKFILE_FILENAME}: {err}")))?;
+    let mut rendered = serde_saphyr::to_string(&lockfile).map_err(|err| {
+        UibeniError::Export(format!("failed to serialize {LOCKFILE_FILENAME}: {err}"))
+    })?;
     if !rendered.ends_with('\n') {
         rendered.push('\n');
     }
@@ -718,9 +723,7 @@ fn axis_item_to_uimori_outfit(item: &AxisItem) -> UimoriOutfitSlot {
     let label = non_empty_trimmed(f.get("label").map(String::as_str), 100)
         .unwrap_or_else(|| item.id.chars().take(100).collect());
     let prompt = non_empty_trimmed(f.get("prompt").map(String::as_str), 1000)
-        .or_else(|| {
-            (!summary.is_empty()).then(|| summary.chars().take(1000).collect())
-        })
+        .or_else(|| (!summary.is_empty()).then(|| summary.chars().take(1000).collect()))
         .or_else(|| non_empty_trimmed(f.get("full").map(String::as_str), 1000))
         .or_else(|| non_empty_trimmed(f.get("tags").map(String::as_str), 1000))
         .or_else(|| non_empty_trimmed(f.get("char").map(String::as_str), 1000))
@@ -755,7 +758,9 @@ fn manifest_spec_to_uimori_outfit(spec: &OutfitManifestSpec) -> UimoriOutfitSlot
     }
 }
 
-pub fn compile_uimori_appearance_profiles(manifest: &StudioManifest) -> Vec<UimoriAppearanceProfile> {
+pub fn compile_uimori_appearance_profiles(
+    manifest: &StudioManifest,
+) -> Vec<UimoriAppearanceProfile> {
     let mut profiles = Vec::new();
     if !manifest.characters.is_empty() {
         for ch in &manifest.characters {
@@ -797,7 +802,13 @@ pub fn compile_uimori_appearance_profiles(manifest: &StudioManifest) -> Vec<Uimo
         let shared_outfits: Vec<UimoriOutfitSlot> = manifest
             .axes
             .get("outfit")
-            .map(|items| items.iter().take(16).map(axis_item_to_uimori_outfit).collect())
+            .map(|items| {
+                items
+                    .iter()
+                    .take(16)
+                    .map(axis_item_to_uimori_outfit)
+                    .collect()
+            })
             .unwrap_or_default();
         for item in char_axis.iter().take(32) {
             let Some(appearance) =
@@ -881,7 +892,11 @@ fn build_uifumi_lorebook_block(
     for (axis, vals) in axes_summary {
         lines.push(format!("- {axis}: {}", vals.join(", ")));
     }
-    lines.push(format!("- Available ({}): {}", stems.len(), stems.join(", ")));
+    lines.push(format!(
+        "- Available ({}): {}",
+        stems.len(),
+        stems.join(", ")
+    ));
     let guided: Vec<(&str, &str)> = inline_assets
         .iter()
         .filter_map(|a| a.when_to_use.as_deref().map(|w| (a.asset_stem.as_str(), w)))
@@ -979,7 +994,12 @@ pub fn process_and_encode_image(
     }
 
     let (out_w, out_h) = rgba.dimensions();
-    let has_alpha = rgba.as_raw().as_chunks::<4>().0.iter().any(|px| px[3] < 255);
+    let has_alpha = rgba
+        .as_raw()
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|px| px[3] < 255);
 
     if is_png_out {
         let clean_img = if has_alpha {
@@ -1077,7 +1097,14 @@ mod tests {
         !crc
     }
 
-    fn make_cand(id: &str, slot_id: &str, rel: &str, raw_png: &[u8], w: u32, h: u32) -> CandidateRecord {
+    fn make_cand(
+        id: &str,
+        slot_id: &str,
+        rel: &str,
+        raw_png: &[u8],
+        w: u32,
+        h: u32,
+    ) -> CandidateRecord {
         CandidateRecord {
             id: id.into(),
             slot_id: slot_id.into(),
@@ -1136,7 +1163,9 @@ rules:
         let mut store = AtelierStore::open(&ws).unwrap();
         let secret = "SECRET_PROMPT_METADATA_DO_NOT_LEAK_991";
         let raw_png = png_with_secret_text_chunk(200, 100, 64, secret);
-        assert!(raw_png.windows(secret.len()).any(|w| w == secret.as_bytes()));
+        assert!(raw_png
+            .windows(secret.len())
+            .any(|w| w == secret.as_bytes()));
 
         let inline_rel = "candidates/Hero_smile/cand_1.png";
         let icon_rel = "candidates/Hero_icon/cand_2.png";
@@ -1144,10 +1173,24 @@ rules:
         write_atomic(&store.runtime_dir().join(icon_rel), &raw_png).unwrap();
 
         store
-            .insert_candidate_standalone(&make_cand("cand_1", "Hero_smile", inline_rel, &raw_png, 200, 100))
+            .insert_candidate_standalone(&make_cand(
+                "cand_1",
+                "Hero_smile",
+                inline_rel,
+                &raw_png,
+                200,
+                100,
+            ))
             .unwrap();
         store
-            .insert_candidate_standalone(&make_cand("cand_2", "Hero_icon", icon_rel, &raw_png, 200, 100))
+            .insert_candidate_standalone(&make_cand(
+                "cand_2",
+                "Hero_icon",
+                icon_rel,
+                &raw_png,
+                200,
+                100,
+            ))
             .unwrap();
 
         store.lock_pick("Hero_smile", "cand_1").unwrap();
@@ -1223,14 +1266,18 @@ rules:
         let webp_bytes = fs::read(bot.join("assets/other/image/Hero_smile.webp")).unwrap();
         assert_eq!(&webp_bytes[0..4], b"RIFF");
         assert_eq!(&webp_bytes[8..12], b"WEBP");
-        assert!(!webp_bytes.windows(secret.len()).any(|w| w == secret.as_bytes()));
+        assert!(!webp_bytes
+            .windows(secret.len())
+            .any(|w| w == secret.as_bytes()));
         let decoded_webp = image::load_from_memory(&webp_bytes).unwrap().to_rgba8();
         assert_eq!(decoded_webp.dimensions(), (64, 64));
         assert!(decoded_webp.get_pixel(2, 2).0[3] < 200);
 
         let png_bytes = fs::read(bot.join("assets/icon/image/main.png")).unwrap();
         assert_eq!(&png_bytes[0..8], b"\x89PNG\r\n\x1a\n");
-        assert!(!png_bytes.windows(secret.len()).any(|w| w == secret.as_bytes()));
+        assert!(!png_bytes
+            .windows(secret.len())
+            .any(|w| w == secret.as_bytes()));
 
         let (lossless_bytes, lw, lh, _) = process_and_encode_image(
             &raw_png,
@@ -1241,7 +1288,9 @@ rules:
         )
         .unwrap();
         assert_eq!((lw, lh), (64, 32));
-        assert!(!lossless_bytes.windows(secret.len()).any(|w| w == secret.as_bytes()));
+        assert!(!lossless_bytes
+            .windows(secret.len())
+            .any(|w| w == secret.as_bytes()));
         let decoded_ll = image::load_from_memory(&lossless_bytes).unwrap().to_rgba8();
         assert_eq!(decoded_ll.get_pixel(2, 2).0[3], 64);
     }
@@ -1386,10 +1435,7 @@ slots:
 
         let mut store = AtelierStore::open(&ws).unwrap();
         let raw_png = png_with_secret_text_chunk(32, 32, 200, "none");
-        for (cid, sid) in [
-            ("c1", "Heroine_AllureTease"),
-            ("c2", "Special_Duo_Banquet"),
-        ] {
+        for (cid, sid) in [("c1", "Heroine_AllureTease"), ("c2", "Special_Duo_Banquet")] {
             let rel = format!("candidates/{sid}/{cid}.png");
             write_atomic(&store.runtime_dir().join(&rel), &raw_png).unwrap();
             store
@@ -1400,7 +1446,10 @@ slots:
 
         let report = export_workspace(&ws, &ExportOptions::default()).unwrap();
         assert_eq!(report.exported_count, 2);
-        assert!(report.catalog.uifumi_lorebook_block.contains("- Slot cues:"));
+        assert!(report
+            .catalog
+            .uifumi_lorebook_block
+            .contains("- Slot cues:"));
         assert!(report
             .catalog
             .uifumi_lorebook_block
@@ -1468,7 +1517,11 @@ slots:
 
         let manifest = load_manifest(&ws).unwrap();
         let plan = resolve_slot_plan(&manifest).unwrap();
-        let special = plan.slots.iter().find(|s| s.id == "Temaia_Special").unwrap();
+        let special = plan
+            .slots
+            .iter()
+            .find(|s| s.id == "Temaia_Special")
+            .unwrap();
         assert_eq!(
             special.vars.get("char_tags").map(String::as_str),
             Some("platinum-blonde wavy hair, glowing amber-gold almond eyes")
@@ -1497,7 +1550,9 @@ slots:
         let written_json: serde_json::Value = serde_json::from_str(&written_raw).unwrap();
         assert_eq!(written_json[0]["activeOutfitId"], "SaintessGown");
         assert_eq!(written_json[0]["referenceImageId"], "Temaia_Default");
-        assert!(written_json[0]["outfits"][0]["parts"].get("outer").is_none());
+        assert!(written_json[0]["outfits"][0]["parts"]
+            .get("outer")
+            .is_none());
     }
 
     #[test]

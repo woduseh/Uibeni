@@ -139,13 +139,13 @@ fn handle_tool_call(
     atelier_cache: &mut AtelierCache,
 ) -> Value {
     let name = params.get("name").and_then(Value::as_str).unwrap_or("");
-    let args = params.get("arguments").cloned().unwrap_or_else(|| json!({}));
+    let args = params
+        .get("arguments")
+        .cloned()
+        .unwrap_or_else(|| json!({}));
     let action = args.get("action").and_then(Value::as_str);
     let want_inline_image = name == "uibeni_review"
-        && matches!(
-            action,
-            Some("contact_sheet" | "lookbook" | "stage_preview")
-        )
+        && matches!(action, Some("contact_sheet" | "lookbook" | "stage_preview"))
         && args
             .get("inline_image")
             .and_then(Value::as_bool)
@@ -247,7 +247,13 @@ fn dispatch_tool_with_cache(
                     .or_insert_with(|| Value::String("plan".to_string()));
             }
             let cmd: PlanCommand = serde_json::from_value(args).map_err(|e| e.to_string())?;
-            let need_rt = matches!(cmd, PlanCommand::Plan { preflight: true, .. });
+            let need_rt = matches!(
+                cmd,
+                PlanCommand::Plan {
+                    preflight: true,
+                    ..
+                }
+            );
             let cached_rt = if need_rt && runtime_override.is_none() {
                 load_runtime().ok()
             } else {
@@ -656,10 +662,9 @@ mod tests {
 
         let sample_img_path = dir.path().join("refs/sample.png");
         let tiny_png = [
-            137u8, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0,
-            1, 8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 8, 215, 99, 248,
-            207, 192, 0, 0, 3, 1, 1, 0, 24, 221, 141, 176, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66,
-            96, 130,
+            137u8, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 1, 0, 0, 0, 1,
+            8, 2, 0, 0, 0, 144, 119, 83, 222, 0, 0, 0, 12, 73, 68, 65, 84, 8, 215, 99, 248, 207,
+            192, 0, 0, 3, 1, 1, 0, 24, 221, 141, 176, 0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130,
         ];
         fs::write(&sample_img_path, tiny_png).unwrap();
 
@@ -796,7 +801,14 @@ mod tests {
             .collect();
         assert_eq!(
             preset_names,
-            vec!["core6", "gap_moe", "combat", "spicy", "standard_states", "standard5"]
+            vec![
+                "core6",
+                "gap_moe",
+                "combat",
+                "spicy",
+                "standard_states",
+                "standard5"
+            ]
         );
         assert!(presets_val["syntax_helpers"]["freeform_slots"].is_string());
 
@@ -895,9 +907,12 @@ mod tests {
         assert_eq!(extra_lines.len(), 3);
 
         assert_eq!(extra_lines[0]["result"]["isError"], json!(false));
-        let explain_val: Value =
-            serde_json::from_str(extra_lines[0]["result"]["content"][0]["text"].as_str().unwrap())
-                .unwrap();
+        let explain_val: Value = serde_json::from_str(
+            extra_lines[0]["result"]["content"][0]["text"]
+                .as_str()
+                .unwrap(),
+        )
+        .unwrap();
         assert_eq!(explain_val["total_slots"], json!(1));
         assert_eq!(explain_val["lint_warning_count"], json!(0));
         assert_eq!(
@@ -958,10 +973,7 @@ mod tests {
         }
         match schema.get("type").and_then(Value::as_str).unwrap_or("") {
             "string" => json!("sample"),
-            "integer" => json!(schema
-                .get("minimum")
-                .and_then(Value::as_i64)
-                .unwrap_or(1)),
+            "integer" => json!(schema.get("minimum").and_then(Value::as_i64).unwrap_or(1)),
             "number" => json!(0.5),
             "boolean" => json!(false),
             "array" => {
@@ -977,7 +989,8 @@ mod tests {
                     for (k, v) in props {
                         map.insert(k.clone(), dummy_value_for_schema(v));
                     }
-                } else if let Some(addl) = schema.get("additionalProperties").filter(|v| v.is_object())
+                } else if let Some(addl) =
+                    schema.get("additionalProperties").filter(|v| v.is_object())
                 {
                     map.insert("slot_a".to_string(), dummy_value_for_schema(addl));
                 }
@@ -1006,7 +1019,10 @@ mod tests {
             (
                 "uibeni_plan",
                 vec![
-                    ("plan", json!({ "action": "plan", "workspace_dir": "C:/ws" })),
+                    (
+                        "plan",
+                        json!({ "action": "plan", "workspace_dir": "C:/ws" }),
+                    ),
                     (
                         "explain",
                         json!({ "action": "explain", "workspace_dir": "C:/ws" }),
@@ -1135,10 +1151,8 @@ mod tests {
                 .and_then(|a| a.get("enum"))
                 .and_then(Value::as_array)
             {
-                let schema_actions: BTreeSet<&str> = action_enum
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .collect();
+                let schema_actions: BTreeSet<&str> =
+                    action_enum.iter().filter_map(Value::as_str).collect();
                 let tested_actions: BTreeSet<&str> = bases.iter().map(|(a, _)| *a).collect();
                 assert_eq!(
                     schema_actions, tested_actions,

@@ -199,9 +199,7 @@ fn run_debouncer_loop<F>(
         }
 
         let now = Instant::now();
-        let max_deadline = first_queued
-            .map(|t| t + debounce_max_wait)
-            .unwrap_or(now);
+        let max_deadline = first_queued.map(|t| t + debounce_max_wait).unwrap_or(now);
         let wait = deadline
             .unwrap_or(now)
             .min(max_deadline)
@@ -324,35 +322,36 @@ fn ensure_stream_bridge(app: &AppHandle, state: &StudioState, root_canon: &Path)
             if let Some(ep) = endpoint {
                 let dir_emit = dir_owned.clone();
                 let app_emit = app_handle.clone();
-                let _ = subscribe_sse_stream(ep.port, &ep.token, &stop_bg, move |event, payload| {
-                    match event {
-                        "progress" => {
-                            let _ = app_emit.emit(
-                                "atelier:progress",
-                                json!({ "workspaceDir": dir_emit, "progress": payload }),
-                            );
+                let _ =
+                    subscribe_sse_stream(ep.port, &ep.token, &stop_bg, move |event, payload| {
+                        match event {
+                            "progress" => {
+                                let _ = app_emit.emit(
+                                    "atelier:progress",
+                                    json!({ "workspaceDir": dir_emit, "progress": payload }),
+                                );
+                            }
+                            "preview" => {
+                                let _ = app_emit.emit(
+                                    "atelier:preview",
+                                    json!({ "workspaceDir": dir_emit, "preview": payload }),
+                                );
+                            }
+                            "clear_progress" => {
+                                let _ = app_emit.emit(
+                                    "atelier:progress",
+                                    json!({ "workspaceDir": dir_emit, "progress": Value::Null }),
+                                );
+                            }
+                            "job" => {
+                                let _ = app_emit.emit(
+                                    "atelier:job",
+                                    json!({ "workspaceDir": dir_emit, "job": payload }),
+                                );
+                            }
+                            _ => {}
                         }
-                        "preview" => {
-                            let _ = app_emit.emit(
-                                "atelier:preview",
-                                json!({ "workspaceDir": dir_emit, "preview": payload }),
-                            );
-                        }
-                        "clear_progress" => {
-                            let _ = app_emit.emit(
-                                "atelier:progress",
-                                json!({ "workspaceDir": dir_emit, "progress": Value::Null }),
-                            );
-                        }
-                        "job" => {
-                            let _ = app_emit.emit(
-                                "atelier:job",
-                                json!({ "workspaceDir": dir_emit, "job": payload }),
-                            );
-                        }
-                        _ => {}
-                    }
-                });
+                    });
                 if stop_bg.load(Ordering::SeqCst) {
                     break;
                 }
@@ -416,7 +415,9 @@ fn ensure_watching(app: &AppHandle, state: &StudioState, workspace_dir: &str) {
     }
 
     let _ = app.asset_protocol_scope().allow_directory(ws_path, true);
-    let _ = app.asset_protocol_scope().allow_directory(&root_canon, true);
+    let _ = app
+        .asset_protocol_scope()
+        .allow_directory(&root_canon, true);
 
     let (tx, rx) = mpsc::channel::<Vec<String>>();
     let dir_owned = clean_display_root(&root_canon);
@@ -505,10 +506,7 @@ fn ensure_watching(app: &AppHandle, state: &StudioState, workspace_dir: &str) {
     });
 
     if let Ok(mut watcher) = watcher_res {
-        if watcher
-            .watch(&root_canon, RecursiveMode::Recursive)
-            .is_ok()
-        {
+        if watcher.watch(&root_canon, RecursiveMode::Recursive).is_ok() {
             if let Ok(mut guard) = state.watcher.lock() {
                 *guard = Some(ActiveWatcher {
                     root_canon,

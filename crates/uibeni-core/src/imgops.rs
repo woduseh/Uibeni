@@ -111,15 +111,17 @@ pub fn resize_rgba_crop_fast(
             .resize(&src_ref, &mut dst, Some(&opts))
             .map_err(|err| UibeniError::Codec(format!("SIMD RGBA crop-resize failed: {err}")))
     })?;
-    RgbaImage::from_raw(dst_w, dst_h, dst.into_vec())
-        .ok_or_else(|| UibeniError::Codec("failed to assemble crop-resized RGBA buffer".to_string()))
+    RgbaImage::from_raw(dst_w, dst_h, dst.into_vec()).ok_or_else(|| {
+        UibeniError::Codec("failed to assemble crop-resized RGBA buffer".to_string())
+    })
 }
 
 pub fn fit_dimensions(src_w: u32, src_h: u32, max_side: u32) -> (u32, u32) {
     if src_w == 0 || src_h == 0 || max_side == 0 || (src_w <= max_side && src_h <= max_side) {
         return (src_w.max(1), src_h.max(1));
     }
-    let scale = (f64::from(max_side) / f64::from(src_w)).min(f64::from(max_side) / f64::from(src_h));
+    let scale =
+        (f64::from(max_side) / f64::from(src_w)).min(f64::from(max_side) / f64::from(src_h));
     let w = ((f64::from(src_w) * scale).round() as u32).clamp(1, max_side);
     let h = ((f64::from(src_h) * scale).round() as u32).clamp(1, max_side);
     (w, h)
@@ -197,7 +199,8 @@ pub fn ensure_thumbnail_and_metrics_from_image(
     img: &DynamicImage,
 ) -> Result<(PathBuf, u64, f32)> {
     let target = thumb_abs_path(runtime_dir, sha256);
-    let rgb = resize_dynamic_to_rgb_fit(img, THUMB_MAX_SIDE, Rgb([20, 23, 31]), ResizeQuality::Fast)?;
+    let rgb =
+        resize_dynamic_to_rgb_fit(img, THUMB_MAX_SIDE, Rgb([20, 23, 31]), ResizeQuality::Fast)?;
     let dhash = compute_dhash64_rgb(&rgb);
     let sharpness = compute_sharpness_rgb(&rgb);
     if !target.is_file() {
@@ -218,7 +221,8 @@ pub fn ensure_thumbnail_from_image(
     if target.is_file() {
         return Ok(target);
     }
-    let rgb = resize_dynamic_to_rgb_fit(img, THUMB_MAX_SIDE, Rgb([20, 23, 31]), ResizeQuality::Fast)?;
+    let rgb =
+        resize_dynamic_to_rgb_fit(img, THUMB_MAX_SIDE, Rgb([20, 23, 31]), ResizeQuality::Fast)?;
     let encoded = webp::Encoder::from_rgb(rgb.as_raw(), rgb.width(), rgb.height())
         .encode_simple(false, 80.0)
         .map_err(|err| UibeniError::Codec(format!("thumbnail WebP encode failed: {err:?}")))?;
@@ -388,8 +392,7 @@ mod tests {
         DynamicImage::ImageRgba8(RgbaImage::from_pixel(500, 750, Rgba([100, 140, 200, 255])))
             .write_to(&mut Cursor::new(&mut png), ImageFormat::Png)
             .unwrap();
-        let thumb2 =
-            ensure_thumbnail_from_bytes(dir.path(), "0123456789abcdef9999", &png).unwrap();
+        let thumb2 = ensure_thumbnail_from_bytes(dir.path(), "0123456789abcdef9999", &png).unwrap();
         assert!(thumb2.is_file());
         let decoded = image::open(&thumb2).unwrap();
         assert_eq!(decoded.dimensions(), (240, 360));

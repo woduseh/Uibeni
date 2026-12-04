@@ -97,7 +97,11 @@ impl RuntimeConfig {
         })
     }
 
-    pub fn for_tests(novelai_url: String, novelai_token: Option<String>, comfyui_url: String) -> Self {
+    pub fn for_tests(
+        novelai_url: String,
+        novelai_token: Option<String>,
+        comfyui_url: String,
+    ) -> Self {
         let source = if novelai_token.is_some() {
             TokenSource::Override
         } else {

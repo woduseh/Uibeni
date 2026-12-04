@@ -627,10 +627,7 @@ fn render_template(
     render_visible_outfit_calls(&expanded, combo)
 }
 
-fn render_visible_outfit_calls(
-    input: &str,
-    combo: &BTreeMap<String, &AxisItem>,
-) -> Result<String> {
+fn render_visible_outfit_calls(input: &str, combo: &BTreeMap<String, &AxisItem>) -> Result<String> {
     const PREFIX: &str = "@visible_outfit(";
     if !input.contains(PREFIX) {
         return Ok(input.to_string());
@@ -1046,10 +1043,7 @@ slots:
             .unwrap();
         assert_eq!(bespoke.depth, 1);
         assert_eq!(bespoke.depends_on, vec!["Char_KnightUniform_Default"]);
-        assert_eq!(
-            bespoke.profile.as_deref(),
-            Some("profiles/nai_v5_duo.yaml")
-        );
+        assert_eq!(bespoke.profile.as_deref(), Some("profiles/nai_v5_duo.yaml"));
         assert!(bespoke
             .when_to_use
             .as_deref()

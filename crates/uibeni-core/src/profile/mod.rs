@@ -467,13 +467,8 @@ pub fn load_profile_with_deps(
 ) -> Result<(RenderProfile, Vec<PathBuf>)> {
     let mut visited = BTreeSet::new();
     let mut dep_paths = Vec::new();
-    let merged = load_profile_value_recursive(
-        workspace_dir,
-        rel_path,
-        &mut visited,
-        &mut dep_paths,
-        0,
-    )?;
+    let merged =
+        load_profile_value_recursive(workspace_dir, rel_path, &mut visited, &mut dep_paths, 0)?;
     let profile: RenderProfile = serde_json::from_value(merged).map_err(|err| {
         UibeniError::Profile(format!("failed to parse profile '{rel_path}': {err}"))
     })?;
@@ -501,7 +496,10 @@ fn load_profile_value_recursive(
     }
     let full = workspace_dir.join(&norm);
     let raw = fs::read_to_string(&full).map_err(|err| {
-        UibeniError::Profile(format!("failed to read profile '{}': {err}", full.display()))
+        UibeniError::Profile(format!(
+            "failed to read profile '{}': {err}",
+            full.display()
+        ))
     })?;
     dep_paths.push(full);
     let mut child_val: Value = crate::from_yaml_str(&raw)?;
@@ -854,7 +852,10 @@ reference_images:
         };
         let resolved_v5 = resolve_novelai_spec(v5_prof, derived_slot).unwrap();
         assert_eq!(resolved_v5.references.len(), 3);
-        assert_eq!(resolved_v5.references[0].description, "character_mainoutfit");
+        assert_eq!(
+            resolved_v5.references[0].description,
+            "character_mainoutfit"
+        );
         assert_eq!(resolved_v5.references[0].strength, 2.5);
         assert_eq!(resolved_v5.references[0].secondary_strength, 0.0);
         assert_eq!(
@@ -1116,7 +1117,10 @@ typo_option: true
         assert!(!compiled.contains_key("93"));
         assert!(!compiled.contains_key("200"));
         assert!(!compiled.contains_key("121"));
-        assert_eq!(compiled["44"]["inputs"]["model"], serde_json::json!(["46", 0]));
+        assert_eq!(
+            compiled["44"]["inputs"]["model"],
+            serde_json::json!(["46", 0])
+        );
         assert_eq!(
             compiled["44"]["inputs"]["latent_image"],
             serde_json::json!(["119", 0])
@@ -1127,10 +1131,7 @@ typo_option: true
             compiled["44"]["inputs"]["sampler_name"],
             serde_json::json!("euler")
         );
-        assert_eq!(
-            compiled["44"]["inputs"]["denoise"],
-            serde_json::json!(1.0)
-        );
+        assert_eq!(compiled["44"]["inputs"]["denoise"], serde_json::json!(1.0));
         assert_eq!(
             compiled["45"]["_meta"]["title"],
             serde_json::json!("아니마 긍정 프롬프트")
@@ -1268,7 +1269,7 @@ bindings:
                 && b.field == "image"
                 && b.value
                     == ResolvedComfyValue::Image(ImageBindingRef::ImageFile(
-                        "refs/master.png".into()
+                        "refs/master.png".into(),
                     ))
         }));
         assert!(resolved_anchor
@@ -1315,7 +1316,8 @@ bindings:
         )
         .unwrap();
 
-        let RenderProfile::Comfyui(comfy) = load_profile(dir.path(), "profiles/paired.yaml").unwrap()
+        let RenderProfile::Comfyui(comfy) =
+            load_profile(dir.path(), "profiles/paired.yaml").unwrap()
         else {
             panic!("expected comfyui");
         };
@@ -1377,7 +1379,8 @@ bindings:
             vec!["1.2::tag1, 0.8::tag2, tag3 ::", "tag4", "tag5"]
         );
 
-        let numeric_suffix = split_prompt_segments("1.2::year 2025::, solo, 1.1::1girl, year 2025::, smile");
+        let numeric_suffix =
+            split_prompt_segments("1.2::year 2025::, solo, 1.1::1girl, year 2025::, smile");
         assert_eq!(
             numeric_suffix,
             vec![
@@ -1523,7 +1526,10 @@ characters:
         };
         let resolved_solo = resolve_novelai_spec(&nai, &solo_slot).unwrap();
         assert_eq!(resolved_solo.characters.len(), 1);
-        assert_eq!(resolved_solo.characters[0].prompt, "girl, silver hair, angry");
+        assert_eq!(
+            resolved_solo.characters[0].prompt,
+            "girl, silver hair, angry"
+        );
         assert_eq!(
             resolved_solo.characters[0].negative_prompt,
             "bad hands, gentle smile"

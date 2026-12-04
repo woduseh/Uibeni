@@ -403,19 +403,21 @@ pub fn ingest_candidates(
 
     // Phase 2: Parallel image processing, feather blending, PNG encode, and direct-from-image thumb+metrics.
     let base_ts = now_epoch_ms();
-    let process_spec = |(idx, spec): (usize, ValidatedIngestSpec)| -> Result<PreparedIngestArtifact> {
-        let edited_bytes = fs::read(&spec.src_path)?;
-        let edited_rgba = image::load_from_memory(&edited_bytes)
-            .map_err(|err| {
-                UibeniError::Export(format!(
-                    "failed to decode ingest image '{}': {err}",
-                    spec.src_path.display()
-                ))
-            })?
-            .to_rgba8();
+    let process_spec =
+        |(idx, spec): (usize, ValidatedIngestSpec)| -> Result<PreparedIngestArtifact> {
+            let edited_bytes = fs::read(&spec.src_path)?;
+            let edited_rgba = image::load_from_memory(&edited_bytes)
+                .map_err(|err| {
+                    UibeniError::Export(format!(
+                        "failed to decode ingest image '{}': {err}",
+                        spec.src_path.display()
+                    ))
+                })?
+                .to_rgba8();
 
-        let (final_rgba, feathered, alignment_offset) =
-            if let Some(ref feather_rect) = spec.feather_region {
+            let (final_rgba, feathered, alignment_offset) = if let Some(ref feather_rect) =
+                spec.feather_region
+            {
                 let base_path = spec.base_image_path.as_ref().expect("checked above");
                 let base_rgba = image::open(base_path)
                     .map_err(|err| {
@@ -445,78 +447,80 @@ pub fn ingest_candidates(
                 (edited_rgba, false, None)
             };
 
-        let out_w = final_rgba.width();
-        let out_h = final_rgba.height();
-        let final_dyn = DynamicImage::ImageRgba8(final_rgba);
-        let mut png_bytes = Vec::new();
-        final_dyn
-            .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
-            .map_err(|err| UibeniError::Export(format!("failed to encode ingested PNG: {err}")))?;
+            let out_w = final_rgba.width();
+            let out_h = final_rgba.height();
+            let final_dyn = DynamicImage::ImageRgba8(final_rgba);
+            let mut png_bytes = Vec::new();
+            final_dyn
+                .write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+                .map_err(|err| {
+                    UibeniError::Export(format!("failed to encode ingested PNG: {err}"))
+                })?;
 
-        let candidate_id = format!("cand_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-        let file_rel_path = format!("candidates/{}/{candidate_id}.png", spec.slot_id);
-        let full_path = rt_dir.join(&file_rel_path);
-        write_atomic(&full_path, &png_bytes)?;
-        let sha = sha256_hex(&png_bytes);
-        let (dhash, sharpness) =
-            match ensure_thumbnail_and_metrics_from_image(&rt_dir, &sha, &final_dyn) {
-                Ok((_, dh, sh)) => (Some(dh), Some(sh)),
-                Err(_) => (None, None),
+            let candidate_id = format!("cand_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
+            let file_rel_path = format!("candidates/{}/{candidate_id}.png", spec.slot_id);
+            let full_path = rt_dir.join(&file_rel_path);
+            write_atomic(&full_path, &png_bytes)?;
+            let sha = sha256_hex(&png_bytes);
+            let (dhash, sharpness) =
+                match ensure_thumbnail_and_metrics_from_image(&rt_dir, &sha, &final_dyn) {
+                    Ok((_, dh, sh)) => (Some(dh), Some(sh)),
+                    Err(_) => (None, None),
+                };
+
+            let meta = json!({
+                "backend": spec.backend,
+                "source_kind": "ingest",
+                "ref_slot_id": spec.ref_slot_id,
+                "parent_candidate_id": spec.parent_candidate_id,
+                "generation_hop": spec.generation_hop,
+                "instruction": spec.instruction,
+                "feathered": feathered,
+                "feather_region": spec.feather_region,
+                "alignment_offset": alignment_offset,
+                "match_anchor_canvas": spec.match_canvas,
+            });
+            let recipe = json!({
+                "backend": spec.backend,
+                "source_kind": "ingest",
+                "instruction": spec.instruction,
+                "parent_candidate_id": spec.parent_candidate_id,
+                "ref_slot_id": spec.ref_slot_id,
+                "generation_hop": spec.generation_hop,
+                "feathered": feathered,
+                "alignment_offset": alignment_offset,
+            });
+
+            let record = CandidateRecord {
+                id: candidate_id,
+                slot_id: spec.slot_id,
+                job_id: None,
+                backend: spec.backend.clone(),
+                profile_path: format!("ingest:{}", spec.backend),
+                file_rel_path,
+                sha256: sha,
+                width: out_w,
+                height: out_h,
+                seed: 0,
+                rejected: false,
+                meta,
+                created_at: base_ts + idx as i64,
+                dhash,
+                sharpness,
+                stage: "ingest".to_string(),
+                parent_candidate_id: spec.parent_candidate_id,
+                generation_hop: spec.generation_hop,
+                recipe: Some(recipe),
             };
 
-        let meta = json!({
-            "backend": spec.backend,
-            "source_kind": "ingest",
-            "ref_slot_id": spec.ref_slot_id,
-            "parent_candidate_id": spec.parent_candidate_id,
-            "generation_hop": spec.generation_hop,
-            "instruction": spec.instruction,
-            "feathered": feathered,
-            "feather_region": spec.feather_region,
-            "alignment_offset": alignment_offset,
-            "match_anchor_canvas": spec.match_canvas,
-        });
-        let recipe = json!({
-            "backend": spec.backend,
-            "source_kind": "ingest",
-            "instruction": spec.instruction,
-            "parent_candidate_id": spec.parent_candidate_id,
-            "ref_slot_id": spec.ref_slot_id,
-            "generation_hop": spec.generation_hop,
-            "feathered": feathered,
-            "alignment_offset": alignment_offset,
-        });
-
-        let record = CandidateRecord {
-            id: candidate_id,
-            slot_id: spec.slot_id,
-            job_id: None,
-            backend: spec.backend.clone(),
-            profile_path: format!("ingest:{}", spec.backend),
-            file_rel_path,
-            sha256: sha,
-            width: out_w,
-            height: out_h,
-            seed: 0,
-            rejected: false,
-            meta,
-            created_at: base_ts + idx as i64,
-            dhash,
-            sharpness,
-            stage: "ingest".to_string(),
-            parent_candidate_id: spec.parent_candidate_id,
-            generation_hop: spec.generation_hop,
-            recipe: Some(recipe),
+            Ok(PreparedIngestArtifact {
+                full_path,
+                record,
+                feathered,
+                alignment_offset,
+                auto_stage: spec.auto_stage,
+            })
         };
-
-        Ok(PreparedIngestArtifact {
-            full_path,
-            record,
-            feathered,
-            alignment_offset,
-            auto_stage: spec.auto_stage,
-        })
-    };
 
     let processed: Vec<Result<PreparedIngestArtifact>> = if specs.len() > 1 {
         specs
@@ -525,11 +529,7 @@ pub fn ingest_candidates(
             .map(process_spec)
             .collect()
     } else {
-        specs
-            .into_iter()
-            .enumerate()
-            .map(process_spec)
-            .collect()
+        specs.into_iter().enumerate().map(process_spec).collect()
     };
 
     let mut artifacts = Vec::with_capacity(processed.len());
@@ -620,8 +620,7 @@ pub fn cover_fit_rgba(src: &RgbaImage, target_w: u32, target_h: u32) -> RgbaImag
         src.clone()
     };
 
-    resize_rgba_fast(&cropped, target_w, target_h, ResizeQuality::High)
-        .unwrap_or(cropped)
+    resize_rgba_fast(&cropped, target_w, target_h, ResizeQuality::High).unwrap_or(cropped)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -724,12 +723,8 @@ pub fn composite_feather_region(
     let h = base.height();
     let rx = ((rect.x * f64::from(w)).round() as u32).min(w.saturating_sub(1));
     let ry = ((rect.y * f64::from(h)).round() as u32).min(h.saturating_sub(1));
-    let rw = ((rect.w * f64::from(w)).round() as u32)
-        .max(1)
-        .min(w - rx);
-    let rh = ((rect.h * f64::from(h)).round() as u32)
-        .max(1)
-        .min(h - ry);
+    let rw = ((rect.w * f64::from(w)).round() as u32).max(1).min(w - rx);
+    let rh = ((rect.h * f64::from(h)).round() as u32).max(1).min(h - ry);
 
     let (dx, dy) = align_translation_outside_region(base, edited, rx, ry, rw, rh);
     let color_stats = estimate_ring_color_transfer(base, edited, rx, ry, rw, rh, dx, dy);
@@ -899,19 +894,8 @@ fn align_translation_outside_region(
     for dy in (center_dy - radius).max(-20)..=(center_dy + radius).min(20) {
         for dx in (center_dx - radius).max(-20)..=(center_dx + radius).min(20) {
             let Some(err) = ring_l1_error(
-                base,
-                edited,
-                f_outer_x0,
-                f_outer_y0,
-                f_outer_x1,
-                f_outer_y1,
-                f_core_x0,
-                f_core_y0,
-                f_core_x1,
-                f_core_y1,
-                dx,
-                dy,
-                step,
+                base, edited, f_outer_x0, f_outer_y0, f_outer_x1, f_outer_y1, f_core_x0, f_core_y0,
+                f_core_x1, f_core_y1, dx, dy, step,
             ) else {
                 return (0, 0);
             };
@@ -1115,7 +1099,10 @@ mod tests {
             .list_candidates("Char_Home_smile", false)
             .unwrap()
             .len();
-        assert_eq!(cands_before, cands_after, "failed ingest must leave zero DB/disk orphans");
+        assert_eq!(
+            cands_before, cands_after,
+            "failed ingest must leave zero DB/disk orphans"
+        );
     }
 
     #[test]
@@ -1125,7 +1112,11 @@ mod tests {
         let mut base = RgbaImage::new(w, h);
         for y in 0..h {
             for x in 0..w {
-                let stripe = if (x / 12 + y / 12) % 2 == 0 { 40u8 } else { 180u8 };
+                let stripe = if (x / 12 + y / 12) % 2 == 0 {
+                    40u8
+                } else {
+                    180u8
+                };
                 let ring = if (x as i32 - 80).abs() == 36 || (y as i32 - 70).abs() == 36 {
                     240u8
                 } else {
@@ -1166,7 +1157,10 @@ mod tests {
         assert_eq!(blended.get_pixel(5, 5), base.get_pixel(5, 5));
         assert_eq!(blended.get_pixel(150, 190), base.get_pixel(150, 190));
         let center_px = blended.get_pixel(80, 70).0;
-        assert!(center_px[0] > 180, "expected edited core red pixel, got {center_px:?}");
+        assert!(
+            center_px[0] > 180,
+            "expected edited core red pixel, got {center_px:?}"
+        );
     }
 
     #[test]

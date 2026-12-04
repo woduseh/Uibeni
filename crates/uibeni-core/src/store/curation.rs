@@ -78,16 +78,18 @@ impl AtelierStore {
                     SelectionState::Locked { candidate_id } => Some(candidate_id.as_str()),
                     _ => None,
                 });
-            let active = active_by_slot.get(slot_id).map(Vec::as_slice).unwrap_or(&[]);
+            let active = active_by_slot
+                .get(slot_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             let mut resolved = Vec::with_capacity(raw_ids.len());
             for raw in raw_ids {
                 let cid = resolve_badge_from_active(active, raw)?;
                 if locked_id == Some(cid.as_str()) {
                     return Err(UibeniError::SlotLocked(slot_id.clone()));
                 }
-                let cand = get_candidate_in_tx(&tx, &cid)?.ok_or_else(|| {
-                    UibeniError::NotFound(format!("candidate '{cid}' not found"))
-                })?;
+                let cand = get_candidate_in_tx(&tx, &cid)?
+                    .ok_or_else(|| UibeniError::NotFound(format!("candidate '{cid}' not found")))?;
                 if &cand.slot_id != slot_id {
                     return Err(UibeniError::Manifest(format!(
                         "candidate '{cid}' belongs to slot '{}', not '{slot_id}'",
@@ -105,7 +107,10 @@ impl AtelierStore {
 
         let mut resolved_picks: BTreeMap<String, String> = BTreeMap::new();
         for (slot_id, raw_cid) in &input.picks {
-            let active = active_by_slot.get(slot_id).map(Vec::as_slice).unwrap_or(&[]);
+            let active = active_by_slot
+                .get(slot_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
             let cid = resolve_badge_from_active(active, raw_cid)?;
             if rejected_set_by_slot
                 .get(slot_id)
@@ -115,9 +120,8 @@ impl AtelierStore {
                     "candidate '{cid}' on slot '{slot_id}' cannot be both picked and rejected"
                 )));
             }
-            let cand = get_candidate_in_tx(&tx, &cid)?.ok_or_else(|| {
-                UibeniError::NotFound(format!("candidate '{cid}' not found"))
-            })?;
+            let cand = get_candidate_in_tx(&tx, &cid)?
+                .ok_or_else(|| UibeniError::NotFound(format!("candidate '{cid}' not found")))?;
             if &cand.slot_id != slot_id {
                 return Err(UibeniError::Manifest(format!(
                     "candidate '{cid}' belongs to slot '{}', not '{slot_id}'",
@@ -411,7 +415,8 @@ impl AtelierStore {
                 "SELECT {CANDIDATE_SELECT_COLS} FROM candidates WHERE id IN ({placeholders})"
             );
             let mut stmt = self.conn.prepare(&sql)?;
-            let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), row_to_candidate)?;
+            let rows =
+                stmt.query_map(rusqlite::params_from_iter(chunk.iter()), row_to_candidate)?;
             for row in rows {
                 let cand = row?;
                 map.insert(cand.id.clone(), cand);
@@ -437,9 +442,9 @@ impl AtelierStore {
     }
 
     pub fn rejected_counts_by_slot(&self) -> Result<BTreeMap<String, usize>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT slot_id, COUNT(*) FROM candidates WHERE rejected = 1 GROUP BY slot_id")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT slot_id, COUNT(*) FROM candidates WHERE rejected = 1 GROUP BY slot_id",
+        )?;
         let rows = stmt.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
         })?;
@@ -481,9 +486,9 @@ impl AtelierStore {
     }
 
     pub fn candidate_counts_by_slot(&self) -> Result<BTreeMap<String, usize>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT slot_id, COUNT(*) FROM candidates WHERE rejected = 0 GROUP BY slot_id")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT slot_id, COUNT(*) FROM candidates WHERE rejected = 0 GROUP BY slot_id",
+        )?;
         let rows = stmt.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
         })?;
@@ -548,7 +553,11 @@ impl AtelierStore {
         Ok(Some((cand, full)))
     }
 
-    pub fn stage_pick(&mut self, slot_id: &str, candidate_id: &str) -> Result<(SelectionRecord, usize)> {
+    pub fn stage_pick(
+        &mut self,
+        slot_id: &str,
+        candidate_id: &str,
+    ) -> Result<(SelectionRecord, usize)> {
         let now = now_epoch_ms();
         let tx = self.write_tx()?;
         let current = get_selection_in_tx(&tx, slot_id)?;
@@ -587,7 +596,11 @@ impl AtelierStore {
         Ok((updated, promoted))
     }
 
-    pub fn lock_pick(&mut self, slot_id: &str, candidate_id: &str) -> Result<(SelectionRecord, usize)> {
+    pub fn lock_pick(
+        &mut self,
+        slot_id: &str,
+        candidate_id: &str,
+    ) -> Result<(SelectionRecord, usize)> {
         let now = now_epoch_ms();
         let tx = self.write_tx()?;
         let cand = get_candidate_in_tx(&tx, candidate_id)?.ok_or_else(|| {

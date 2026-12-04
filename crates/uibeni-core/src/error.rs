@@ -40,7 +40,9 @@ pub enum UibeniError {
     #[error("slot '{0}' is locked by user and cannot be modified by agent")]
     SlotLocked(String),
 
-    #[error("budget exceeded: estimated {estimated_anlas} Anlas > max_anlas {max_anlas} ({reason})")]
+    #[error(
+        "budget exceeded: estimated {estimated_anlas} Anlas > max_anlas {max_anlas} ({reason})"
+    )]
     BudgetExceeded {
         estimated_anlas: u32,
         max_anlas: u32,
