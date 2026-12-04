@@ -17,18 +17,11 @@ use uibeni_core::{
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
 const SERVER_INSTRUCTIONS: &str = "\
-Uibeni는 평문 에셋 공방(uibeni.yaml, profiles/, workflows/, refs/)으로 챗봇용 이미지 에셋을 생성·비교·선별해 봇 assets/로 배포하는 도구입니다.
+Uibeni는 평문 에셋 공방(uibeni.yaml, profiles/, workflows/, refs/)으로 챗봇용 이미지 에셋을 생성·검수·배포하는 MCP 도구입니다.
 
-- 파일 편집 자유: uibeni.yaml, profiles/*.yaml, workflows/*.json은 일반 파일 도구로 직접 읽고 수정할 수 있습니다.
-- 표준 바리에이션 & 비정형 슬롯 통합: axes에서 `presets: [core6, gap_moe, combat, spicy]`(살짝 야한 매혹·에치 팩 포함)와 5부위 의상(`@visible_outfit(outfit, {{emotion.framing}})`)·`-smile` 자동 음수 태그 소거를 쓸 수 있고, 최상위 `slots:` 배열로 축에 구애받지 않는 재량 비정형 컷(다인 CG, 소품, 특수 이벤트)을 자유롭게 함께 선언할 수 있습니다(`uibeni_plan(action=\"list_presets\")`로 내장 프리셋 조회).
-- 자동 안전망: 유료 Anlas 기본 차단(max_anlas=0), 배치 상한(기본 64), 중복 과금 방지(uncertain 격리), 사용자 최종 잠금(locked)은 코어가 자동으로 보호합니다. 잠기지 않은 슬롯의 생성·가승인(staged)·크롭·리롤·리파인·외부 보정 편입(ingest)은 걱정 없이 자유롭게 시도하세요.
-- 목적별 도구:
-  - uibeni_env: NovelAI 계정·Anlas·V5 게이지와 ComfyUI 연결·설치 모델·노드 스키마 확인(status 시 target=\"novelai\"|\"comfyui\"로 미사용 백엔드 프로브 생략 가능)
-  - uibeni_plan: 슬롯 전개·@winner 의존성·예상 Anlas·슬롯 고정 seed 확인(preflight=true로 바인딩 반영 후 실존 검증·프롬프트 린트, action=\"explain\"으로 생성 전 컴파일된 최종 프롬프트·바인딩·태그 린트 드라이런, action=\"list_presets\"로 내장 프리셋 조회, action=\"inspect_meta\"로 PNG/stealth_pngcomp 메타데이터 역추출)
-  - uibeni_batch: 생성(enqueue)·2단계 리파인(refine)·큐 제어·uncertain 회수(recover). slot_ids 생략 시 enqueue는 empty 슬롯, refine은 staged 슬롯을 대상으로 하며 slot_seeds > seed > 매니페스트 slot.seed > 랜덤 순으로 시드를 결정합니다. auto_stage=true(samples_per_slot=1 전용)로 완료 시 자동 가승인(기존 크롭 유지·locked 보호)이 가능합니다. wait_ms 생략 시 백그라운드 워커가 비동기 처리합니다.
-  - uibeni_review: 후보 조회(summary: selected_image_path·latest_candidate_path·last_error 포함)·시트 비교(contact_sheet)·룩북/원본 무손실 복사(lookbook)·배경 위 알파 스테이지 합성(stage_preview: ensemble/grid)·일괄 판정(decide)·외부 보정 연동(prepare_edit/ingest). 여러 슬롯은 메가 시트와 decide 1회 호출로 처리하는 편이 간결합니다.
-  - uibeni_export: 크롭·리사이즈·메타 제거 후 증분 배포 및 로어북 카탈로그 반환, 공방 루트 uibeni.lock.yaml 자동 기록(기본은 locked만 배포, 가승인 포함 시 include_staged=true).
-  - danbooru_tag: 오프라인 Danbooru 태그 검색·검증";
+- 평문 레시피 편집: uibeni.yaml, profiles/*.yaml, workflows/*.json은 일반 파일 도구로 직접 읽고 수정합니다(프리셋·@visible_outfit·-tag 소거·자유 slots: 문법은 uibeni_plan(action=\"list_presets\") 참고).
+- 기계적 안전망: 유료 Anlas 차단(max_anlas=0), 배치 상한(64), 중복 과금 방지(uncertain 격리), 사용자 잠금(locked)은 코어가 강제하므로 잠기지 않은 슬롯의 생성·가승인(staged)·크롭·리롤·리파인·외부 보정 편입(ingest)은 자유롭게 진행하세요.
+- 권장 흐름: uibeni_env → uibeni_plan → uibeni_batch → uibeni_review(다중 슬롯은 메가 시트와 decide 1회 일괄 판정 권장) → uibeni_export. 각 도구의 액션·파라미터 상세는 tools/list 스키마를 따릅니다.";
 
 pub fn run_stdio_server() -> io::Result<()> {
     let stdin = io::stdin();
@@ -323,7 +316,7 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "uibeni_plan",
-            "description": "공방의 목표 슬롯 구성, @winner 의존성, 선별 현황, 예상 유료 Anlas를 확인하거나(기본 plan), 생성 전 최종 컴파일된 프롬프트·바인딩·태그 린트를 드라이런 확인(explain), 내장 감정·에치(spicy)·복장상태·프레이밍 프리셋 목록(list_presets), PNG/stealth_pngcomp 메타데이터 역추출(inspect_meta)을 수행합니다.",
+            "description": "공방의 목표 슬롯 구성, @winner 의존성, 고정 seed, 선별 현황, 예상 유료 Anlas를 확인하거나(기본 plan), 생성 전 최종 컴파일된 프롬프트·바인딩·태그 린트를 드라이런 확인(explain), 내장 감정·에치(spicy)·복장상태·프레이밍 프리셋 목록(list_presets), PNG/stealth_pngcomp 메타데이터 역추출(inspect_meta)을 수행합니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -739,6 +732,12 @@ mod tests {
         let instructions = lines[0]["result"]["instructions"].as_str().unwrap_or("");
         assert!(instructions.contains("max_anlas=0"));
         assert!(instructions.contains("uibeni_review"));
+        assert!(instructions.contains("list_presets"));
+        assert!(
+            instructions.len() <= 1024,
+            "SERVER_INSTRUCTIONS grew to {} bytes (> 1024); keep per-tool parameter details in tool_definitions() rather than duplicating them in initialize instructions",
+            instructions.len()
+        );
 
         let tools = lines[1]["result"]["tools"].as_array().unwrap();
         assert_eq!(tools.len(), 6);
