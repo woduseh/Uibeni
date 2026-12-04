@@ -1,0 +1,5 @@
+disallowed-methods = [
+  { path = "rusqlite::Connection::transaction", reason = "Use AtelierStore::write_tx() (TransactionBehavior::Immediate) for SQLite WAL writers." },
+  { path = "rusqlite::Connection::unchecked_transaction", reason = "Use AtelierStore::write_tx() (TransactionBehavior::Immediate) for SQLite WAL writers." },
+  { path = "rusqlite::Connection::transaction_with_behavior", reason = "Use AtelierStore::write_tx() so SQLite WAL write transactions stay IMMEDIATE." },
+]

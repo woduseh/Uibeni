@@ -9,4 +9,4 @@ A Windows-native Rust + Tauri v2 asset atelier and lightweight 6-tool stdio MCP 
 - **3-Stage Funnel, Mega Contact Sheets, Bulk Review & External Retouch Bridge**: Anchor lock → variation batch → paginated multi-slot Mega Contact Sheets (`REF + #1..#N` rows, `#N NB` badges) + atomic `uibeni_review(action="decide")` + zero-API-billing external/Nano Banana retouch bridge (`prepare_edit` / `ingest` with 1-hop lineage guard and pure-Rust `Region Feather Lock`), plus 1-click Studio `Lock All Staged` and `uibeni lock --all-staged`.
 - **Mechanical Safety Guardrails**: No confirmation-token ceremony; protected by `max_anlas = 0` default cap, batch image ceiling, NovelAI concurrency-1 jitter pacing, and `submitting`/`uncertain` journaling.
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) and [README.ko.md](README.ko.md) for full specifications, MCP contracts, and Windows build steps.
+See [README.ko.md](README.ko.md) for CLI usage, MCP setup, and Windows build steps.

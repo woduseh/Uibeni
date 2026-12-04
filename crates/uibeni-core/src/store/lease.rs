@@ -3,7 +3,7 @@ use super::{
     ExportLedgerEntry, UploadCacheRecord, WorkerLeaseInfo, WorkerStreamEndpoint,
 };
 use crate::error::Result;
-use rusqlite::{params, OptionalExtension, TransactionBehavior};
+use rusqlite::{params, OptionalExtension};
 use std::collections::BTreeMap;
 
 impl AtelierStore {
@@ -84,9 +84,7 @@ impl AtelierStore {
     ) -> Result<(bool, usize)> {
         let now = now_epoch_ms();
         let expires_at = now + ttl_ms.max(1_000);
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
 
         let existing: Option<(String, i64)> = tx
             .query_row(
@@ -145,9 +143,7 @@ impl AtelierStore {
         event_port: Option<u16>,
         event_token: Option<&str>,
     ) -> Result<bool> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
         let updated = tx.execute(
             "UPDATE worker_lease SET event_port = ?1, event_token = ?2 WHERE id = 1 AND worker_id = ?3",
             params![event_port.map(i64::from), event_token, worker_id],
@@ -170,9 +166,7 @@ impl AtelierStore {
     }
 
     pub fn release_lease(&mut self, worker_id: &str) -> Result<()> {
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
         let deleted = tx.execute(
             "DELETE FROM worker_lease WHERE id = 1 AND worker_id = ?1",
             params![worker_id],
@@ -186,9 +180,7 @@ impl AtelierStore {
 
     pub fn release_lease_if_idle(&mut self, worker_id: &str) -> Result<bool> {
         let now = now_epoch_ms();
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
 
         let owner: Option<String> = tx
             .query_row(
@@ -281,9 +273,7 @@ impl AtelierStore {
         if entries.is_empty() {
             return Ok(());
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
         for e in entries {
             tx.execute(
                 "INSERT INTO export_ledger (
@@ -319,9 +309,7 @@ impl AtelierStore {
         if paths.is_empty() {
             return Ok(0);
         }
-        let tx = self
-            .conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let tx = self.write_tx()?;
         let mut deleted = 0usize;
         for p in paths {
             deleted += tx.execute(

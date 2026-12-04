@@ -164,6 +164,7 @@ pub struct NovelAiReferenceSpec {
     pub crop: Option<CropRect>,
 }
 
+// NovelAI V4.5 Precise Reference stiffens facial expressions at strength >= 0.9.
 fn default_ref_strength() -> f64 {
     0.65
 }
