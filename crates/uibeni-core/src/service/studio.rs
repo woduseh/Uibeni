@@ -124,10 +124,7 @@ fn finish_gc_thumbs_and_sheets(
                 if !path.is_file() {
                     continue;
                 }
-                let fname = path
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("");
+                let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 if !active_thumb_names.contains(fname) {
                     let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
                     if !dry_run {
@@ -339,7 +336,10 @@ pub fn studio_db_rev(workspace_dir: &Path) -> Result<Option<i64>> {
     Ok(Some(store.studio_rev()?))
 }
 
-pub fn handle_list_rejected(workspace_dir: &Path, slot_id: &str) -> Result<Vec<StudioCandidateView>> {
+pub fn handle_list_rejected(
+    workspace_dir: &Path,
+    slot_id: &str,
+) -> Result<Vec<StudioCandidateView>> {
     let ws_display = clean_display_path(workspace_dir);
     let rt_clean_path = PathBuf::from(&ws_display).join(UIBENI_RUNTIME_DIR);
     let Some(store) = AtelierStore::open_read_only(workspace_dir)? else {
@@ -435,7 +435,10 @@ pub fn handle_studio_snapshot_cached(
         }
         if matches!(
             job.status,
-            JobStatus::Running | JobStatus::Submitting | JobStatus::Queued | JobStatus::WaitingAnchor
+            JobStatus::Running
+                | JobStatus::Submitting
+                | JobStatus::Queued
+                | JobStatus::WaitingAnchor
         ) {
             active_job_by_slot
                 .entry(job.slot_id.clone())

@@ -420,12 +420,12 @@ mod tests {
         .unwrap();
         assert_eq!(snap["locked_slots"], json!(1));
         let slots = snap["slots"].as_array().unwrap();
-        let smile = slots
-            .iter()
-            .find(|s| s["id"] == "Char_Home_smile")
-            .unwrap();
+        let smile = slots.iter().find(|s| s["id"] == "Char_Home_smile").unwrap();
         assert_eq!(smile["ref_label"], json!("Char_Home_default"));
-        assert!(smile["ref_image_path"].as_str().unwrap().ends_with("cand_a.png"));
+        assert!(smile["ref_image_path"]
+            .as_str()
+            .unwrap()
+            .ends_with("cand_a.png"));
 
         dispatch_rpc(RpcRequest::UnlockSlot {
             workspace_dir: ws_str.clone(),

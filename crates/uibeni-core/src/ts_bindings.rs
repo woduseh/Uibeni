@@ -6,9 +6,7 @@ use crate::{
     live_stream::LivePreviewEvent,
     manifest::{SelectionState, SlotRole},
     planner::PreflightIssue,
-    service::{
-        GcReport, StudioCandidateView, StudioQueueSummary, StudioSlotView, StudioSnapshot,
-    },
+    service::{GcReport, StudioCandidateView, StudioQueueSummary, StudioSlotView, StudioSnapshot},
     store::{CropRect, JobParamsOverride, JobRecord, JobStatus, QueueCounts, WorkerLeaseInfo},
     worker::LiveProgressInfo,
 };

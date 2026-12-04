@@ -299,8 +299,12 @@ pub struct CustomSlot {
 pub enum SelectionState {
     #[default]
     Empty,
-    Staged { candidate_id: String },
-    Locked { candidate_id: String },
+    Staged {
+        candidate_id: String,
+    },
+    Locked {
+        candidate_id: String,
+    },
 }
 
 impl SelectionState {

@@ -317,8 +317,7 @@ pub fn lint_tag_candidate(raw: &str) -> Option<(&'static str, Vec<String>)> {
         || lower.starts_with("character:")
         || lower.starts_with("copyright:")
         || lower.starts_with("score_")
-        || (lower.starts_with("year ")
-            && lower[5..].trim().chars().all(|c| c.is_ascii_digit()))
+        || (lower.starts_with("year ") && lower[5..].trim().chars().all(|c| c.is_ascii_digit()))
     {
         return None;
     }
@@ -484,13 +483,22 @@ mod tests {
             "v_shaped_eyebrows".into(),
         ]);
         assert_eq!(validated[0].status, "unknown");
-        assert_eq!(validated[0].suggestions.first().map(String::as_str), Some("star_(symbol)"));
+        assert_eq!(
+            validated[0].suggestions.first().map(String::as_str),
+            Some("star_(symbol)")
+        );
         assert_eq!(
             validated[1].suggestions.first().map(String::as_str),
             Some("vision_(genshin_impact)")
         );
-        assert_eq!(validated[2].suggestions.first().map(String::as_str), Some("two-tone_hair"));
-        assert_eq!(validated[3].suggestions.first().map(String::as_str), Some("t-shirt"));
+        assert_eq!(
+            validated[2].suggestions.first().map(String::as_str),
+            Some("two-tone_hair")
+        );
+        assert_eq!(
+            validated[3].suggestions.first().map(String::as_str),
+            Some("t-shirt")
+        );
         assert_eq!(
             validated[4].suggestions.first().map(String::as_str),
             Some("v-shaped_eyebrows")
@@ -501,7 +509,10 @@ mod tests {
 
         let fmt_hit = lint_tag_candidate("v_shaped_eyebrows").unwrap();
         assert_eq!(fmt_hit.0, "DANBOORU_TAG_FORMAT");
-        assert_eq!(fmt_hit.1.first().map(String::as_str), Some("v-shaped_eyebrows"));
+        assert_eq!(
+            fmt_hit.1.first().map(String::as_str),
+            Some("v-shaped_eyebrows")
+        );
 
         let unknown_hit = lint_tag_candidate("totally_unknown_booru_tag").unwrap();
         assert_eq!(unknown_hit.0, "UNKNOWN_DANBOORU_TAG");

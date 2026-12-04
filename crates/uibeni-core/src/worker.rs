@@ -155,12 +155,7 @@ struct LeaseHeartbeatGuard {
 }
 
 impl LeaseHeartbeatGuard {
-    fn start(
-        workspace_dir: &Path,
-        worker_id: String,
-        ttl_ms: i64,
-        interval_ms: u64,
-    ) -> Self {
+    fn start(workspace_dir: &Path, worker_id: String, ttl_ms: i64, interval_ms: u64) -> Self {
         let stop_signal = Arc::new((Mutex::new(false), Condvar::new()));
         let stop_bg = Arc::clone(&stop_signal);
         let lease_lost = Arc::new(AtomicBool::new(false));
@@ -234,7 +229,8 @@ impl Drop for LeaseHeartbeatGuard {
             let _ = handle.join();
         }
         if !self.released.load(Ordering::SeqCst) {
-            if let Ok(Some(mut store)) = AtelierStore::open_existing_lightweight(&self.workspace_dir)
+            if let Ok(Some(mut store)) =
+                AtelierStore::open_existing_lightweight(&self.workspace_dir)
             {
                 let _ = store.release_lease(&self.worker_id);
             }
@@ -287,7 +283,11 @@ fn resolve_uibeni_cli_bin() -> Result<PathBuf> {
         return Ok(current);
     }
     if let Some(dir) = current.parent() {
-        let sibling = dir.join(if cfg!(windows) { "uibeni.exe" } else { "uibeni" });
+        let sibling = dir.join(if cfg!(windows) {
+            "uibeni.exe"
+        } else {
+            "uibeni"
+        });
         if sibling.is_file() {
             return Ok(sibling);
         }
@@ -315,7 +315,8 @@ impl WorkerSessionCache {
         workspace_dir: &Path,
         profile_path: &str,
     ) -> Result<RenderProfile> {
-        self.ws_cache.get_or_load_profile(workspace_dir, profile_path)
+        self.ws_cache
+            .get_or_load_profile(workspace_dir, profile_path)
     }
 
     fn get_or_load_comfy_workflow(
@@ -794,10 +795,7 @@ fn submit_next_comfy_job(
     }
 }
 
-fn apply_comfy_params_override(
-    workflow: &mut BTreeMap<String, Value>,
-    ov: &JobParamsOverride,
-) {
+fn apply_comfy_params_override(workflow: &mut BTreeMap<String, Value>, ov: &JobParamsOverride) {
     if ov.cfg.is_none() && ov.denoise.is_none() {
         return;
     }
@@ -857,7 +855,8 @@ fn prepare_and_submit_comfy_job(
         )));
     };
 
-    let workflow_template = cache.get_or_load_comfy_workflow(workspace_dir, &comfy_profile.workflow)?;
+    let workflow_template =
+        cache.get_or_load_comfy_workflow(workspace_dir, &comfy_profile.workflow)?;
     let spec = resolve_comfyui_spec_with_workflow(&comfy_profile, &slot, workflow_template)?;
 
     if !*ws_attempted {
@@ -922,9 +921,9 @@ fn prepare_and_submit_comfy_job(
         "bindings": Value::Object(resolved_bindings_summary),
     });
 
-    let prompt_id = match client.submit_prompt_with_client_id(&workflow, client_id, || {
-        store.mark_job_submitting(&job.id)
-    }) {
+    let prompt_id = match client
+        .submit_prompt_with_client_id(&workflow, client_id, || store.mark_job_submitting(&job.id))
+    {
         Ok(id) => id,
         Err(err) => {
             if had_image_upload {
@@ -1098,7 +1097,10 @@ fn record_job_outcome(
             } else if code == "COMFYUI_CANCELLED" || code == "NOVELAI_CANCELLED" {
                 let _ = store.mark_job_cancelled(&job.id);
                 "cancelled"
-            } else if matches!(store.fail_active_job(&job.id, &code, &message, None), Ok(true)) {
+            } else if matches!(
+                store.fail_active_job(&job.id, &code, &message, None),
+                Ok(true)
+            ) {
                 stats.failed += 1;
                 "failed"
             } else {
@@ -1461,17 +1463,9 @@ pub(crate) fn save_comfy_outputs_and_complete(
     };
 
     let prepared_results: Vec<Result<PreparedOutput>> = if images.len() > 1 {
-        images
-            .par_iter()
-            .enumerate()
-            .map(process_one)
-            .collect()
+        images.par_iter().enumerate().map(process_one).collect()
     } else {
-        images
-            .iter()
-            .enumerate()
-            .map(process_one)
-            .collect()
+        images.iter().enumerate().map(process_one).collect()
     };
 
     let mut written_paths = Vec::with_capacity(images.len());

@@ -56,7 +56,9 @@ impl AtelierStore {
             if expires_at <= now {
                 return None;
             }
-            let port = port.and_then(|p| u16::try_from(p).ok()).filter(|&p| p > 0)?;
+            let port = port
+                .and_then(|p| u16::try_from(p).ok())
+                .filter(|&p| p > 0)?;
             let token = token.filter(|t| !t.is_empty())?;
             Some(WorkerStreamEndpoint {
                 worker_id,
@@ -70,7 +72,12 @@ impl AtelierStore {
         Ok(self.read_lease()?.map(|l| l.active).unwrap_or(false))
     }
 
-    pub fn acquire_lease(&mut self, worker_id: &str, pid: u32, ttl_ms: i64) -> Result<(bool, usize)> {
+    pub fn acquire_lease(
+        &mut self,
+        worker_id: &str,
+        pid: u32,
+        ttl_ms: i64,
+    ) -> Result<(bool, usize)> {
         self.acquire_lease_with_stream(worker_id, pid, ttl_ms, None, None)
     }
 
@@ -363,10 +370,8 @@ impl AtelierStore {
 
     #[cfg(test)]
     pub fn force_expire_lease_for_test(&self) -> Result<()> {
-        self.conn.execute(
-            "UPDATE worker_lease SET expires_at = 1 WHERE id = 1",
-            [],
-        )?;
+        self.conn
+            .execute("UPDATE worker_lease SET expires_at = 1 WHERE id = 1", [])?;
         Ok(())
     }
 }

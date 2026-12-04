@@ -488,7 +488,8 @@ impl ComfyUiClient {
             .par_iter()
             .map(|cls| {
                 let encoded = percent_encode_segment(cls);
-                let (status, body) = self.get_bytes(&format!("object_info/{encoded}"), MAX_JSON_BYTES)?;
+                let (status, body) =
+                    self.get_bytes(&format!("object_info/{encoded}"), MAX_JSON_BYTES)?;
                 if status == 404 || status == 405 {
                     return Ok(SingleFetch::UnsupportedEndpoint);
                 }
@@ -500,12 +501,13 @@ impl ComfyUiClient {
                         uncertain: false,
                     });
                 }
-                let parsed: Value = serde_json::from_slice(&body).map_err(|err| UibeniError::Backend {
-                    backend: "comfyui",
-                    code: "COMFYUI_RESPONSE_INVALID".to_string(),
-                    message: err.to_string(),
-                    uncertain: false,
-                })?;
+                let parsed: Value =
+                    serde_json::from_slice(&body).map_err(|err| UibeniError::Backend {
+                        backend: "comfyui",
+                        code: "COMFYUI_RESPONSE_INVALID".to_string(),
+                        message: err.to_string(),
+                        uncertain: false,
+                    })?;
                 let node_val = parsed.get(cls).cloned();
                 Ok(SingleFetch::Found(cls.clone(), node_val))
             })
@@ -614,7 +616,10 @@ impl ComfyUiClient {
             let rest = self.base_url.strip_prefix("http://")?;
             format!("ws://{rest}")
         };
-        let ws_url = format!("{ws_base}/ws?clientId={}", percent_encode_segment(client_id));
+        let ws_url = format!(
+            "{ws_base}/ws?clientId={}",
+            percent_encode_segment(client_id)
+        );
         let mut req = ws_url.into_client_request().ok()?;
         if let Some(ref auth) = self.auth_header {
             if let Ok(val) = HeaderValue::from_str(auth) {
@@ -667,7 +672,9 @@ impl ComfyUiClient {
         let legacy_path = runtime_dir(store.workspace_dir()).join(UPLOAD_CACHE_FILENAME);
         if legacy_path.is_file() {
             if let Ok(raw) = fs::read_to_string(&legacy_path) {
-                if let Ok(legacy_map) = serde_json::from_str::<BTreeMap<String, UploadCacheEntry>>(&raw) {
+                if let Ok(legacy_map) =
+                    serde_json::from_str::<BTreeMap<String, UploadCacheEntry>>(&raw)
+                {
                     if let Some(hit) = legacy_map.get(&cache_key) {
                         let _ = store.put_upload_cache(&cache_key, &hit.name, &hit.subfolder);
                         return Ok(hit.remote_ref());
@@ -678,14 +685,13 @@ impl ComfyUiClient {
 
         let ext = detect_image_ext(&bytes)
             .or_else(|| {
-                local_path
-                    .extension()
-                    .and_then(|e| e.to_str())
-                    .map(|e| match e.to_ascii_lowercase().as_str() {
+                local_path.extension().and_then(|e| e.to_str()).map(|e| {
+                    match e.to_ascii_lowercase().as_str() {
                         "jpeg" => "jpg",
                         "webp" => "webp",
                         _ => "png",
-                    })
+                    }
+                })
             })
             .unwrap_or("png");
         let mime = match ext {
@@ -698,10 +704,10 @@ impl ComfyUiClient {
         let multipart = build_multipart_image(&boundary, &remote_filename, mime, &bytes);
 
         let url = self.url("upload/image");
-        let mut req = self
-            .agent
-            .post(&url)
-            .header("Content-Type", &format!("multipart/form-data; boundary={boundary}"));
+        let mut req = self.agent.post(&url).header(
+            "Content-Type",
+            &format!("multipart/form-data; boundary={boundary}"),
+        );
         if let Some(ref auth) = self.auth_header {
             req = req.header("Authorization", auth);
         }
@@ -731,12 +737,13 @@ impl ComfyUiClient {
                 uncertain: false,
             });
         }
-        let parsed: Value = serde_json::from_slice(&resp_body).map_err(|err| UibeniError::Backend {
-            backend: "comfyui",
-            code: "COMFYUI_RESPONSE_INVALID".to_string(),
-            message: err.to_string(),
-            uncertain: false,
-        })?;
+        let parsed: Value =
+            serde_json::from_slice(&resp_body).map_err(|err| UibeniError::Backend {
+                backend: "comfyui",
+                code: "COMFYUI_RESPONSE_INVALID".to_string(),
+                message: err.to_string(),
+                uncertain: false,
+            })?;
         let name = parsed
             .get("name")
             .and_then(Value::as_str)
@@ -813,7 +820,10 @@ impl ComfyUiClient {
 
         before_send()?;
 
-        let mut req = self.agent.post(&url).header("Content-Type", "application/json");
+        let mut req = self
+            .agent
+            .post(&url)
+            .header("Content-Type", "application/json");
         if let Some(ref auth) = self.auth_header {
             req = req.header("Authorization", auth);
         }
@@ -942,7 +952,11 @@ impl ComfyUiClient {
             }
         }
 
-        let final_outputs: Vec<_> = files.iter().filter(|(_, _, t)| t == "output").cloned().collect();
+        let final_outputs: Vec<_> = files
+            .iter()
+            .filter(|(_, _, t)| t == "output")
+            .cloned()
+            .collect();
         let selected = if !final_outputs.is_empty() {
             final_outputs
         } else {
@@ -1210,13 +1224,10 @@ impl ComfyUiClient {
                                         let value =
                                             d.get("value").and_then(Value::as_u64).unwrap_or(0)
                                                 as u32;
-                                        let max =
-                                            d.get("max").and_then(Value::as_u64).unwrap_or(0)
-                                                as u32;
-                                        let node = d
-                                            .get("node")
-                                            .and_then(Value::as_str)
-                                            .map(String::from);
+                                        let max = d.get("max").and_then(Value::as_u64).unwrap_or(0)
+                                            as u32;
+                                        let node =
+                                            d.get("node").and_then(Value::as_str).map(String::from);
                                         on_progress(ComfyProgressEvent {
                                             prompt_id: prompt_id.to_string(),
                                             node,
@@ -1345,8 +1356,10 @@ impl ComfyUiClient {
             if (200..300).contains(&status) {
                 if let Ok(body) = resp.into_body().with_config().limit(65_536).read_to_vec() {
                     if let Ok(val) = serde_json::from_slice::<Value>(&body) {
-                        result.targeted =
-                            val.get("cancelled").and_then(Value::as_bool).unwrap_or(false);
+                        result.targeted = val
+                            .get("cancelled")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
                     }
                 }
                 return Ok(result);
@@ -1419,10 +1432,8 @@ fn build_multipart_image(boundary: &str, filename: &str, mime: &str, bytes: &[u8
         .as_bytes(),
     );
     body.extend_from_slice(
-        format!(
-            "--{boundary}\r\nContent-Disposition: form-data; name=\"type\"\r\n\r\ninput\r\n"
-        )
-        .as_bytes(),
+        format!("--{boundary}\r\nContent-Disposition: form-data; name=\"type\"\r\n\r\ninput\r\n")
+            .as_bytes(),
     );
     body.extend_from_slice(
         format!(
@@ -1450,14 +1461,11 @@ pub fn extract_comfy_input_choices(
     else {
         return Vec::new();
     };
-    let arr = spec
-        .first()
-        .and_then(Value::as_array)
-        .or_else(|| {
-            spec.get(1)
-                .and_then(|meta| meta.get("options"))
-                .and_then(Value::as_array)
-        });
+    let arr = spec.first().and_then(Value::as_array).or_else(|| {
+        spec.get(1)
+            .and_then(|meta| meta.get("options"))
+            .and_then(Value::as_array)
+    });
     let Some(arr) = arr else {
         return Vec::new();
     };
@@ -1489,10 +1497,7 @@ fn extract_comfy_error_summary(body: &[u8]) -> Option<String> {
             if let Some(errs) = entry.get("errors").and_then(Value::as_array) {
                 for item in errs.iter().take(3) {
                     if let Some(msg) = item.get("message").and_then(Value::as_str) {
-                        let details = item
-                            .get("details")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
+                        let details = item.get("details").and_then(Value::as_str).unwrap_or("");
                         if details.is_empty() {
                             parts.push(format!("node {node_id} ({class_type}): {msg}"));
                         } else {

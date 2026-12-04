@@ -476,7 +476,10 @@ pub fn lint_prompt_pair(
                 }
             }
 
-            let tag_head = clean.split_once(". ").map_or(clean, |(head, _)| head).trim();
+            let tag_head = clean
+                .split_once(". ")
+                .map_or(clean, |(head, _)| head)
+                .trim();
             if let Some((code, suggestions)) = lint_tag_candidate(tag_head) {
                 if seen_keys.insert((code.to_string(), tag_head.to_ascii_lowercase())) {
                     let msg = if suggestions.is_empty() {

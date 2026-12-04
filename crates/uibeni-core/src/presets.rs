@@ -256,39 +256,66 @@ const OUTFIT_STANDARD_STATES: &[PresetEntryDef] = &[
         fields: &[
             ("tags", "unbuttoned, rolled-up sleeves"),
             ("neg", "stiff posture"),
-            ("prose_delta", "Outer layer set aside, collar loosely unbuttoned in casual comfort."),
+            (
+                "prose_delta",
+                "Outer layer set aside, collar loosely unbuttoned in casual comfort.",
+            ),
         ],
     },
     PresetEntryDef {
         id: "Disheveled",
         fields: &[
-            ("tags", "messy hair, partially unbuttoned, off shoulder, open clothes"),
+            (
+                "tags",
+                "messy hair, partially unbuttoned, off shoulder, open clothes",
+            ),
             ("neg", "neat, tidy"),
-            ("prose_delta", "Rumpled loosened attire slipping slightly off one shoulder."),
+            (
+                "prose_delta",
+                "Rumpled loosened attire slipping slightly off one shoulder.",
+            ),
         ],
     },
     PresetEntryDef {
         id: "Soaked",
         fields: &[
-            ("tags", "wet hair, wet clothes, see-through clothes, water droplets"),
+            (
+                "tags",
+                "wet hair, wet clothes, see-through clothes, water droplets",
+            ),
             ("neg", "dry"),
-            ("prose_delta", "Thoroughly drenched hair and damp translucent clothes clinging to skin."),
+            (
+                "prose_delta",
+                "Thoroughly drenched hair and damp translucent clothes clinging to skin.",
+            ),
         ],
     },
     PresetEntryDef {
         id: "BattleWorn",
         fields: &[
-            ("tags", "torn clothes, dirty clothes, stained clothes, sweat, blood on clothes"),
+            (
+                "tags",
+                "torn clothes, dirty clothes, stained clothes, sweat, blood on clothes",
+            ),
             ("neg", "pristine, clean"),
-            ("prose_delta", "Scuffed battle-damaged attire with frayed edges and smudges of dust."),
+            (
+                "prose_delta",
+                "Scuffed battle-damaged attire with frayed edges and smudges of dust.",
+            ),
         ],
     },
     PresetEntryDef {
         id: "Boudoir",
         fields: &[
-            ("tags", "nsfw, suggestive, lingerie, sheer negligee, bare shoulders, collarbone, bare legs"),
+            (
+                "tags",
+                "nsfw, suggestive, lingerie, sheer negligee, bare shoulders, collarbone, bare legs",
+            ),
             ("neg", "armor, heavy jacket, boots"),
-            ("prose_delta", "Delicate translucent satin sleepwear and soft lace trim over bare shoulders."),
+            (
+                "prose_delta",
+                "Delicate translucent satin sleepwear and soft lace trim over bare shoulders.",
+            ),
         ],
     },
 ];
@@ -433,17 +460,16 @@ pub fn enrich_outfit_virtual_fields(item: &mut AxisItem) {
     let lower = join_non_empty(&[bottom, legs, feet]);
     let foot_focus = join_non_empty(&[legs, feet]);
     let relaxed = join_non_empty(&[head, top, bottom, legs, Some("unbuttoned collar")]);
-    let spicy = join_non_empty(&[
-        head,
-        top,
-        legs,
-        Some("partially unbuttoned, off shoulder"),
-    ]);
+    let spicy = join_non_empty(&[head, top, legs, Some("partially unbuttoned, off shoulder")]);
 
-    item.fields.entry("portrait".to_string()).or_insert(portrait);
+    item.fields
+        .entry("portrait".to_string())
+        .or_insert(portrait);
     item.fields.entry("upper".to_string()).or_insert(upper);
     item.fields.entry("cowboy".to_string()).or_insert(cowboy);
-    item.fields.entry("full".to_string()).or_insert(full.clone());
+    item.fields
+        .entry("full".to_string())
+        .or_insert(full.clone());
     item.fields.entry("lower".to_string()).or_insert(lower);
     item.fields
         .entry("foot_focus".to_string())
@@ -567,8 +593,14 @@ mod tests {
         };
         enrich_outfit_virtual_fields(&mut item);
 
-        assert_eq!(select_visible_outfit(&item, "portrait, close-up"), "beret, white blouse");
-        assert_eq!(select_visible_outfit(&item, "eye_focus"), "beret, white blouse");
+        assert_eq!(
+            select_visible_outfit(&item, "portrait, close-up"),
+            "beret, white blouse"
+        );
+        assert_eq!(
+            select_visible_outfit(&item, "eye_focus"),
+            "beret, white blouse"
+        );
         assert_eq!(
             select_visible_outfit(&item, "upper body"),
             "beret, navy capelet, white blouse"

@@ -1,6 +1,8 @@
 use crate::{
     error::{Result, UibeniError},
-    profile::{split_prompt_segments as split_prompt_segments_shared, Position2D, NOVELAI_SAMPLERS},
+    profile::{
+        split_prompt_segments as split_prompt_segments_shared, Position2D, NOVELAI_SAMPLERS,
+    },
 };
 use flate2::read::{GzDecoder, ZlibDecoder};
 use image::GenericImageView;
@@ -80,10 +82,7 @@ pub struct ImageMetadataReport {
 
 pub fn inspect_image_metadata_path(path: &Path) -> Result<ImageMetadataReport> {
     let meta = fs::metadata(path).map_err(|err| {
-        UibeniError::Codec(format!(
-            "failed to read image '{}': {err}",
-            path.display()
-        ))
+        UibeniError::Codec(format!("failed to read image '{}': {err}", path.display()))
     })?;
     if meta.len() > MAX_IMAGE_FILE_BYTES {
         return Err(UibeniError::Codec(format!(
@@ -270,9 +269,7 @@ fn parse_png_text_chunks(bytes: &[u8]) -> BTreeMap<String, String> {
                         let compressed = chunk.data[nul + 1] == 1;
                         let method = chunk.data[nul + 2];
                         let mut cursor = nul + 3;
-                        if let Some(lang_end) =
-                            chunk.data[cursor..].iter().position(|&b| b == 0)
-                        {
+                        if let Some(lang_end) = chunk.data[cursor..].iter().position(|&b| b == 0) {
                             cursor += lang_end + 1;
                             if let Some(tkey_end) =
                                 chunk.data[cursor..].iter().position(|&b| b == 0)
@@ -464,9 +461,13 @@ fn extract_exif_user_comment(bytes: &[u8]) -> Option<String> {
 
 // NovelAI embeds metadata in the alpha channel LSBs using column-major (x, y) scan:
 // 15-byte magic ("stealth_pngcomp" | "stealth_pnginfo"), 4-byte BE bit length, then payload.
-fn decode_stealth_alpha(rgba: &image::RgbaImage) -> Option<(&'static str, BTreeMap<String, String>)> {
+fn decode_stealth_alpha(
+    rgba: &image::RgbaImage,
+) -> Option<(&'static str, BTreeMap<String, String>)> {
     let (width, height) = rgba.dimensions();
-    let total_pixels = usize::try_from(width).ok()?.checked_mul(usize::try_from(height).ok()?)?;
+    let total_pixels = usize::try_from(width)
+        .ok()?
+        .checked_mul(usize::try_from(height).ok()?)?;
     let total_bytes = total_pixels / 8;
     if total_bytes < 19 {
         return None;
@@ -500,12 +501,7 @@ fn decode_stealth_alpha(rgba: &image::RgbaImage) -> Option<(&'static str, BTreeM
         return None;
     };
 
-    let len_bytes = [
-        read_byte(15),
-        read_byte(16),
-        read_byte(17),
-        read_byte(18),
-    ];
+    let len_bytes = [read_byte(15), read_byte(16), read_byte(17), read_byte(18)];
     let bit_len = u32::from_be_bytes(len_bytes) as usize;
     let payload_len = bit_len / 8;
     if payload_len == 0
@@ -685,7 +681,10 @@ pub fn split_prompt_segments(input: &str) -> Vec<String> {
 
 fn is_style_marker_tag(lower_unweighted: &str) -> bool {
     if lower_unweighted.starts_with("year ")
-        && lower_unweighted[5..].trim().chars().all(|c| c.is_ascii_digit())
+        && lower_unweighted[5..]
+            .trim()
+            .chars()
+            .all(|c| c.is_ascii_digit())
     {
         return true;
     }
@@ -726,7 +725,8 @@ fn unwrap_emphasis(seg: &str) -> &str {
             return rest.strip_suffix("::").unwrap_or(rest).trim();
         }
     }
-    s.trim_matches(|c| matches!(c, '{' | '}' | '[' | ']')).trim()
+    s.trim_matches(|c| matches!(c, '{' | '}' | '[' | ']'))
+        .trim()
 }
 
 pub fn extract_artist_and_style_tags(prompt: &str) -> (Vec<String>, Vec<String>) {
@@ -771,15 +771,11 @@ fn interpret_fields(
         || comment
             .as_ref()
             .is_some_and(|c| c.get("v4_prompt").is_some() || c.get("uc").is_some())
-        || matches!(
-            source_kind.as_str(),
-            "stealth_pngcomp" | "stealth_pnginfo"
-        );
+        || matches!(source_kind.as_str(), "stealth_pngcomp" | "stealth_pnginfo");
 
     let is_comfy = !is_novelai
         && (lookup_ci(fields, "workflow").is_some()
-            || lookup_ci(fields, "prompt")
-                .is_some_and(|p| p.trim_start().starts_with('{')));
+            || lookup_ci(fields, "prompt").is_some_and(|p| p.trim_start().starts_with('{')));
 
     let is_a1111 = !is_novelai && !is_comfy && lookup_ci(fields, "parameters").is_some();
 
@@ -998,10 +994,7 @@ fn parse_comfyui_prompt_graph(
     let mut model_sources = Vec::new();
 
     for node in nodes.values() {
-        let class_type = node
-            .get("class_type")
-            .and_then(Value::as_str)
-            .unwrap_or("");
+        let class_type = node.get("class_type").and_then(Value::as_str).unwrap_or("");
         let inputs = node.get("inputs");
         if matches!(
             class_type,
@@ -1167,7 +1160,8 @@ pub fn build_imported_nai_v5_profile_yaml(
     let style_suffix = style_parts.join(", ");
 
     let base_caption = if style_suffix.is_empty() {
-        "{{cast_tags | 1girl, solo}}, {{framing_tags}}, high complexity. {{scene_prose}}".to_string()
+        "{{cast_tags | 1girl, solo}}, {{framing_tags}}, high complexity. {{scene_prose}}"
+            .to_string()
     } else {
         format!("{{{{cast_tags | 1girl, solo}}}}, {{{{framing_tags}}}}, {style_suffix}. {{{{scene_prose}}}}")
     };
@@ -1179,9 +1173,8 @@ pub fn build_imported_nai_v5_profile_yaml(
         .unwrap_or("lowres, artistic error, worst quality, bad quality, very displeasing, jpeg artifacts, blurry, bad anatomy, bad hands, extra digits, fewer digits, watermark, signature, text, speech bubble, multiple views, comic panels, realistic, photorealistic, 3d");
     let negative_prompt = format!("{neg_base}, {{{{scene_neg}}}}");
 
-    let yaml_quote = |s: &str| -> String {
-        serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
-    };
+    let yaml_quote =
+        |s: &str| -> String { serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string()) };
 
     let mut out = format!(
         r#"backend: novelai
@@ -1365,7 +1358,10 @@ mod tests {
         let report = inspect_image_metadata_bytes(&png).unwrap();
         assert_eq!(report.source_kind, "png_chunks");
         assert_eq!(report.generator.as_deref(), Some("novelai"));
-        assert_eq!(report.inferred_model.as_deref(), Some("nai-diffusion-5-full"));
+        assert_eq!(
+            report.inferred_model.as_deref(),
+            Some("nai-diffusion-5-full")
+        );
         assert_eq!(report.seed, Some(424242));
         assert_eq!(report.steps, Some(28));
         assert_eq!(report.scale, Some(5.2));
@@ -1444,7 +1440,10 @@ mod tests {
         let png = encode_stealth_png(96, 96, STEALTH_PNGINFO_MAGIC, payload.as_bytes());
         let report = inspect_image_metadata_bytes(&png).unwrap();
         assert_eq!(report.source_kind, "stealth_pnginfo");
-        assert_eq!(report.inferred_model.as_deref(), Some("nai-diffusion-4-5-full"));
+        assert_eq!(
+            report.inferred_model.as_deref(),
+            Some("nai-diffusion-4-5-full")
+        );
         assert_eq!(report.artist_tags, vec!["artist:mochizuki kei".to_string()]);
     }
 }

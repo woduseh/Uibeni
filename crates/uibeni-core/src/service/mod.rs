@@ -6,9 +6,9 @@ pub mod studio;
 
 pub use batch::{handle_batch, BatchRequest};
 pub use commands::{
-    dispatch_batch_command, dispatch_danbooru_command, dispatch_env_command,
-    dispatch_plan_command, dispatch_review_command, BatchCommand, DanbooruCommand, DanbooruRequest,
-    EnvCommand, EnvRequest, ExportRequest, PlanCommand, ReviewCommand,
+    dispatch_batch_command, dispatch_danbooru_command, dispatch_env_command, dispatch_plan_command,
+    dispatch_review_command, BatchCommand, DanbooruCommand, DanbooruRequest, EnvCommand,
+    EnvRequest, ExportRequest, PlanCommand, ReviewCommand,
 };
 pub use plan::{
     handle_explain_plan, handle_explain_plan_cached, handle_plan, handle_plan_cached,
@@ -371,9 +371,8 @@ mod tests {
             if let Ok(Some(req)) = nai_server.recv_timeout(Duration::from_secs(5)) {
                 nai_hits_bg.fetch_add(1, Ordering::SeqCst);
                 let body = r#"{"tier":3,"active":true,"trainingStepsLeft":{"fixedTrainingStepsLeft":10000,"purchasedTrainingSteps":0}}"#;
-                let resp = Response::from_string(body).with_header(
-                    Header::from_bytes("Content-Type", "application/json").unwrap(),
-                );
+                let resp = Response::from_string(body)
+                    .with_header(Header::from_bytes("Content-Type", "application/json").unwrap());
                 let _ = req.respond(resp);
             }
         });
@@ -386,15 +385,13 @@ mod tests {
             if let Ok(Some(req)) = comfy_server.recv_timeout(Duration::from_secs(5)) {
                 comfy_hits_bg.fetch_add(1, Ordering::SeqCst);
                 let body = r#"{"system":{"os":"windows","comfyui_version":"0.3.0"},"devices":[]}"#;
-                let resp = Response::from_string(body).with_header(
-                    Header::from_bytes("Content-Type", "application/json").unwrap(),
-                );
+                let resp = Response::from_string(body)
+                    .with_header(Header::from_bytes("Content-Type", "application/json").unwrap());
                 let _ = req.respond(resp);
             }
         });
 
-        let runtime =
-            RuntimeConfig::for_tests(nai_url, Some("pst-test-token".into()), comfy_url);
+        let runtime = RuntimeConfig::for_tests(nai_url, Some("pst-test-token".into()), comfy_url);
 
         let nai_only = handle_env(
             &EnvRequest {
@@ -539,9 +536,7 @@ rules:
         .unwrap();
         let jobs2 = res_override["jobs"].as_array().unwrap();
         let seed_for = |jobs: &[Value], slot: &str| {
-            jobs.iter()
-                .find(|j| j["slot_id"] == json!(slot))
-                .unwrap()["seed"]
+            jobs.iter().find(|j| j["slot_id"] == json!(slot)).unwrap()["seed"]
                 .as_u64()
                 .unwrap()
         };
@@ -774,11 +769,7 @@ rules:
             .write_to(&mut base, ImageFormat::Png)
             .unwrap();
         let base_bytes = base.into_inner();
-        let iend_pos = base_bytes
-            .windows(4)
-            .rposition(|w| w == b"IEND")
-            .unwrap()
-            - 4;
+        let iend_pos = base_bytes.windows(4).rposition(|w| w == b"IEND").unwrap() - 4;
 
         let make_chunk = |ctype: &[u8; 4], data: &[u8]| {
             let mut c = Vec::with_capacity(12 + data.len());
@@ -866,10 +857,7 @@ rules:
             &ReviewRequest {
                 workspace_dir: ws_str,
                 action: "lookbook".into(),
-                slot_ids: Some(vec![
-                    "Char_Home_Default".into(),
-                    "Char_Home_Smile".into(),
-                ]),
+                slot_ids: Some(vec!["Char_Home_Default".into(), "Char_Home_Smile".into()]),
                 title: Some("Style Lab v1".into()),
                 output_path: Some(lookbook_out.to_string_lossy().to_string()),
                 copy_originals_dir: Some(copy_dir.to_string_lossy().to_string()),
@@ -1101,7 +1089,8 @@ rules:
             .unwrap();
             assert!(report.total_slots > 0, "preset {preset:?} has slots");
             assert_eq!(
-                report.lint_warning_count, 0,
+                report.lint_warning_count,
+                0,
                 "preset {preset:?} produced unexpected lint warnings: {:?}",
                 report
                     .slots
@@ -1233,9 +1222,8 @@ slots:
                         "input": { "required": { "ckpt_name": [["real_installed.safetensors"]] } }
                     }
                 }"#;
-                let resp = Response::from_string(body).with_header(
-                    Header::from_bytes("Content-Type", "application/json").unwrap(),
-                );
+                let resp = Response::from_string(body)
+                    .with_header(Header::from_bytes("Content-Type", "application/json").unwrap());
                 let _ = req.respond(resp);
             }
         });
@@ -1271,8 +1259,7 @@ slots:
         )
         .unwrap();
 
-        let runtime =
-            RuntimeConfig::for_tests("http://127.0.0.1:1".into(), None, comfy_url);
+        let runtime = RuntimeConfig::for_tests("http://127.0.0.1:1".into(), None, comfy_url);
         let plan = handle_plan_with_runtime(
             &PlanRequest {
                 workspace_dir: dir.path().to_string_lossy().to_string(),
@@ -1360,7 +1347,10 @@ slots:
             .unwrap()
             .is_empty());
         assert_eq!(
-            store.list_candidates("Char_Home_Default", false).unwrap().len(),
+            store
+                .list_candidates("Char_Home_Default", false)
+                .unwrap()
+                .len(),
             2
         );
     }

@@ -21,6 +21,7 @@ try {
   Run-VerifyStep 'Frontend check (biome + tsc)' { npm.cmd run check }
   Run-VerifyStep 'Frontend tests (vitest)' { npm.cmd run test:web }
   Run-VerifyStep 'Frontend build (vite)' { npm.cmd run build:web }
+  Run-VerifyStep 'Rust fmt (--check)' { cargo fmt --all -- --check }
   Run-VerifyStep 'Rust clippy (-D warnings)' { cargo clippy --workspace --all-targets -- -D warnings }
   Run-VerifyStep 'Rust tests (--workspace)' { cargo test --workspace }
   if ($Release) {
