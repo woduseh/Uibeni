@@ -472,13 +472,47 @@ fn validate_export_format(format: &ExportFormat) -> Result<()> {
     Ok(())
 }
 
+fn is_windows_reserved_device_name(value: &str) -> bool {
+    let base = value.split('.').next().unwrap_or(value);
+    matches!(
+        base.to_ascii_uppercase().as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
 pub fn validate_identifier(value: &str) -> Result<()> {
     let valid = !value.is_empty()
         && value.len() <= 96
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'));
-    if !valid || value.starts_with('.') {
+    if !valid
+        || value.starts_with('.')
+        || value.ends_with('.')
+        || value.contains("..")
+        || is_windows_reserved_device_name(value)
+    {
         return Err(UibeniError::InvalidIdentifier(value.to_string()));
     }
     Ok(())
@@ -622,5 +656,39 @@ meta:
 "#;
         let parsed = parse_manifest(with_meta).unwrap();
         assert_eq!(parsed.meta["author"], serde_json::json!("jaeyeon"));
+    }
+
+    #[test]
+    fn validate_identifier_rejects_windows_reserved_and_dot_segments() {
+        for bad in [
+            "CON",
+            "con",
+            "Prn",
+            "AUX",
+            "NUL",
+            "nul.png",
+            "COM1",
+            "com9.webp",
+            "LPT1",
+            "lpt9.txt",
+            "hero.",
+            "a..b",
+            ".hidden",
+            "",
+        ] {
+            assert!(
+                matches!(
+                    validate_identifier(bad),
+                    Err(UibeniError::InvalidIdentifier(_))
+                ),
+                "expected InvalidIdentifier for '{bad}'"
+            );
+        }
+        for ok in ["console", "Hero_1.v2", "com10", "lpt0", "Char-Default"] {
+            assert!(
+                validate_identifier(ok).is_ok(),
+                "expected valid identifier for '{ok}'"
+            );
+        }
     }
 }

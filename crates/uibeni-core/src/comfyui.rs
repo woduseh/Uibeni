@@ -11,15 +11,17 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     fs, io,
-    net::TcpStream,
+    net::{TcpStream, ToSocketAddrs},
     path::Path,
     sync::{OnceLock, RwLock},
     thread,
     time::{Duration, Instant},
 };
 use tungstenite::{
-    client::IntoClientRequest, http::header::HeaderValue, stream::MaybeTlsStream, Message,
-    WebSocket,
+    client::IntoClientRequest,
+    http::{header::HeaderValue, Uri},
+    stream::MaybeTlsStream,
+    Message, WebSocket,
 };
 use ureq::{
     tls::{RootCerts, TlsConfig, TlsProvider},
@@ -382,8 +384,23 @@ impl ComfyUiClient {
         })
     }
 
+    pub fn invalidate_object_info_cache(&self) {
+        if let Ok(mut guard) = object_info_cache().write() {
+            guard.remove(&self.base_url);
+        }
+    }
+
     pub fn fetch_object_info_map(&self) -> Result<serde_json::Map<String, Value>> {
-        if let Ok(guard) = object_info_cache().read() {
+        self.fetch_object_info_map_with_options(false)
+    }
+
+    pub fn fetch_object_info_map_with_options(
+        &self,
+        bypass_cache: bool,
+    ) -> Result<serde_json::Map<String, Value>> {
+        if bypass_cache {
+            self.invalidate_object_info_cache();
+        } else if let Ok(guard) = object_info_cache().read() {
             if let Some(entry) = guard.get(&self.base_url) {
                 if let Some((at, ref map)) = entry.full_map {
                     if at.elapsed() < OBJECT_INFO_CACHE_TTL {
@@ -430,6 +447,14 @@ impl ComfyUiClient {
         &self,
         classes: &[String],
     ) -> Result<serde_json::Map<String, Value>> {
+        self.fetch_object_info_for_classes_with_options(classes, false)
+    }
+
+    pub fn fetch_object_info_for_classes_with_options(
+        &self,
+        classes: &[String],
+        bypass_cache: bool,
+    ) -> Result<serde_json::Map<String, Value>> {
         if classes.is_empty() {
             return Ok(serde_json::Map::new());
         }
@@ -444,7 +469,10 @@ impl ComfyUiClient {
 
         let mut result = serde_json::Map::new();
         let mut missing = Vec::new();
-        if let Ok(guard) = object_info_cache().read() {
+        if bypass_cache {
+            self.invalidate_object_info_cache();
+            missing = unique.clone();
+        } else if let Ok(guard) = object_info_cache().read() {
             if let Some(entry) = guard.get(&self.base_url) {
                 if let Some((at, ref full)) = entry.full_map {
                     if at.elapsed() < OBJECT_INFO_CACHE_TTL {
@@ -531,7 +559,7 @@ impl ComfyUiClient {
         }
 
         if need_full_fallback {
-            let full = self.fetch_object_info_map()?;
+            let full = self.fetch_object_info_map_with_options(bypass_cache)?;
             for cls in &unique {
                 if let Some(v) = full.get(cls) {
                     result.insert(cls.clone(), v.clone());
@@ -610,7 +638,9 @@ impl ComfyUiClient {
     }
 
     pub fn connect_ws(&self, client_id: &str) -> Option<ComfyWsStream> {
-        let ws_base = if let Some(rest) = self.base_url.strip_prefix("https://") {
+        let is_wss = self.base_url.starts_with("https://");
+        let ws_base = if is_wss {
+            let rest = self.base_url.strip_prefix("https://")?;
             format!("wss://{rest}")
         } else {
             let rest = self.base_url.strip_prefix("http://")?;
@@ -620,6 +650,20 @@ impl ComfyUiClient {
             "{ws_base}/ws?clientId={}",
             percent_encode_segment(client_id)
         );
+        let uri: Uri = ws_url.parse().ok()?;
+        let host = uri.host()?;
+        let port = uri.port_u16().unwrap_or(if is_wss { 443 } else { 80 });
+        let connect_timeout = Duration::from_secs(3);
+        let mut tcp_opt = None;
+        for addr in (host, port).to_socket_addrs().ok()? {
+            if let Ok(stream) = TcpStream::connect_timeout(&addr, connect_timeout) {
+                tcp_opt = Some(stream);
+                break;
+            }
+        }
+        let tcp = tcp_opt?;
+        let _ = tcp.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = tcp.set_write_timeout(Some(Duration::from_secs(5)));
         let mut req = ws_url.into_client_request().ok()?;
         if let Some(ref auth) = self.auth_header {
             if let Ok(val) = HeaderValue::from_str(auth) {
@@ -627,7 +671,7 @@ impl ComfyUiClient {
                     .insert(tungstenite::http::header::AUTHORIZATION, val);
             }
         }
-        let (socket, _) = tungstenite::connect(req).ok()?;
+        let (socket, _) = tungstenite::client_tls_with_config(req, tcp, None, None).ok()?;
         match socket.get_ref() {
             MaybeTlsStream::Plain(tcp) => {
                 let _ = tcp.set_read_timeout(Some(Duration::from_millis(250)));

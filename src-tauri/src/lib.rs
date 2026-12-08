@@ -19,7 +19,10 @@ use uibeni_core::{
     live_stream::subscribe_sse_stream,
     paths::path_to_clean_string,
     rpc::{dispatch_rpc, RpcRequest},
-    service::{handle_studio_snapshot_cached, studio_db_fingerprint, studio_db_rev},
+    service::{
+        handle_explain_plan_cached, handle_plan_cached, handle_studio_snapshot_cached,
+        studio_db_fingerprint, studio_db_rev, ExplainPlanRequest, PlanRequest,
+    },
     store::{AtelierStore, UIBENI_RUNTIME_DIR},
     worker::read_live_progress,
 };
@@ -67,6 +70,26 @@ struct StudioState {
     initial_workspace: Mutex<Option<String>>,
 }
 
+fn record_self_transition_in(
+    transitions: &Arc<Mutex<SelfTransitionsMap>>,
+    root_canon: &Path,
+    prev_rev: i64,
+    new_rev: i64,
+) {
+    if new_rev != prev_rev + 1 {
+        return;
+    }
+    let mut guard = transitions.lock().unwrap_or_else(|e| e.into_inner());
+    let map = guard.entry(root_canon.to_path_buf()).or_default();
+    map.insert(prev_rev, new_rev);
+    while map.len() > MAX_SELF_TRANSITIONS {
+        let Some(&oldest) = map.keys().next() else {
+            break;
+        };
+        map.remove(&oldest);
+    }
+}
+
 impl StudioState {
     fn new(initial_workspace: Option<String>) -> Self {
         Self {
@@ -76,24 +99,6 @@ impl StudioState {
             self_transitions: Arc::new(Mutex::new(HashMap::new())),
             thumbs_in_flight: Arc::new(Mutex::new(BTreeSet::new())),
             initial_workspace: Mutex::new(initial_workspace),
-        }
-    }
-
-    fn record_self_transition(&self, root_canon: &Path, prev_rev: i64, new_rev: i64) {
-        if new_rev != prev_rev + 1 {
-            return;
-        }
-        let mut guard = self
-            .self_transitions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        let map = guard.entry(root_canon.to_path_buf()).or_default();
-        map.insert(prev_rev, new_rev);
-        while map.len() > MAX_SELF_TRANSITIONS {
-            let Some(&oldest) = map.keys().next() else {
-                break;
-            };
-            map.remove(&oldest);
         }
     }
 
@@ -338,9 +343,18 @@ fn ensure_stream_bridge(app: &AppHandle, state: &StudioState, root_canon: &Path)
                                 );
                             }
                             "clear_progress" => {
+                                let slot_id = payload
+                                    .get("slot_id")
+                                    .and_then(Value::as_str)
+                                    .map(|s| Value::String(s.to_string()))
+                                    .unwrap_or(Value::Null);
                                 let _ = app_emit.emit(
                                     "atelier:progress",
-                                    json!({ "workspaceDir": dir_emit, "progress": Value::Null }),
+                                    json!({
+                                        "workspaceDir": dir_emit,
+                                        "progress": Value::Null,
+                                        "slotId": slot_id,
+                                    }),
                                 );
                             }
                             "job" => {
@@ -387,19 +401,17 @@ fn ensure_watching(app: &AppHandle, state: &StudioState, workspace_dir: &str) {
     let root_canon = canonical_or_raw(ws_path);
     ensure_stream_bridge(app, state, &root_canon);
 
-    let prev_root = {
-        let guard = match state.watcher.lock() {
-            Ok(g) => g,
-            Err(_) => return,
-        };
-        if guard
-            .as_ref()
-            .is_some_and(|active| active.root_canon == root_canon)
-        {
-            return;
-        }
-        guard.as_ref().map(|a| a.root_canon.clone())
+    let mut guard = match state.watcher.lock() {
+        Ok(g) => g,
+        Err(_) => return,
     };
+    if guard
+        .as_ref()
+        .is_some_and(|active| active.root_canon == root_canon)
+    {
+        return;
+    }
+    let prev_root = guard.take().map(|a| a.root_canon);
 
     if let Some(old_root) = prev_root {
         state
@@ -430,62 +442,6 @@ fn ensure_watching(app: &AppHandle, state: &StudioState, workspace_dir: &str) {
         .ok()
         .and_then(|g| g.as_ref().map(|b| Arc::clone(&b.wake)));
 
-    thread::spawn(move || {
-        let mut last_db_fp = studio_db_fingerprint(&fp_root).ok().flatten();
-        let mut last_seen_rev = studio_db_rev(&fp_root).ok().flatten();
-        run_debouncer_loop(rx, DEBOUNCE_WINDOW, DEBOUNCE_MAX_WAIT, move |changed| {
-            let has_progress = changed.iter().any(|p| p == PROGRESS_REL_PATH);
-            if has_progress {
-                let live = read_live_progress(&fp_root);
-                let _ = app_handle.emit(
-                    "atelier:progress",
-                    json!({
-                        "workspaceDir": dir_owned,
-                        "progress": live
-                    }),
-                );
-            }
-
-            if changed
-                .iter()
-                .any(|p| p == ".uibeni/queue.db" || p == ".uibeni/queue.db-wal")
-            {
-                if let Some((lock, cvar)) = wake_pair.as_deref() {
-                    let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    *seq = seq.wrapping_add(1);
-                    cvar.notify_all();
-                }
-            }
-
-            let current_db_fp = studio_db_fingerprint(&fp_root).ok().flatten();
-            let current_rev = studio_db_rev(&fp_root).ok().flatten();
-            let transitions_snapshot = self_transitions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&fp_root)
-                .cloned()
-                .unwrap_or_default();
-
-            if !should_emit_change(
-                &changed,
-                &mut last_db_fp,
-                current_db_fp,
-                &mut last_seen_rev,
-                current_rev,
-                &transitions_snapshot,
-            ) {
-                return;
-            }
-            let _ = app_handle.emit(
-                "atelier:changed",
-                json!({
-                    "workspaceDir": dir_owned,
-                    "changedPaths": changed
-                }),
-            );
-        });
-    });
-
     let watch_root = root_canon.clone();
     let watcher_res = notify::recommended_watcher(move |res: notify::Result<Event>| {
         let Ok(event) = res else { return };
@@ -507,12 +463,66 @@ fn ensure_watching(app: &AppHandle, state: &StudioState, workspace_dir: &str) {
 
     if let Ok(mut watcher) = watcher_res {
         if watcher.watch(&root_canon, RecursiveMode::Recursive).is_ok() {
-            if let Ok(mut guard) = state.watcher.lock() {
-                *guard = Some(ActiveWatcher {
-                    root_canon,
-                    _watcher: watcher,
+            thread::spawn(move || {
+                let mut last_db_fp = studio_db_fingerprint(&fp_root).ok().flatten();
+                let mut last_seen_rev = studio_db_rev(&fp_root).ok().flatten();
+                run_debouncer_loop(rx, DEBOUNCE_WINDOW, DEBOUNCE_MAX_WAIT, move |changed| {
+                    let has_progress = changed.iter().any(|p| p == PROGRESS_REL_PATH);
+                    if has_progress {
+                        let live = read_live_progress(&fp_root);
+                        let _ = app_handle.emit(
+                            "atelier:progress",
+                            json!({
+                                "workspaceDir": dir_owned,
+                                "progress": live,
+                                "slotId": Value::Null,
+                            }),
+                        );
+                    }
+
+                    if changed
+                        .iter()
+                        .any(|p| p == ".uibeni/queue.db" || p == ".uibeni/queue.db-wal")
+                    {
+                        if let Some((lock, cvar)) = wake_pair.as_deref() {
+                            let mut seq = lock.lock().unwrap_or_else(|e| e.into_inner());
+                            *seq = seq.wrapping_add(1);
+                            cvar.notify_all();
+                        }
+                    }
+
+                    let current_db_fp = studio_db_fingerprint(&fp_root).ok().flatten();
+                    let current_rev = studio_db_rev(&fp_root).ok().flatten();
+                    let transitions_snapshot = self_transitions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .get(&fp_root)
+                        .cloned()
+                        .unwrap_or_default();
+
+                    if !should_emit_change(
+                        &changed,
+                        &mut last_db_fp,
+                        current_db_fp,
+                        &mut last_seen_rev,
+                        current_rev,
+                        &transitions_snapshot,
+                    ) {
+                        return;
+                    }
+                    let _ = app_handle.emit(
+                        "atelier:changed",
+                        json!({
+                            "workspaceDir": dir_owned,
+                            "changedPaths": changed
+                        }),
+                    );
                 });
-            }
+            });
+            *guard = Some(ActiveWatcher {
+                root_canon,
+                _watcher: watcher,
+            });
         }
     }
 }
@@ -587,6 +597,8 @@ fn is_optimistic_self_rpc(req: &RpcRequest) -> bool {
         | RpcRequest::LockPick { .. }
         | RpcRequest::LockAllStaged { .. }
         | RpcRequest::UnlockSlot { .. }
+        | RpcRequest::RejectCandidate { .. }
+        | RpcRequest::UnrejectCandidate { .. }
         | RpcRequest::SetCrop { .. }
         | RpcRequest::SetCropBatch { .. } => true,
         RpcRequest::Review(r) if r.action == "reject" => true,
@@ -632,11 +644,94 @@ async fn rpc_dispatch(
             .map_err(|err| format!("worker thread error: {err}"))?
             .map_err(|err| err.to_string())?
         }
+        RpcRequest::LoadPlan {
+            workspace_dir,
+            profile,
+            slot_filter,
+            preflight,
+            refresh_cache,
+        } => {
+            let cache = Arc::clone(&state.cache);
+            tauri::async_runtime::spawn_blocking(move || {
+                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                let plan = handle_plan_cached(
+                    &PlanRequest {
+                        workspace_dir,
+                        profile,
+                        slot_filter,
+                        preflight,
+                        refresh_cache,
+                    },
+                    None,
+                    &mut guard,
+                )?;
+                let val = serde_json::to_value(plan)?;
+                Ok::<(Value, Vec<(String, PathBuf)>), uibeni_core::error::UibeniError>((
+                    val,
+                    Vec::new(),
+                ))
+            })
+            .await
+            .map_err(|err| format!("worker thread error: {err}"))?
+            .map_err(|err| err.to_string())?
+        }
+        RpcRequest::ExplainPlan {
+            workspace_dir,
+            profile,
+            slot_ids,
+            slot_filter,
+            lint_tags,
+        } => {
+            let cache = Arc::clone(&state.cache);
+            tauri::async_runtime::spawn_blocking(move || {
+                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+                let report = handle_explain_plan_cached(
+                    &ExplainPlanRequest {
+                        workspace_dir,
+                        profile,
+                        slot_ids,
+                        slot_filter,
+                        lint_tags,
+                    },
+                    &mut guard,
+                )?;
+                let val = serde_json::to_value(report)?;
+                Ok::<(Value, Vec<(String, PathBuf)>), uibeni_core::error::UibeniError>((
+                    val,
+                    Vec::new(),
+                ))
+            })
+            .await
+            .map_err(|err| format!("worker thread error: {err}"))?
+            .map_err(|err| err.to_string())?
+        }
         other => {
-            let val = tauri::async_runtime::spawn_blocking(move || dispatch_rpc(other))
-                .await
-                .map_err(|err| format!("worker thread error: {err}"))?
-                .map_err(|err| err.to_string())?;
+            let transitions_bg = Arc::clone(&state.self_transitions);
+            let watch_dir_bg = watch_dir.clone();
+            let val = tauri::async_runtime::spawn_blocking(move || {
+                let val = dispatch_rpc(other)?;
+                if optimistic_self {
+                    if let Some(ref dir) = watch_dir_bg {
+                        let promoted = val
+                            .get("promoted_waiting_jobs")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        if promoted == 0 {
+                            if let (Some(prev), Some(curr)) = (
+                                val.get("prev_studio_rev").and_then(Value::as_i64),
+                                val.get("studio_rev").and_then(Value::as_i64),
+                            ) {
+                                let root_canon = canonical_or_raw(Path::new(dir));
+                                record_self_transition_in(&transitions_bg, &root_canon, prev, curr);
+                            }
+                        }
+                    }
+                }
+                Ok::<Value, uibeni_core::error::UibeniError>(val)
+            })
+            .await
+            .map_err(|err| format!("worker thread error: {err}"))?
+            .map_err(|err| err.to_string())?;
             (val, Vec::new())
         }
     };
@@ -644,20 +739,6 @@ async fn rpc_dispatch(
     if let Some(ref dir) = watch_dir {
         let root_canon = canonical_or_raw(Path::new(dir));
         let clean_dir = clean_display_root(&root_canon);
-        if optimistic_self {
-            let promoted = value
-                .get("promoted_waiting_jobs")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            if promoted == 0 {
-                if let (Some(prev), Some(curr)) = (
-                    value.get("prev_studio_rev").and_then(Value::as_i64),
-                    value.get("studio_rev").and_then(Value::as_i64),
-                ) {
-                    state.record_self_transition(&root_canon, prev, curr);
-                }
-            }
-        }
         ensure_watching(&app, &state, dir);
         if launches_worker {
             state.wake_stream_bridge();

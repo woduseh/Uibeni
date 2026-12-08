@@ -1266,6 +1266,7 @@ slots:
                 profile: None,
                 slot_filter: None,
                 preflight: true,
+                refresh_cache: false,
             },
             Some(&runtime),
         )

@@ -429,6 +429,7 @@ fn run(cli: Cli) -> Result<(), String> {
                 profile,
                 slot_filter: filter,
                 preflight,
+                refresh_cache: preflight,
             })
             .map_err(|e| e.to_string())?;
             if !slot_ids.is_empty() {

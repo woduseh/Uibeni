@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
-    collections::VecDeque,
+    collections::{BTreeMap, VecDeque},
     io::{self, BufRead, BufReader, Write},
     net::{SocketAddr, TcpListener, TcpStream},
     sync::{
@@ -41,8 +41,8 @@ struct StreamHub {
     closed: bool,
     seq: u64,
     events: VecDeque<SseFrame>,
-    latest_progress_wire: Option<String>,
-    latest_preview_wire: Option<String>,
+    latest_progress_by_slot: BTreeMap<String, String>,
+    latest_preview_by_slot: BTreeMap<String, String>,
 }
 
 pub struct LiveEventServer {
@@ -131,12 +131,28 @@ impl LiveEventServer {
         }
         hub.seq = hub.seq.saturating_add(1);
         let seq = hub.seq;
+        let slot_key = payload
+            .get("slot_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
         match event_name {
-            "progress" => hub.latest_progress_wire = Some(wire.clone()),
-            "preview" => hub.latest_preview_wire = Some(wire.clone()),
+            "progress" => {
+                hub.latest_progress_by_slot
+                    .insert(slot_key.unwrap_or("_default").to_string(), wire.clone());
+            }
+            "preview" => {
+                hub.latest_preview_by_slot
+                    .insert(slot_key.unwrap_or("_default").to_string(), wire.clone());
+            }
             "clear_progress" => {
-                hub.latest_progress_wire = None;
-                hub.latest_preview_wire = None;
+                if let Some(sid) = slot_key {
+                    hub.latest_progress_by_slot.remove(sid);
+                    hub.latest_preview_by_slot.remove(sid);
+                } else {
+                    hub.latest_progress_by_slot.clear();
+                    hub.latest_preview_by_slot.clear();
+                }
             }
             _ => {}
         }
@@ -210,25 +226,21 @@ Connection: keep-alive\r\n\r\n";
     }
 
     let (lock, cvar) = &**hub_pair;
-    let (mut last_seq, init_progress, init_preview) = {
+    let (mut last_seq, init_frames) = {
         let hub = lock.lock().unwrap_or_else(|e| e.into_inner());
-        (
-            hub.seq,
-            hub.latest_progress_wire.clone(),
-            hub.latest_preview_wire.clone(),
-        )
+        let mut frames: Vec<String> = Vec::with_capacity(
+            hub.latest_progress_by_slot.len() + hub.latest_preview_by_slot.len(),
+        );
+        frames.extend(hub.latest_progress_by_slot.values().cloned());
+        frames.extend(hub.latest_preview_by_slot.values().cloned());
+        (hub.seq, frames)
     };
-    if let Some(ref wire) = init_progress {
+    for wire in &init_frames {
         if stream.write_all(wire.as_bytes()).is_err() {
             return;
         }
     }
-    if let Some(ref wire) = init_preview {
-        if stream.write_all(wire.as_bytes()).is_err() {
-            return;
-        }
-    }
-    if (init_progress.is_some() || init_preview.is_some()) && stream.flush().is_err() {
+    if !init_frames.is_empty() && stream.flush().is_err() {
         return;
     }
 
@@ -414,5 +426,48 @@ mod tests {
 
         let bad_stop = AtomicBool::new(false);
         assert!(subscribe_sse_stream(port, "wrong-token", &bad_stop, |_, _| {}).is_err());
+    }
+
+    #[test]
+    fn slot_scoped_clear_progress_preserves_sibling_slot_frames_for_new_subscribers() {
+        let server = LiveEventServer::start().unwrap();
+        server.publish_event(
+            "progress",
+            &json!({ "job_id": "j1", "slot_id": "slot_a", "step": 4, "max_steps": 10 }),
+        );
+        server.publish_event(
+            "preview",
+            &json!({ "job_id": "j1", "slot_id": "slot_a", "mime": "image/jpeg", "data_b64": "AAAA" }),
+        );
+        server.publish_event(
+            "progress",
+            &json!({ "job_id": "j2", "slot_id": "slot_b", "step": 7, "max_steps": 20 }),
+        );
+        server.publish_event(
+            "clear_progress",
+            &json!({ "job_id": "j1", "slot_id": "slot_a" }),
+        );
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let received = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
+        let rec_bg = Arc::clone(&received);
+        let port = server.port();
+        let token = server.token().to_string();
+
+        let client = thread::spawn(move || {
+            let _ = subscribe_sse_stream(port, &token, &stop_bg, |ev, val| {
+                let mut guard = rec_bg.lock().unwrap();
+                guard.push((ev.to_string(), val));
+                stop_bg.store(true, Ordering::SeqCst);
+            });
+        });
+
+        let _ = client.join();
+        let events = received.lock().unwrap();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].0, "progress");
+        assert_eq!(events[0].1["slot_id"], json!("slot_b"));
+        assert_eq!(events[0].1["step"], json!(7));
     }
 }

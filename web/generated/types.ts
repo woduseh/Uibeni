@@ -4,13 +4,13 @@ export type SlotRole = "inline" | "icon" | "reference";
 
 export type SelectionState = { "state": "empty" } | { "state": "staged", candidate_id: string, } | { "state": "locked", candidate_id: string, };
 
-export type JobStatus = "queued" | "waiting_anchor" | "submitting" | "running" | "completed" | "failed" | "cancelled" | "uncertain";
+export type JobStatus = "queued" | "waiting_anchor" | "submitting" | "running" | "cancelling" | "completed" | "failed" | "cancelled" | "uncertain";
 
 export type CropRect = { x: number, y: number, w: number, h: number, };
 
 export type JobParamsOverride = { scale?: number | null, cfg?: number | null, denoise?: number | null, strength?: number | null, };
 
-export type QueueCounts = { queued: number, waiting_anchor: number, submitting: number, running: number, completed: number, failed: number, cancelled: number, uncertain: number, };
+export type QueueCounts = { queued: number, waiting_anchor: number, submitting: number, running: number, cancelling: number, completed: number, failed: number, cancelled: number, uncertain: number, };
 
 export type WorkerLeaseInfo = { worker_id: string, pid: number, started_at: number, heartbeat_at: number, expires_at: number, active: boolean, event_port?: number | null, };
 
@@ -24,7 +24,7 @@ export type StudioCandidateView = { id: string, badge: string, sha256: string, a
 
 export type StudioSlotView = { id: string, role: SlotRole, profile: string | null, output_rel_path: string, axis_values?: { [key in string]: string }, depends_on: Array<string>, depth: number, is_anchor: boolean, estimated_anlas: number, selection: SelectionState, crop: CropRect | null, has_uncertain_job: boolean, has_unreviewed_refine: boolean, active_job_status: JobStatus | null, ref_image_path: string | null, ref_label: string | null, rejected_count: number, candidates: Array<StudioCandidateView>, };
 
-export type StudioQueueSummary = { paused: boolean, lease: WorkerLeaseInfo | null, live_progress?: LiveProgressInfo | null, counts: QueueCounts, recent_jobs: Array<JobRecord>, };
+export type StudioQueueSummary = { paused: boolean, lease: WorkerLeaseInfo | null, live_progress?: LiveProgressInfo | null, live_progress_by_slot?: { [key in string]: LiveProgressInfo }, counts: QueueCounts, recent_jobs: Array<JobRecord>, };
 
 export type StudioSnapshot = { workspace_dir: string, workspace_name: string, default_profile: string | null, target_bot_dir: string | null, studio_rev: number, axes?: { [key in string]: Array<string> }, total_slots: number, anchor_slots: number, empty_slots: number, staged_slots: number, locked_slots: number, uncertain_slots: number, estimated_anlas_total: number, queue: StudioQueueSummary, slots: Array<StudioSlotView>, };
 
@@ -45,4 +45,6 @@ export type ExportReport = { dry_run: boolean, include_staged: boolean, target_b
 export type GcReport = { dry_run: boolean, removed_rejected_files: number, removed_orphan_thumbs: number, removed_temp_sheets: number, freed_bytes: number, };
 
 export type PreflightIssue = { severity: string, code: string, target: string, message: string, };
+
+export type PromptLintWarning = { slot_id: string, scope: string, code: string, tag: string, message: string, suggestions?: Array<string>, };
 

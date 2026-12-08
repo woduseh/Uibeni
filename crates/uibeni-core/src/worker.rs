@@ -212,6 +212,10 @@ impl LeaseHeartbeatGuard {
         self.lease_lost.load(Ordering::SeqCst)
     }
 
+    fn mark_lease_lost(&self) {
+        self.lease_lost.store(true, Ordering::SeqCst);
+    }
+
     fn mark_released(&self) {
         self.released.store(true, Ordering::SeqCst);
     }
@@ -267,32 +271,53 @@ pub fn ensure_worker_spawned(workspace_dir: &Path) -> Result<bool> {
 }
 
 fn resolve_uibeni_cli_bin() -> Result<PathBuf> {
-    if let Ok(custom) = env::var("UIBENI_CLI_BIN") {
+    let custom = env::var("UIBENI_CLI_BIN").ok();
+    let current = env::current_exe()?;
+    let path_os = env::var_os("PATH");
+    resolve_uibeni_cli_bin_from(custom.as_deref(), &current, path_os.as_deref())
+}
+
+fn resolve_uibeni_cli_bin_from(
+    custom_env: Option<&str>,
+    current_exe: &Path,
+    path_env: Option<&std::ffi::OsStr>,
+) -> Result<PathBuf> {
+    if let Some(custom) = custom_env {
         let p = PathBuf::from(custom.trim());
         if p.is_file() {
             return Ok(p);
         }
     }
-    let current = env::current_exe()?;
-    let stem = current
+    let bin_name = if cfg!(windows) {
+        "uibeni.exe"
+    } else {
+        "uibeni"
+    };
+    let stem = current_exe
         .file_stem()
         .and_then(|s| s.to_str())
         .unwrap_or("")
         .to_ascii_lowercase();
     if stem == "uibeni" {
-        return Ok(current);
+        return Ok(current_exe.to_path_buf());
     }
-    if let Some(dir) = current.parent() {
-        let sibling = dir.join(if cfg!(windows) {
-            "uibeni.exe"
-        } else {
-            "uibeni"
-        });
+    if let Some(dir) = current_exe.parent() {
+        let sibling = dir.join(bin_name);
         if sibling.is_file() {
             return Ok(sibling);
         }
     }
-    Ok(current)
+    if let Some(path_os) = path_env {
+        for dir in env::split_paths(path_os) {
+            let candidate = dir.join(bin_name);
+            if candidate.is_file() {
+                return Ok(candidate);
+            }
+        }
+    }
+    Err(UibeniError::NotFound(format!(
+        "'{bin_name}' worker CLI binary not found (set UIBENI_CLI_BIN, place '{bin_name}' alongside the executable, or add it to PATH)"
+    )))
 }
 
 type NaiRefCacheKey = (PathBuf, Option<FileStamp>, bool, Option<[u64; 4]>);
@@ -586,7 +611,7 @@ fn run_novelai_lane_persistent(
         if heartbeat.is_lease_lost() {
             break;
         }
-        match store.claim_next_queued_job_for_backend("novelai") {
+        match store.claim_next_queued_job_for_backend_as("novelai", worker_id) {
             Ok(Some(job)) => {
                 wake_sibling_lane(true, coord);
                 stats.processed += 1;
@@ -610,6 +635,7 @@ fn run_novelai_lane_persistent(
                     runtime,
                     options,
                     heartbeat,
+                    worker_id,
                     &job,
                     &mut last_nai_finished,
                     &mut cache,
@@ -622,6 +648,10 @@ fn run_novelai_lane_persistent(
                 if try_coordinate_idle(true, heartbeat, coord, release_lock, worker_id) {
                     break;
                 }
+            }
+            Err(UibeniError::Backend { ref code, .. }) if code == "WORKER_LEASE_LOST" => {
+                heartbeat.mark_lease_lost();
+                break;
             }
             Err(_) => {
                 thread::sleep(Duration::from_millis(200));
@@ -679,6 +709,7 @@ fn run_comfyui_lane_persistent(
             &mut store,
             &shared_client,
             heartbeat,
+            worker_id,
             &mut cache,
             &client_id,
             &mut ws,
@@ -704,6 +735,7 @@ fn run_comfyui_lane_persistent(
                     &mut store,
                     &shared_client,
                     heartbeat,
+                    worker_id,
                     &mut cache,
                     &client_id,
                     &mut ws,
@@ -741,6 +773,7 @@ fn run_comfyui_lane_persistent(
                     &mut store,
                     &shared_client,
                     heartbeat,
+                    worker_id,
                     &mut cache,
                     &client_id,
                     &mut ws,
@@ -761,6 +794,7 @@ fn submit_next_comfy_job(
     store: &mut AtelierStore,
     client: &ComfyUiClient,
     heartbeat: &LeaseHeartbeatGuard,
+    worker_id: &str,
     cache: &mut WorkerSessionCache,
     client_id: &str,
     ws: &mut Option<ComfyWsStream>,
@@ -772,15 +806,21 @@ fn submit_next_comfy_job(
         if heartbeat.is_lease_lost() {
             return None;
         }
-        let job = match store.claim_next_queued_job_for_backend("comfyui") {
+        let job = match store.claim_next_queued_job_for_backend_as("comfyui", worker_id) {
             Ok(Some(j)) => j,
-            Ok(None) | Err(_) => return None,
+            Ok(None) => return None,
+            Err(UibeniError::Backend { ref code, .. }) if code == "WORKER_LEASE_LOST" => {
+                heartbeat.mark_lease_lost();
+                return None;
+            }
+            Err(_) => return None,
         };
         stats.processed += 1;
         match prepare_and_submit_comfy_job(
             workspace_dir,
             store,
             client,
+            worker_id,
             &job,
             cache,
             client_id,
@@ -790,6 +830,9 @@ fn submit_next_comfy_job(
             Ok(submitted) => return Some(submitted),
             Err(err) => {
                 record_job_outcome(store, heartbeat, &job, Err(err), stats, live_server);
+                if heartbeat.is_lease_lost() {
+                    return None;
+                }
             }
         }
     }
@@ -830,6 +873,7 @@ fn prepare_and_submit_comfy_job(
     workspace_dir: &Path,
     store: &mut AtelierStore,
     client: &ComfyUiClient,
+    worker_id: &str,
     job: &JobRecord,
     cache: &mut WorkerSessionCache,
     client_id: &str,
@@ -862,6 +906,27 @@ fn prepare_and_submit_comfy_job(
     if !*ws_attempted {
         *ws_attempted = true;
         *ws = client.connect_ws(client_id);
+    }
+
+    if let Some(ref existing_prompt_id) = job.remote_job_id {
+        store.mark_comfy_job_reattached_running_as(&job.id, existing_prompt_id, worker_id)?;
+        let recipe = json!({
+            "backend": "comfyui",
+            "profile": job.profile_path,
+            "workflow": spec.workflow_rel_path,
+            "seed": job.seed,
+            "batch_size": job.batch_size,
+            "stage": job.stage,
+            "parent_candidate_id": job.parent_candidate_id,
+            "params_override": job.params_override,
+            "reattached": true,
+        });
+        return Ok(InFlightComfyJob {
+            job: job.clone(),
+            spec,
+            prompt_id: existing_prompt_id.clone(),
+            recipe,
+        });
     }
 
     let mut workflow = spec.workflow_template.clone();
@@ -921,9 +986,9 @@ fn prepare_and_submit_comfy_job(
         "bindings": Value::Object(resolved_bindings_summary),
     });
 
-    let prompt_id = match client
-        .submit_prompt_with_client_id(&workflow, client_id, || store.mark_job_submitting(&job.id))
-    {
+    let prompt_id = match client.submit_prompt_with_client_id(&workflow, client_id, || {
+        store.mark_job_submitting_as(&job.id, worker_id)
+    }) {
         Ok(id) => id,
         Err(err) => {
             if had_image_upload {
@@ -937,7 +1002,7 @@ fn prepare_and_submit_comfy_job(
         }
     };
 
-    store.mark_job_running(&job.id, Some(&prompt_id))?;
+    store.mark_job_running_as(&job.id, Some(&prompt_id), worker_id)?;
 
     Ok(InFlightComfyJob {
         job: job.clone(),
@@ -1070,6 +1135,7 @@ fn record_job_outcome(
             "completed"
         }
         Err(UibeniError::Backend { code, .. }) if code == "WORKER_LEASE_LOST" => {
+            heartbeat.mark_lease_lost();
             return;
         }
         Err(UibeniError::Backend { code, .. }) if code == "ANCHOR_NOT_READY" => {
@@ -1094,7 +1160,10 @@ fn record_job_outcome(
                 let _ = store.mark_job_uncertain(&job.id, &code, &message, None);
                 stats.uncertain += 1;
                 "uncertain"
-            } else if code == "COMFYUI_CANCELLED" || code == "NOVELAI_CANCELLED" {
+            } else if matches!(current_status, Some(JobStatus::Cancelling))
+                || code == "COMFYUI_CANCELLED"
+                || code == "NOVELAI_CANCELLED"
+            {
                 let _ = store.mark_job_cancelled(&job.id);
                 "cancelled"
             } else if matches!(
@@ -1108,7 +1177,11 @@ fn record_job_outcome(
             }
         }
         Err(err) => {
-            if matches!(
+            let current_status = store.get_job(&job.id).ok().flatten().map(|j| j.status);
+            if matches!(current_status, Some(JobStatus::Cancelling)) {
+                let _ = store.mark_job_cancelled(&job.id);
+                "cancelled"
+            } else if matches!(
                 store.fail_active_job(&job.id, "JOB_EXECUTION_ERROR", &err.to_string(), None),
                 Ok(true)
             ) {
@@ -1131,7 +1204,14 @@ fn record_job_outcome(
                 "updated_at": now_epoch_ms(),
             }),
         );
-        srv.publish_event("clear_progress", &json!({ "job_id": job.id }));
+        srv.publish_event(
+            "clear_progress",
+            &json!({
+                "job_id": job.id,
+                "slot_id": job.slot_id,
+                "backend": job.backend,
+            }),
+        );
     }
 }
 
@@ -1142,6 +1222,7 @@ fn execute_novelai_job_dispatch(
     runtime: &RuntimeConfig,
     options: &WorkerOptions,
     heartbeat: &LeaseHeartbeatGuard,
+    worker_id: &str,
     job: &JobRecord,
     last_nai_finished: &mut Option<Instant>,
     cache: &mut WorkerSessionCache,
@@ -1171,6 +1252,7 @@ fn execute_novelai_job_dispatch(
         runtime,
         options,
         heartbeat,
+        worker_id,
         job,
         &slot,
         &nai_profile,
@@ -1187,6 +1269,7 @@ fn execute_novelai_job(
     runtime: &RuntimeConfig,
     options: &WorkerOptions,
     heartbeat: &LeaseHeartbeatGuard,
+    worker_id: &str,
     job: &JobRecord,
     slot: &ResolvedSlot,
     profile: &crate::profile::NovelAiProfile,
@@ -1266,7 +1349,7 @@ fn execute_novelai_job(
     let mut busy_attempt = 0usize;
     let output = loop {
         let res = client.generate_image_with_timeout(&payload, spec.timeout_ms, || {
-            store.mark_novelai_job_sending(&job.id)
+            store.mark_novelai_job_sending_as(&job.id, worker_id)
         });
         *last_nai_finished = Some(Instant::now());
         match res {
@@ -1276,7 +1359,7 @@ fn execute_novelai_job(
                 uncertain: false,
                 ..
             }) if code == "NOVELAI_BUSY" && busy_attempt < MAX_BUSY_RETRIES => {
-                if !store.requeue_running_job_for_retry(&job.id)? {
+                if !store.requeue_running_job_for_retry_as(&job.id, worker_id)? {
                     return Err(UibeniError::Backend {
                         backend: "novelai",
                         code: "NOVELAI_CANCELLED".to_string(),
@@ -1636,5 +1719,55 @@ mod tests {
             let s = random_seed_u64();
             assert!(s <= 0x7FFF_FFFF);
         }
+    }
+
+    #[test]
+    fn resolve_uibeni_cli_bin_never_falls_back_to_studio_exe() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin_name = if cfg!(windows) {
+            "uibeni.exe"
+        } else {
+            "uibeni"
+        };
+        let studio_dir = dir.path().join("studio_only");
+        fs::create_dir_all(&studio_dir).unwrap();
+        let studio_exe = studio_dir.join(if cfg!(windows) {
+            "uibeni-studio.exe"
+        } else {
+            "uibeni-studio"
+        });
+        fs::write(&studio_exe, b"gui").unwrap();
+
+        // Missing sibling & empty PATH must return NotFound rather than re-spawning studio GUI.
+        let err = resolve_uibeni_cli_bin_from(None, &studio_exe, Some(std::ffi::OsStr::new("")))
+            .unwrap_err();
+        assert!(matches!(err, UibeniError::NotFound(_)), "err={err:?}");
+
+        // PATH resolution succeeds when CLI binary is on PATH.
+        let path_dir = dir.path().join("path_bin");
+        fs::create_dir_all(&path_dir).unwrap();
+        let path_cli = path_dir.join(bin_name);
+        fs::write(&path_cli, b"cli").unwrap();
+        let found_path =
+            resolve_uibeni_cli_bin_from(None, &studio_exe, Some(path_dir.as_os_str())).unwrap();
+        assert_eq!(found_path, path_cli);
+
+        // Sibling binary takes precedence over PATH.
+        let sibling_cli = studio_dir.join(bin_name);
+        fs::write(&sibling_cli, b"cli-sibling").unwrap();
+        let found_sibling =
+            resolve_uibeni_cli_bin_from(None, &studio_exe, Some(path_dir.as_os_str())).unwrap();
+        assert_eq!(found_sibling, sibling_cli);
+
+        // Explicit UIBENI_CLI_BIN takes precedence over everything.
+        let custom_cli = dir.path().join("custom_uibeni.exe");
+        fs::write(&custom_cli, b"cli-custom").unwrap();
+        let found_custom = resolve_uibeni_cli_bin_from(
+            Some(custom_cli.to_str().unwrap()),
+            &studio_exe,
+            Some(path_dir.as_os_str()),
+        )
+        .unwrap();
+        assert_eq!(found_custom, custom_cli);
     }
 }

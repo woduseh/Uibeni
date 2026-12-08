@@ -118,18 +118,26 @@ pub fn handle_batch(
         }
         "cancel" => {
             let mut store = AtelierStore::open(ws)?;
-            let (cancelled_pending, running_jobs) = store.cancel_pending_and_list_running(
-                req.batch_id.as_deref(),
-                req.slot_ids.as_deref(),
-            )?;
+            let (cancelled_pending, running_jobs, pending_remote_prompts) = store
+                .cancel_pending_and_list_running(req.batch_id.as_deref(), req.slot_ids.as_deref())?;
             let mut remote_cancelled = 0usize;
-            if !running_jobs.is_empty() {
+            let mut draining_running = 0usize;
+            if !running_jobs.is_empty() || !pending_remote_prompts.is_empty() {
                 let comfy = ComfyUiClient::new(
                     runtime.comfyui_url.clone(),
                     runtime.comfyui_auth_header.clone(),
                     5_000,
                 );
+                for pid in pending_remote_prompts {
+                    let _ = comfy.cancel_prompt(&pid);
+                }
                 for job in running_jobs {
+                    if job.backend == "novelai" {
+                        if store.mark_job_cancelling(&job.id)? {
+                            draining_running += 1;
+                        }
+                        continue;
+                    }
                     if job.backend == "comfyui" {
                         if let Some(ref pid) = job.remote_job_id {
                             let _ = comfy.cancel_prompt(pid);
@@ -143,10 +151,11 @@ pub fn handle_batch(
             Ok(json!({
                 "cancelled_pending": cancelled_pending,
                 "cancelled_running": remote_cancelled,
+                "draining_running": draining_running,
                 "counts": store.queue_counts(req.batch_id.as_deref())?,
             }))
         }
-        "recover" => batch_recover(ws, req, runtime),
+        "recover" => batch_recover(ws, req, runtime, launcher),
         other => Err(UibeniError::Manifest(format!(
             "unsupported uibeni_batch action '{other}' (expected enqueue|refine|status|pause|resume|cancel|recover)"
         ))),
@@ -612,7 +621,12 @@ fn batch_refine(
     )
 }
 
-fn batch_recover(ws: &Path, req: &BatchRequest, runtime: &RuntimeConfig) -> Result<Value> {
+fn batch_recover(
+    ws: &Path,
+    req: &BatchRequest,
+    runtime: &RuntimeConfig,
+    launcher: &WorkerLauncher,
+) -> Result<Value> {
     let mut store = AtelierStore::open(ws)?;
     let uncertain_jobs = store.list_jobs(req.batch_id.as_deref(), Some(JobStatus::Uncertain))?;
     let slot_filter: Option<BTreeSet<&str>> = req
@@ -672,7 +686,7 @@ fn batch_recover(ws: &Path, req: &BatchRequest, runtime: &RuntimeConfig) -> Resu
                     }
                     Ok(ComfyHistoryPoll::Pending) => {
                         if comfy.is_prompt_in_queue(prompt_id).unwrap_or(false) {
-                            store.mark_job_running(&job.id, Some(prompt_id))?;
+                            store.requeue_comfy_job_for_reattach(&job.id, prompt_id)?;
                             still_running.push(job.id.clone());
                         } else {
                             store.fail_job(
@@ -715,11 +729,22 @@ fn batch_recover(ws: &Path, req: &BatchRequest, runtime: &RuntimeConfig) -> Resu
         }
     }
 
+    let paused = store.is_paused()?;
+    drop(store);
+
+    let worker_started = if !still_running.is_empty() && !paused {
+        launch_worker(ws, runtime, launcher)?
+    } else {
+        false
+    };
+
+    let store = AtelierStore::open(ws)?;
     Ok(json!({
         "recovered_completed": recovered_completed,
         "still_running": still_running,
         "marked_failed": marked_failed,
         "unrecoverable": unrecoverable,
+        "worker_started": worker_started,
         "counts": store.queue_counts(req.batch_id.as_deref())?,
     }))
 }

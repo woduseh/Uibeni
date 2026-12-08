@@ -6,6 +6,7 @@ use crate::{
     live_stream::LivePreviewEvent,
     manifest::{SelectionState, SlotRole},
     planner::PreflightIssue,
+    profile::PromptLintWarning,
     service::{GcReport, StudioCandidateView, StudioQueueSummary, StudioSlotView, StudioSnapshot},
     store::{CropRect, JobParamsOverride, JobRecord, JobStatus, QueueCounts, WorkerLeaseInfo},
     worker::LiveProgressInfo,
@@ -39,6 +40,7 @@ fn render_generated_ts() -> String {
         ExportReport::decl(&cfg),
         GcReport::decl(&cfg),
         PreflightIssue::decl(&cfg),
+        PromptLintWarning::decl(&cfg),
     ];
 
     let mut out = String::from(

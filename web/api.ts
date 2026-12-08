@@ -2,6 +2,7 @@ import { convertFileSrc, invoke } from '@tauri-apps/api/core';
 import { type UnlistenFn, listen } from '@tauri-apps/api/event';
 import type {
   CropRect,
+  ExplainPlanReport,
   ExportReport,
   GcReport,
   LivePreviewEvent,
@@ -57,15 +58,20 @@ export async function subscribeAtelierChanges(
 }
 
 export async function subscribeAtelierProgress(
-  onProgress: (payload: { workspaceDir: string; progress: LiveProgressInfo | null }) => void,
+  onProgress: (payload: {
+    workspaceDir: string;
+    progress: LiveProgressInfo | null;
+    slotId?: string | null;
+  }) => void,
 ): Promise<UnlistenFn | null> {
   if (!isTauriRuntime()) return null;
-  return listen<{ workspaceDir: string; progress: LiveProgressInfo | null }>(
-    'atelier:progress',
-    (event) => {
-      onProgress(event.payload);
-    },
-  );
+  return listen<{
+    workspaceDir: string;
+    progress: LiveProgressInfo | null;
+    slotId?: string | null;
+  }>('atelier:progress', (event) => {
+    onProgress(event.payload);
+  });
 }
 
 export async function subscribeAtelierPreview(
@@ -107,10 +113,25 @@ export async function loadStudioSnapshot(workspaceDir: string): Promise<StudioSn
   return rpc<StudioSnapshot>('load_studio_snapshot', { workspace_dir: workspaceDir });
 }
 
-export async function loadPlanPreflight(workspaceDir: string): Promise<PreflightSummary> {
+export async function loadPlanPreflight(
+  workspaceDir: string,
+  refreshCache = true,
+): Promise<PreflightSummary> {
   return rpc<PreflightSummary>('load_plan', {
     workspace_dir: workspaceDir,
     preflight: true,
+    refresh_cache: refreshCache,
+  });
+}
+
+export async function explainSlotPlan(
+  workspaceDir: string,
+  slotId: string,
+): Promise<ExplainPlanReport> {
+  return rpc<ExplainPlanReport>('explain_plan', {
+    workspace_dir: workspaceDir,
+    slot_ids: [slotId],
+    lint_tags: true,
   });
 }
 
@@ -199,9 +220,8 @@ export async function rejectCandidate(
   slotId: string,
   candidateId: string,
 ): Promise<void> {
-  await rpc('review', {
+  await rpc('reject_candidate', {
     workspace_dir: workspaceDir,
-    action: 'reject',
     slot_id: slotId,
     candidate_id: candidateId,
   });

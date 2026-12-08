@@ -1,7 +1,8 @@
-import { Anchor, Lock, Sparkles, Square } from 'lucide-react';
+import { Anchor, Check, Lock, Sparkles, Square } from 'lucide-react';
 import { useEffect, useMemo, useRef } from 'react';
 import { resolveImageSrc, resolveThumbSrc } from '../api';
 import { type MatrixLayout, buildMatrixLayout, slotSelectionCandidateId } from '../boardLogic';
+import { computeCroppedAspectRatio } from '../cropMath';
 import type {
   LivePreviewEvent,
   LiveProgressInfo,
@@ -16,24 +17,28 @@ interface SlotBoardProps {
   slots: StudioSlotView[];
   allSlots: StudioSlotView[];
   axes: Record<string, string[]>;
+  matrixLayout?: MatrixLayout | null;
   viewMode: BoardViewMode;
   density: MatrixDensity;
   rowAxis: string;
   colAxis: string;
   focusedSlotId: string | null;
+  selectedSlotIds?: ReadonlySet<string>;
   previewCandidateBySlot: Record<string, string>;
   livePreviewBySlot: Record<string, LivePreviewEvent>;
-  liveProgress: LiveProgressInfo | null;
+  liveProgressBySlot: Record<string, LiveProgressInfo>;
   onChangeRowAxis: (axis: string) => void;
   onChangeColAxis: (axis: string) => void;
   onPreviewCandidate: (slotId: string, candidateId: string) => void;
   onFocusSlot: (slotId: string) => void;
+  onToggleSelectSlot?: (slotId: string, opts: { shift: boolean }) => void;
   onOpenSlot: (slot: StudioSlotView) => void;
   onCancelSlotJob?: (slotId: string) => void;
 }
 
 export function slotStatusText(slot: StudioSlotView): string {
   if (slot.has_uncertain_job) return '확인 필요';
+  if (slot.active_job_status === 'cancelling') return '결과 보존 중';
   if (slot.active_job_status === 'running' || slot.active_job_status === 'submitting') {
     return '생성 중';
   }
@@ -73,12 +78,16 @@ function candidateCueLabel(
 interface SlotCardProps {
   slot: StudioSlotView;
   compact?: boolean;
+  compactTitle?: string;
   isFocused: boolean;
+  isSelected?: boolean;
+  hasAnySelection?: boolean;
   previewCandidateId?: string;
   livePreview?: LivePreviewEvent;
   slotProgress?: LiveProgressInfo | null;
   onPreviewCandidate: (slotId: string, candidateId: string) => void;
   onFocusSlot: (slotId: string) => void;
+  onToggleSelectSlot?: (slotId: string, opts: { shift: boolean }) => void;
   onOpenSlot: (slot: StudioSlotView) => void;
   onCancelSlotJob?: (slotId: string) => void;
 }
@@ -86,12 +95,16 @@ interface SlotCardProps {
 function SlotCard({
   slot,
   compact = false,
+  compactTitle,
   isFocused,
+  isSelected = false,
+  hasAnySelection = false,
   previewCandidateId,
   livePreview,
   slotProgress,
   onPreviewCandidate,
   onFocusSlot,
+  onToggleSelectSlot,
   onOpenSlot,
   onCancelSlotJob,
 }: SlotCardProps) {
@@ -105,8 +118,9 @@ function SlotCard({
   const selectedId = slotSelectionCandidateId(slot);
   const shownId = previewCandidateId ?? selectedId;
   const previewCand = slot.candidates.find((c) => c.id === shownId) ?? slot.candidates[0] ?? null;
+  const isCancelling = slot.active_job_status === 'cancelling';
   const isGenerating =
-    slot.active_job_status === 'running' || slot.active_job_status === 'submitting';
+    slot.active_job_status === 'running' || slot.active_job_status === 'submitting' || isCancelling;
   const liveSrc =
     isGenerating && livePreview ? `data:${livePreview.mime};base64,${livePreview.data_b64}` : null;
   const previewSrc = liveSrc ?? resolveThumbSrc(previewCand);
@@ -118,29 +132,55 @@ function SlotCard({
   const stepMax = livePreview?.max_steps ?? slotProgress?.max_steps ?? 0;
   const stepPct = stepMax > 0 ? Math.min(100, Math.round((stepCurrent / stepMax) * 100)) : 0;
 
-  const cropStyle =
+  const cropPreview =
     !liveSrc && slot.crop && previewSrc
       ? {
-          width: `${(1 / slot.crop.w) * 100}%`,
-          height: `${(1 / slot.crop.h) * 100}%`,
-          left: `${-(slot.crop.x / slot.crop.w) * 100}%`,
-          top: `${-(slot.crop.y / slot.crop.h) * 100}%`,
+          aspectRatio: computeCroppedAspectRatio(
+            slot.crop,
+            previewCand?.width ?? 4,
+            previewCand?.height ?? 5,
+          ),
+          imgStyle: {
+            width: `${(1 / slot.crop.w) * 100}%`,
+            height: `${(1 / slot.crop.h) * 100}%`,
+            left: `${-(slot.crop.x / slot.crop.w) * 100}%`,
+            top: `${-(slot.crop.y / slot.crop.h) * 100}%`,
+          },
         }
       : undefined;
+
+  const displayTitle = compact ? (compactTitle ?? slot.id) : slot.id;
 
   return (
     <article
       ref={cardRef}
       data-slot-id={slot.id}
-      className={`slot-tile ${rail}${isFocused ? ' is-focused' : ''}${compact ? ' is-compact' : ''}`}
+      className={`slot-tile ${rail}${isFocused ? ' is-focused' : ''}${isSelected ? ' is-selected' : ''}${compact ? ' is-compact' : ''}`}
       onMouseDown={() => onFocusSlot(slot.id)}
-      onClick={() => onOpenSlot(slot)}
+      onClick={(event) => {
+        if (onToggleSelectSlot && (event.ctrlKey || event.metaKey || event.shiftKey)) {
+          event.preventDefault();
+          onToggleSelectSlot(slot.id, { shift: event.shiftKey });
+          return;
+        }
+        onOpenSlot(slot);
+      }}
     >
       <div className="tile-stage">
         {previewSrc ? (
-          cropStyle ? (
-            <div className="tile-crop-preview">
-              <img src={previewSrc} alt={slot.id} loading="lazy" style={cropStyle} />
+          cropPreview ? (
+            <div className="tile-crop-letterbox">
+              <div
+                className="tile-crop-preview"
+                data-crop-aspect={cropPreview.aspectRatio.toFixed(4)}
+                style={{
+                  aspectRatio: String(cropPreview.aspectRatio),
+                  width: cropPreview.aspectRatio >= 0.8 ? '100%' : 'auto',
+                  height: cropPreview.aspectRatio >= 0.8 ? 'auto' : '100%',
+                }}
+              >
+                <img src={previewSrc} alt={slot.id} loading="lazy" style={cropPreview.imgStyle} />
+              </div>
             </div>
           ) : (
             <img src={previewSrc} alt={slot.id} loading="lazy" className="tile-image" />
@@ -151,15 +191,38 @@ function SlotCard({
           </div>
         )}
 
+        {onToggleSelectSlot ? (
+          <button
+            type="button"
+            className={`tile-select-check${isSelected ? ' is-checked' : ''}${hasAnySelection ? ' is-visible' : ''}`}
+            aria-label={isSelected ? `${slot.id} 선택 해제` : `${slot.id} 다중 선택`}
+            aria-pressed={isSelected}
+            title="클릭하여 다중 선택 (Ctrl/Shift+클릭 지원)"
+            onClick={(event) => {
+              event.stopPropagation();
+              onFocusSlot(slot.id);
+              onToggleSelectSlot(slot.id, { shift: event.shiftKey });
+            }}
+          >
+            {isSelected ? <Check size={12} /> : null}
+          </button>
+        ) : null}
+
         {isGenerating ? (
           <div className="tile-live-bar" onClick={(event) => event.stopPropagation()}>
             <div className="tile-live-meta num">
-              <span>{stepMax > 0 ? `LIVE ${stepCurrent}/${stepMax}` : '생성 중'}</span>
-              {onCancelSlotJob ? (
+              <span>
+                {isCancelling
+                  ? '결과 보존 중'
+                  : stepMax > 0
+                    ? `LIVE ${stepCurrent}/${stepMax}`
+                    : '생성 중'}
+              </span>
+              {onCancelSlotJob && !isCancelling ? (
                 <button
                   type="button"
                   className="tile-cut-btn"
-                  title="이 슬롯 생성을 초반 중단합니다"
+                  title="이 슬롯 생성을 중단합니다 (전송 완료된 NovelAI 결과는 후보로 보존)"
                   onClick={() => onCancelSlotJob(slot.id)}
                 >
                   <Square size={10} />
@@ -201,9 +264,20 @@ function SlotCard({
       <div className="tile-info">
         <div className="tile-title-row">
           <h3 className="tile-id" title={slot.id}>
-            {compact && slot.axis_values
-              ? (Object.values(slot.axis_values).slice(-1)[0] ?? slot.id)
-              : slot.id}
+            <button
+              type="button"
+              className="tile-title-btn"
+              onFocus={() => onFocusSlot(slot.id)}
+              onClick={(event) => {
+                if (onToggleSelectSlot && (event.ctrlKey || event.metaKey || event.shiftKey)) {
+                  return;
+                }
+                event.stopPropagation();
+                onOpenSlot(slot);
+              }}
+            >
+              {displayTitle}
+            </button>
           </h3>
           <span className="tile-count num">{slot.candidates.length}</span>
         </div>
@@ -246,26 +320,42 @@ export function SlotBoard({
   slots,
   allSlots,
   axes,
+  matrixLayout: precomputedMatrixLayout,
   viewMode,
   density,
   rowAxis,
   colAxis,
   focusedSlotId,
+  selectedSlotIds,
   previewCandidateBySlot,
   livePreviewBySlot,
-  liveProgress,
+  liveProgressBySlot,
   onChangeRowAxis,
   onChangeColAxis,
   onPreviewCandidate,
   onFocusSlot,
+  onToggleSelectSlot,
   onOpenSlot,
   onCancelSlotJob,
 }: SlotBoardProps) {
   const axisNames = useMemo(() => Object.keys(axes), [axes]);
-  const matrixLayout: MatrixLayout | null = useMemo(() => {
+  const computedMatrixLayout: MatrixLayout | null = useMemo(() => {
+    if (precomputedMatrixLayout !== undefined) return precomputedMatrixLayout;
     if (viewMode !== 'matrix' || axisNames.length < 2) return null;
     return buildMatrixLayout(slots, allSlots, axes, rowAxis, colAxis);
-  }, [viewMode, axisNames.length, slots, allSlots, axes, rowAxis, colAxis]);
+  }, [
+    precomputedMatrixLayout,
+    viewMode,
+    axisNames.length,
+    slots,
+    allSlots,
+    axes,
+    rowAxis,
+    colAxis,
+  ]);
+
+  const matrixLayout = computedMatrixLayout;
+  const hasAnySelection = (selectedSlotIds?.size ?? 0) > 0;
 
   if (!matrixLayout) {
     return (
@@ -275,11 +365,14 @@ export function SlotBoard({
             key={slot.id}
             slot={slot}
             isFocused={focusedSlotId === slot.id}
+            isSelected={selectedSlotIds?.has(slot.id) ?? false}
+            hasAnySelection={hasAnySelection}
             previewCandidateId={previewCandidateBySlot[slot.id]}
             livePreview={livePreviewBySlot[slot.id]}
-            slotProgress={liveProgress?.slot_id === slot.id ? liveProgress : null}
+            slotProgress={liveProgressBySlot[slot.id] ?? null}
             onPreviewCandidate={onPreviewCandidate}
             onFocusSlot={onFocusSlot}
+            onToggleSelectSlot={onToggleSelectSlot}
             onOpenSlot={onOpenSlot}
             onCancelSlotJob={onCancelSlotJob}
           />
@@ -395,21 +488,34 @@ export function SlotBoard({
                       {cellSlots.length === 0 ? (
                         <div className="matrix-cell-empty" aria-hidden="true" />
                       ) : (
-                        cellSlots.map((slot) => (
-                          <SlotCard
-                            key={slot.id}
-                            slot={slot}
-                            compact
-                            isFocused={focusedSlotId === slot.id}
-                            previewCandidateId={previewCandidateBySlot[slot.id]}
-                            livePreview={livePreviewBySlot[slot.id]}
-                            slotProgress={liveProgress?.slot_id === slot.id ? liveProgress : null}
-                            onPreviewCandidate={onPreviewCandidate}
-                            onFocusSlot={onFocusSlot}
-                            onOpenSlot={onOpenSlot}
-                            onCancelSlotJob={onCancelSlotJob}
-                          />
-                        ))
+                        cellSlots.map((slot) => {
+                          const extraAxes = Object.entries(slot.axis_values ?? {})
+                            .filter(([k]) => k !== rowAxis && k !== colAxis)
+                            .map(([, v]) => v);
+                          const cellTitle =
+                            extraAxes.length > 0
+                              ? `${slot.axis_values?.[colAxis] ?? colVal} · ${extraAxes.join(' / ')}`
+                              : (slot.axis_values?.[colAxis] ?? colVal);
+                          return (
+                            <SlotCard
+                              key={slot.id}
+                              slot={slot}
+                              compact
+                              compactTitle={cellTitle}
+                              isFocused={focusedSlotId === slot.id}
+                              isSelected={selectedSlotIds?.has(slot.id) ?? false}
+                              hasAnySelection={hasAnySelection}
+                              previewCandidateId={previewCandidateBySlot[slot.id]}
+                              livePreview={livePreviewBySlot[slot.id]}
+                              slotProgress={liveProgressBySlot[slot.id] ?? null}
+                              onPreviewCandidate={onPreviewCandidate}
+                              onFocusSlot={onFocusSlot}
+                              onToggleSelectSlot={onToggleSelectSlot}
+                              onOpenSlot={onOpenSlot}
+                              onCancelSlotJob={onCancelSlotJob}
+                            />
+                          );
+                        })
                       )}
                     </div>
                   );
@@ -429,11 +535,14 @@ export function SlotBoard({
                 key={slot.id}
                 slot={slot}
                 isFocused={focusedSlotId === slot.id}
+                isSelected={selectedSlotIds?.has(slot.id) ?? false}
+                hasAnySelection={hasAnySelection}
                 previewCandidateId={previewCandidateBySlot[slot.id]}
                 livePreview={livePreviewBySlot[slot.id]}
-                slotProgress={liveProgress?.slot_id === slot.id ? liveProgress : null}
+                slotProgress={liveProgressBySlot[slot.id] ?? null}
                 onPreviewCandidate={onPreviewCandidate}
                 onFocusSlot={onFocusSlot}
+                onToggleSelectSlot={onToggleSelectSlot}
                 onOpenSlot={onOpenSlot}
                 onCancelSlotJob={onCancelSlotJob}
               />

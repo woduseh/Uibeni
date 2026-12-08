@@ -49,8 +49,17 @@ export function applyWidthWithRatio(
 ): CropRect {
   const centerX = rect.x + rect.w / 2;
   const centerY = rect.y + rect.h / 2;
-  const w = Math.min(1, Math.max(0.15, nextW));
-  const h = lockedNormRatio ? Math.min(1, Math.max(0.15, w / lockedNormRatio)) : rect.h;
+  let w: number;
+  let h: number;
+  if (lockedNormRatio) {
+    const minW = Math.min(1, Math.max(0.15, 0.15 * lockedNormRatio));
+    const maxW = Math.max(minW, Math.min(1, lockedNormRatio));
+    w = Math.min(maxW, Math.max(minW, nextW));
+    h = Math.min(1, Math.max(0.15, w / lockedNormRatio));
+  } else {
+    w = Math.min(1, Math.max(0.15, nextW));
+    h = rect.h;
+  }
   return clampCrop({
     x: centerX - w / 2,
     y: centerY - h / 2,
@@ -66,14 +75,46 @@ export function applyHeightWithRatio(
 ): CropRect {
   const centerX = rect.x + rect.w / 2;
   const centerY = rect.y + rect.h / 2;
-  const h = Math.min(1, Math.max(0.15, nextH));
-  const w = lockedNormRatio ? Math.min(1, Math.max(0.15, h * lockedNormRatio)) : rect.w;
+  let w: number;
+  let h: number;
+  if (lockedNormRatio) {
+    const minH = Math.min(1, Math.max(0.15, 0.15 / lockedNormRatio));
+    const maxH = Math.max(minH, Math.min(1, 1 / lockedNormRatio));
+    h = Math.min(maxH, Math.max(minH, nextH));
+    w = Math.min(1, Math.max(0.15, h * lockedNormRatio));
+  } else {
+    h = Math.min(1, Math.max(0.15, nextH));
+    w = rect.w;
+  }
   return clampCrop({
     x: centerX - w / 2,
     y: centerY - h / 2,
     w,
     h,
   });
+}
+
+export function cropRectsEqual(a: CropRect | null, b: CropRect | null): boolean {
+  if (a === b) return true;
+  if (!a || !b) return false;
+  const eps = 1e-6;
+  return (
+    Math.abs(a.x - b.x) < eps &&
+    Math.abs(a.y - b.y) < eps &&
+    Math.abs(a.w - b.w) < eps &&
+    Math.abs(a.h - b.h) < eps
+  );
+}
+
+export function computeCroppedAspectRatio(
+  crop: CropRect,
+  imageWidth: number,
+  imageHeight: number,
+): number {
+  const imgRatio = imageWidth > 0 && imageHeight > 0 ? imageWidth / imageHeight : 0.8;
+  const safeW = Math.max(0.01, crop.w);
+  const safeH = Math.max(0.01, crop.h);
+  return (safeW / safeH) * imgRatio;
 }
 
 export function isFullFrameCrop(rect: CropRect): boolean {

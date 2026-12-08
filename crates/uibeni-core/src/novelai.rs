@@ -916,14 +916,26 @@ pub fn unpack_novelai_image_response(bytes: &[u8]) -> Result<NovelAiImageOutput>
     names.sort();
 
     for name in names {
-        let mut entry = archive.by_name(&name).map_err(|err| UibeniError::Backend {
+        let entry = archive.by_name(&name).map_err(|err| UibeniError::Backend {
             backend: "novelai",
             code: "NOVELAI_RESPONSE_INVALID".to_string(),
             message: err.to_string(),
             uncertain: false,
         })?;
         let mut image_bytes = Vec::new();
-        entry.read_to_end(&mut image_bytes)?;
+        entry
+            .take(MAX_RESPONSE_BYTES + 1)
+            .read_to_end(&mut image_bytes)?;
+        if image_bytes.len() as u64 > MAX_RESPONSE_BYTES {
+            return Err(UibeniError::Backend {
+                backend: "novelai",
+                code: "NOVELAI_RESPONSE_INVALID".to_string(),
+                message: format!(
+                    "decompressed ZIP entry '{name}' exceeds {MAX_RESPONSE_BYTES} byte safety limit"
+                ),
+                uncertain: false,
+            });
+        }
         if let Some(ext) = detect_image_ext(&image_bytes) {
             if let Ok(img) = image::load_from_memory(&image_bytes) {
                 let (width, height) = img.dimensions();

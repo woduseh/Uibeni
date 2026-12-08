@@ -1,4 +1,5 @@
 import {
+  AlertTriangle,
   ChevronLeft,
   ChevronRight,
   Columns2,
@@ -23,6 +24,7 @@ import { resolveImageSrc, resolveThumbSrc } from '../api';
 import { computeRecipeDiff } from '../boardLogic';
 import type {
   CropRect,
+  ExplainedSlotSpec,
   JobParamsOverride,
   LivePreviewEvent,
   LiveProgressInfo,
@@ -36,6 +38,7 @@ import { ToastStack } from './ToastStack';
 
 export type LightboxMode = 'compare' | 'grid' | 'wipe' | 'onion' | 'crop';
 type CanvasBackdrop = 'dark' | 'neutral' | 'checker';
+type InspectorTab = 'recipe' | 'prompt';
 
 interface LightboxModalProps {
   slot: StudioSlotView;
@@ -57,6 +60,7 @@ interface LightboxModalProps {
   onReject: (candidateId: string) => void;
   onUnreject: (candidateId: string) => Promise<void>;
   onListRejected: () => Promise<StudioCandidateView[]>;
+  onExplainSlot?: (slotId: string) => Promise<ExplainedSlotSpec | null>;
   onCancelSlotJob?: () => void;
   onSaveCrop: (crop: CropRect | null) => Promise<void>;
   onSaveCropBatch: (crop: CropRect | null) => Promise<void>;
@@ -95,6 +99,7 @@ export function LightboxModal({
   onReject,
   onUnreject,
   onListRejected,
+  onExplainSlot,
   onCancelSlotJob,
   onSaveCrop,
   onSaveCropBatch,
@@ -113,8 +118,12 @@ export function LightboxModal({
   const [onionOpacity, setOnionOpacity] = useState(55);
 
   const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('recipe');
   const [diffCandidateId, setDiffCandidateId] = useState<string>('');
   const [onlyDiffs, setOnlyDiffs] = useState(false);
+  const [explainedSlot, setExplainedSlot] = useState<ExplainedSlotSpec | null>(null);
+  const [loadingExplain, setLoadingExplain] = useState(false);
+  const [explainError, setExplainError] = useState<string | null>(null);
 
   const [lockSeed, setLockSeed] = useState(true);
   const [overridePrimary, setOverridePrimary] = useState('');
@@ -123,6 +132,8 @@ export function LightboxModal({
   const [rejectedOpen, setRejectedOpen] = useState(false);
   const [rejectedItems, setRejectedItems] = useState<StudioCandidateView[]>([]);
   const [loadingRejected, setLoadingRejected] = useState(false);
+
+  const prevSlotIdRef = useRef<string>(slot.id);
 
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const lightboxBodyRef = useRef<HTMLDivElement | null>(null);
@@ -184,18 +195,69 @@ export function LightboxModal({
     };
   }, []);
 
+  useEffect(() => {
+    if (prevSlotIdRef.current === slot.id) return;
+    prevSlotIdRef.current = slot.id;
+    setZoom(1);
+    setPan({ x: 0, y: 0 });
+    setFlickerRef(false);
+    setDiffCandidateId('');
+    setOverridePrimary('');
+    setOverrideSecondary('');
+    setRejectedOpen(false);
+    setRejectedItems([]);
+    setExplainedSlot(null);
+    setExplainError(null);
+    setMode((prev) => {
+      if (
+        (prev === 'wipe' || prev === 'onion') &&
+        (!slot.ref_image_path || slot.candidates.length === 0)
+      ) {
+        return 'compare';
+      }
+      if ((prev === 'grid' || prev === 'crop') && slot.candidates.length === 0) {
+        return 'compare';
+      }
+      return prev;
+    });
+  }, [slot.id, slot.ref_image_path, slot.candidates.length]);
+
+  useEffect(() => {
+    if (!inspectorOpen || inspectorTab !== 'prompt' || !onExplainSlot) return;
+    let alive = true;
+    setLoadingExplain(true);
+    setExplainError(null);
+    void onExplainSlot(slot.id)
+      .then((spec) => {
+        if (alive) setExplainedSlot(spec);
+      })
+      .catch((err) => {
+        if (alive) setExplainError(String(err));
+      })
+      .finally(() => {
+        if (alive) setLoadingExplain(false);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [inspectorOpen, inspectorTab, slot.id, onExplainSlot]);
+
   const activeCandidate: StudioCandidateView | null =
     slot.candidates.find((c) => c.id === activeCandidateId) ?? slot.candidates[0] ?? null;
   const activeSrc = activeCandidate ? resolveImageSrc(activeCandidate.abs_path) : null;
   const refSrc = resolveImageSrc(slot.ref_image_path);
+  const isCancelling = slot.active_job_status === 'cancelling';
   const isGenerating =
-    slot.active_job_status === 'running' || slot.active_job_status === 'submitting';
+    slot.active_job_status === 'running' || slot.active_job_status === 'submitting' || isCancelling;
   const livePreviewSrc =
     isGenerating && livePreview ? `data:${livePreview.mime};base64,${livePreview.data_b64}` : null;
 
   const isLocked = slot.selection.state === 'locked';
   const lockedId = slot.selection.state === 'locked' ? slot.selection.candidate_id : null;
   const stagedId = slot.selection.state === 'staged' ? slot.selection.candidate_id : null;
+  const isActiveCandLocked = Boolean(
+    activeCandidate && isLocked && lockedId === activeCandidate.id,
+  );
 
   const otherCandidates = useMemo(
     () => slot.candidates.filter((c) => c.id !== activeCandidate?.id),
@@ -234,6 +296,7 @@ export function LightboxModal({
   useEffect(() => {
     function onKeyDown(event: KeyboardEvent) {
       if (event.metaKey || event.ctrlKey || event.altKey) return;
+      if (mode === 'crop') return;
       const target = event.target as HTMLElement | null;
       if (
         target &&
@@ -286,11 +349,17 @@ export function LightboxModal({
       }
     }
 
+    function onWindowBlur() {
+      setFlickerRef(false);
+    }
+
     window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
+    window.addEventListener('blur', onWindowBlur);
     return () => {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
+      window.removeEventListener('blur', onWindowBlur);
     };
   }, [mode, slot.ref_image_path, slot.candidates.length]);
 
@@ -332,8 +401,23 @@ export function LightboxModal({
 
   function endPan(event: React.PointerEvent<HTMLDivElement>) {
     if (panDragRef.current) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
+      if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
       panDragRef.current = null;
+    }
+  }
+
+  function endWipeOrPan(event: React.PointerEvent<HTMLDivElement>) {
+    if (panDragRef.current) {
+      endPan(event);
+      return;
+    }
+    if (wipeDraggingRef.current) {
+      if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
+      wipeDraggingRef.current = false;
     }
   }
 
@@ -544,10 +628,11 @@ export function LightboxModal({
         {isGenerating ? (
           <div className="lightbox-live-banner">
             <span className="num">
-              실시간 생성 중{stepMax > 0 ? ` · ${stepCurrent}/${stepMax} 스텝` : ''}
-              {slotProgress?.node ? ` (${slotProgress.node})` : ''}
+              {isCancelling
+                ? '취소 요청됨 · 전송 완료된 결과를 후보로 보존 중'
+                : `실시간 생성 중${stepMax > 0 ? ` · ${stepCurrent}/${stepMax} 스텝` : ''}${slotProgress?.node ? ` (${slotProgress.node})` : ''}`}
             </span>
-            {onCancelSlotJob ? (
+            {onCancelSlotJob && !isCancelling ? (
               <button
                 type="button"
                 className="btn-secondary btn-danger btn-compact"
@@ -565,7 +650,8 @@ export function LightboxModal({
           <div ref={lightboxBodyRef} className="lightbox-body">
             {mode === 'crop' && activeCandidate && activeSrc ? (
               <CropEditor
-                key={activeCandidate.id}
+                slotId={slot.id}
+                candidateId={activeCandidate.id}
                 imageSrc={activeSrc}
                 imageWidth={activeCandidate.width}
                 imageHeight={activeCandidate.height}
@@ -662,16 +748,8 @@ export function LightboxModal({
                       updateWipeFromPointer(event.clientX);
                     }
                   }}
-                  onPointerUp={(event) => {
-                    if (panDragRef.current) {
-                      endPan(event);
-                      return;
-                    }
-                    if (wipeDraggingRef.current) {
-                      event.currentTarget.releasePointerCapture(event.pointerId);
-                      wipeDraggingRef.current = false;
-                    }
-                  }}
+                  onPointerUp={endWipeOrPan}
+                  onPointerCancel={endWipeOrPan}
                 >
                   <img
                     src={activeSrc}
@@ -710,7 +788,18 @@ export function LightboxModal({
                     onPointerUp={(event) => {
                       if (wipeDraggingRef.current) {
                         event.stopPropagation();
-                        event.currentTarget.releasePointerCapture(event.pointerId);
+                        if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+                          event.currentTarget.releasePointerCapture(event.pointerId);
+                        }
+                        wipeDraggingRef.current = false;
+                      }
+                    }}
+                    onPointerCancel={(event) => {
+                      if (wipeDraggingRef.current) {
+                        event.stopPropagation();
+                        if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+                          event.currentTarget.releasePointerCapture(event.pointerId);
+                        }
                         wipeDraggingRef.current = false;
                       }
                     }}
@@ -747,6 +836,7 @@ export function LightboxModal({
                   onPointerDown={beginPan}
                   onPointerMove={movePan}
                   onPointerUp={endPan}
+                  onPointerCancel={endPan}
                 >
                   <img
                     src={refSrc}
@@ -786,6 +876,7 @@ export function LightboxModal({
                     onPointerDown={beginPan}
                     onPointerMove={movePan}
                     onPointerUp={endPan}
+                    onPointerCancel={endPan}
                   >
                     {refSrc ? (
                       <img
@@ -827,6 +918,7 @@ export function LightboxModal({
                     onPointerDown={beginPan}
                     onPointerMove={movePan}
                     onPointerUp={endPan}
+                    onPointerCancel={endPan}
                   >
                     {flickerRef && refSrc ? (
                       <img
@@ -859,105 +951,223 @@ export function LightboxModal({
           </div>
 
           {inspectorOpen ? (
-            <aside className="lightbox-inspector" aria-label="레시피 및 시드 변형 패널">
-              <div className="inspector-section">
-                <div className="inspector-head">
-                  <h3>레시피 · 파라미터 비교</h3>
-                  {otherCandidates.length > 0 ? (
-                    <select
-                      aria-label="비교할 후보 선택"
-                      value={diffCandidateId}
-                      onChange={(e) => setDiffCandidateId(e.target.value)}
-                    >
-                      <option value="">현재 후보만</option>
-                      {otherCandidates.map((c) => (
-                        <option key={c.id} value={c.id}>
-                          vs {c.badge} ({c.seed})
-                        </option>
-                      ))}
-                    </select>
-                  ) : null}
-                </div>
-
-                {diffTarget ? (
-                  <label className="switch-row">
-                    <input
-                      type="checkbox"
-                      checked={onlyDiffs}
-                      onChange={(e) => setOnlyDiffs(e.target.checked)}
-                    />
-                    <span>달라진 항목만 보기</span>
-                  </label>
-                ) : null}
-
-                {activeCandidate ? (
-                  <dl className="recipe-list">
-                    {recipeRows.map((row) => (
-                      <div
-                        key={row.key}
-                        className={`recipe-row${row.changed ? ' is-changed' : ''}`}
-                      >
-                        <dt>{row.key}</dt>
-                        <dd className="num">
-                          <span>{row.left}</span>
-                          {diffTarget && row.changed ? (
-                            <span className="recipe-diff-other">vs {row.right}</span>
-                          ) : null}
-                        </dd>
-                      </div>
-                    ))}
-                  </dl>
-                ) : (
-                  <p className="tone-muted">표시할 후보 레시피가 없습니다.</p>
-                )}
+            <aside className="lightbox-inspector" aria-label="레시피 및 프롬프트 진단 패널">
+              <div
+                className="segmented-control inspector-tabs"
+                role="tablist"
+                aria-label="인스펙터 탭"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={inspectorTab === 'recipe'}
+                  className={inspectorTab === 'recipe' ? 'seg-item active' : 'seg-item'}
+                  onClick={() => setInspectorTab('recipe')}
+                >
+                  레시피 · 변형
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={inspectorTab === 'prompt'}
+                  className={inspectorTab === 'prompt' ? 'seg-item active' : 'seg-item'}
+                  onClick={() => setInspectorTab('prompt')}
+                >
+                  프롬프트 · 린트
+                </button>
               </div>
 
-              {activeCandidate && !isLocked ? (
-                <form
-                  className="inspector-section variant-form"
-                  onSubmit={handleSubmitVariantReroll}
-                >
-                  <h3>시드 고정 · 변형 리롤</h3>
-                  <label className="switch-row">
-                    <input
-                      type="checkbox"
-                      checked={lockSeed}
-                      onChange={(e) => setLockSeed(e.target.checked)}
-                    />
-                    <span className="num">시드 고정 ({activeCandidate.seed})</span>
-                  </label>
-                  <div className="variant-grid">
-                    <label className="field-stack">
-                      <span>{isComfyBackend ? 'CFG (선택)' : 'Scale (선택)'}</span>
-                      <input
-                        type="number"
-                        step="0.1"
-                        min={0}
-                        max={isComfyBackend ? 30 : 10}
-                        placeholder={isComfyBackend ? '예: 5.5' : '예: 5.2'}
-                        value={overridePrimary}
-                        onChange={(e) => setOverridePrimary(e.target.value)}
-                      />
-                    </label>
-                    <label className="field-stack">
-                      <span>{isComfyBackend ? 'Denoise (선택)' : 'Strength (선택)'}</span>
-                      <input
-                        type="number"
-                        step="0.02"
-                        min={0.01}
-                        max={isComfyBackend ? 1 : 0.99}
-                        placeholder={isComfyBackend ? '예: 0.55' : '예: 0.60'}
-                        value={overrideSecondary}
-                        onChange={(e) => setOverrideSecondary(e.target.value)}
-                      />
-                    </label>
+              {inspectorTab === 'prompt' ? (
+                <div className="inspector-section">
+                  <h3>컴파일된 프롬프트 · 진단</h3>
+                  {loadingExplain ? (
+                    <p className="tone-muted">슬롯 프롬프트를 컴파일하고 있어요...</p>
+                  ) : explainError ? (
+                    <p className="tone-beni">{explainError}</p>
+                  ) : explainedSlot ? (
+                    <div className="prompt-explain-stack">
+                      <div className="prompt-meta-line num tone-muted">
+                        <span>프로필: {explainedSlot.profile ?? '없음'}</span>
+                        <span>예상 {explainedSlot.estimated_anlas}A</span>
+                      </div>
+
+                      {explainedSlot.lint_warnings && explainedSlot.lint_warnings.length > 0 ? (
+                        <div className="prompt-lint-box">
+                          <div className="prompt-block-label tone-warn">
+                            <AlertTriangle size={13} />
+                            <span>린트 경고 ({explainedSlot.lint_warnings.length}건)</span>
+                          </div>
+                          <ul className="prompt-lint-list">
+                            {explainedSlot.lint_warnings.map((w, idx) => (
+                              <li key={`${w.scope}-${w.tag}-${idx}`}>
+                                <strong>{w.tag}</strong> ({w.code}): {w.message}
+                                {w.suggestions && w.suggestions.length > 0
+                                  ? ` → ${w.suggestions.join(', ')}`
+                                  : ''}
+                              </li>
+                            ))}
+                          </ul>
+                        </div>
+                      ) : (
+                        <p className="tone-ok prompt-clean-note">태그 린트 경고가 없어요.</p>
+                      )}
+
+                      {explainedSlot.compiled?.backend === 'novelai' ? (
+                        <>
+                          <div className="prompt-block">
+                            <span className="prompt-block-label">
+                              Base Caption ({explainedSlot.compiled.effective_model},{' '}
+                              {explainedSlot.compiled.width}×{explainedSlot.compiled.height},{' '}
+                              {explainedSlot.compiled.effective_steps} steps)
+                            </span>
+                            <pre className="prompt-pre">{explainedSlot.compiled.base_caption}</pre>
+                          </div>
+                          {explainedSlot.compiled.characters?.map((ch, idx) => (
+                            <div key={`char-${idx}`} className="prompt-block">
+                              <span className="prompt-block-label">Character #{idx + 1}</span>
+                              <pre className="prompt-pre">{ch.prompt}</pre>
+                              {ch.negative_prompt ? (
+                                <pre className="prompt-pre is-neg">{ch.negative_prompt}</pre>
+                              ) : null}
+                            </div>
+                          ))}
+                          {explainedSlot.compiled.negative_prompt ? (
+                            <div className="prompt-block">
+                              <span className="prompt-block-label">Negative Prompt</span>
+                              <pre className="prompt-pre is-neg">
+                                {explainedSlot.compiled.negative_prompt}
+                              </pre>
+                            </div>
+                          ) : null}
+                        </>
+                      ) : explainedSlot.compiled?.backend === 'comfyui' ? (
+                        <div className="prompt-block">
+                          <span className="prompt-block-label">
+                            ComfyUI ({explainedSlot.compiled.workflow_rel_path})
+                          </span>
+                          <dl className="recipe-list">
+                            {explainedSlot.compiled.bindings.map((b, idx) => (
+                              <div key={`${b.node_id}-${b.field}-${idx}`} className="recipe-row">
+                                <dt>
+                                  {b.node_id}.{b.field} ({b.kind})
+                                </dt>
+                                <dd className="num">
+                                  {typeof b.value === 'string' ? b.value : JSON.stringify(b.value)}
+                                </dd>
+                              </div>
+                            ))}
+                          </dl>
+                        </div>
+                      ) : (
+                        <p className="tone-muted">컴파일된 백엔드 스펙이 없어요.</p>
+                      )}
+                    </div>
+                  ) : (
+                    <p className="tone-muted">프롬프트 진단을 불러올 수 없어요.</p>
+                  )}
+                </div>
+              ) : (
+                <>
+                  <div className="inspector-section">
+                    <div className="inspector-head">
+                      <h3>레시피 · 파라미터 비교</h3>
+                      {otherCandidates.length > 0 ? (
+                        <select
+                          aria-label="비교할 후보 선택"
+                          value={diffCandidateId}
+                          onChange={(e) => setDiffCandidateId(e.target.value)}
+                        >
+                          <option value="">현재 후보만</option>
+                          {otherCandidates.map((c) => (
+                            <option key={c.id} value={c.id}>
+                              vs {c.badge} ({c.seed})
+                            </option>
+                          ))}
+                        </select>
+                      ) : null}
+                    </div>
+
+                    {diffTarget ? (
+                      <label className="switch-row">
+                        <input
+                          type="checkbox"
+                          checked={onlyDiffs}
+                          onChange={(e) => setOnlyDiffs(e.target.checked)}
+                        />
+                        <span>달라진 항목만 보기</span>
+                      </label>
+                    ) : null}
+
+                    {activeCandidate ? (
+                      <dl className="recipe-list">
+                        {recipeRows.map((row) => (
+                          <div
+                            key={row.key}
+                            className={`recipe-row${row.changed ? ' is-changed' : ''}`}
+                          >
+                            <dt>{row.key}</dt>
+                            <dd className="num">
+                              <span>{row.left}</span>
+                              {diffTarget && row.changed ? (
+                                <span className="recipe-diff-other">vs {row.right}</span>
+                              ) : null}
+                            </dd>
+                          </div>
+                        ))}
+                      </dl>
+                    ) : (
+                      <p className="tone-muted">표시할 후보 레시피가 없습니다.</p>
+                    )}
                   </div>
-                  <button type="submit" className="btn-secondary" disabled={busy}>
-                    <RefreshCw size={14} />
-                    <span>이 설정으로 1장 리롤</span>
-                  </button>
-                </form>
-              ) : null}
+
+                  {activeCandidate && !isLocked ? (
+                    <form
+                      className="inspector-section variant-form"
+                      onSubmit={handleSubmitVariantReroll}
+                    >
+                      <h3>시드 고정 · 변형 리롤</h3>
+                      <label className="switch-row">
+                        <input
+                          type="checkbox"
+                          checked={lockSeed}
+                          onChange={(e) => setLockSeed(e.target.checked)}
+                        />
+                        <span className="num">시드 고정 ({activeCandidate.seed})</span>
+                      </label>
+                      <div className="variant-grid">
+                        <label className="field-stack">
+                          <span>{isComfyBackend ? 'CFG (선택)' : 'Scale (선택)'}</span>
+                          <input
+                            type="number"
+                            step="0.1"
+                            min={0}
+                            max={isComfyBackend ? 30 : 10}
+                            placeholder={isComfyBackend ? '예: 5.5' : '예: 5.2'}
+                            value={overridePrimary}
+                            onChange={(e) => setOverridePrimary(e.target.value)}
+                          />
+                        </label>
+                        <label className="field-stack">
+                          <span>{isComfyBackend ? 'Denoise (선택)' : 'Strength (선택)'}</span>
+                          <input
+                            type="number"
+                            step="0.02"
+                            min={0.01}
+                            max={isComfyBackend ? 1 : 0.99}
+                            placeholder={isComfyBackend ? '예: 0.55' : '예: 0.60'}
+                            value={overrideSecondary}
+                            onChange={(e) => setOverrideSecondary(e.target.value)}
+                          />
+                        </label>
+                      </div>
+                      <button type="submit" className="btn-secondary" disabled={busy}>
+                        <RefreshCw size={14} />
+                        <span>이 설정으로 1장 리롤</span>
+                      </button>
+                    </form>
+                  ) : null}
+                </>
+              )}
             </aside>
           ) : null}
         </div>
@@ -1058,11 +1268,16 @@ export function LightboxModal({
             </div>
 
             <div className="action-buttons">
-              {activeCandidate && !isLocked ? (
+              {activeCandidate && !isActiveCandLocked ? (
                 <button
                   type="button"
                   className="btn-secondary"
                   disabled={busy}
+                  title={
+                    isLocked
+                      ? '잠금 선정본이 아닌 비선정 후보를 폐기합니다'
+                      : '현재 후보를 폐기합니다 (X)'
+                  }
                   onClick={() => onReject(activeCandidate.id)}
                 >
                   <Trash2 size={15} />

@@ -897,7 +897,12 @@ impl AtelierStore {
                     c.dhash, c.sharpness, c.stage, c.parent_candidate_id, c.generation_hop, c.recipe_json
              FROM candidates c
              WHERE c.rejected = 1
-               AND NOT EXISTS (SELECT 1 FROM selections s WHERE s.candidate_id = c.id)",
+               AND NOT EXISTS (SELECT 1 FROM selections s WHERE s.candidate_id = c.id)
+               AND NOT EXISTS (
+                   SELECT 1 FROM jobs j
+                   WHERE j.parent_candidate_id = c.id
+                     AND j.status IN ('queued', 'waiting_anchor', 'submitting', 'running', 'cancelling', 'uncertain')
+               )",
         )?;
         let rows = stmt.query_map([], row_to_candidate)?;
         let mut out = Vec::new();
@@ -907,28 +912,38 @@ impl AtelierStore {
         Ok(out)
     }
 
-    pub fn delete_unreferenced_rejected_candidates(
+    pub fn claim_and_delete_unreferenced_rejected_candidates(
         &mut self,
-        candidate_ids: &[String],
-    ) -> Result<usize> {
-        if candidate_ids.is_empty() {
-            return Ok(0);
-        }
+    ) -> Result<Vec<CandidateRecord>> {
         let tx = self.write_tx()?;
-        let mut deleted = 0usize;
-        for cid in candidate_ids {
-            deleted += tx.execute(
-                "DELETE FROM candidates
-                 WHERE id = ?1
-                   AND rejected = 1
-                   AND NOT EXISTS (SELECT 1 FROM selections s WHERE s.candidate_id = candidates.id)",
-                params![cid],
+        let victims: Vec<CandidateRecord> = {
+            let mut stmt = tx.prepare(
+                "SELECT c.id, c.slot_id, c.job_id, c.backend, c.profile_path, c.file_rel_path,
+                        c.sha256, c.width, c.height, c.seed, c.rejected, c.meta_json, c.created_at,
+                        c.dhash, c.sharpness, c.stage, c.parent_candidate_id, c.generation_hop, c.recipe_json
+                 FROM candidates c
+                 WHERE c.rejected = 1
+                   AND NOT EXISTS (SELECT 1 FROM selections s WHERE s.candidate_id = c.id)
+                   AND NOT EXISTS (
+                       SELECT 1 FROM jobs j
+                       WHERE j.parent_candidate_id = c.id
+                         AND j.status IN ('queued', 'waiting_anchor', 'submitting', 'running', 'cancelling', 'uncertain')
+                   )",
             )?;
-        }
-        if deleted > 0 {
+            let rows = stmt.query_map([], row_to_candidate)?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            out
+        };
+        if !victims.is_empty() {
+            for cand in &victims {
+                tx.execute("DELETE FROM candidates WHERE id = ?1", params![cand.id])?;
+            }
             bump_studio_rev_in_tx(&tx)?;
         }
         tx.commit()?;
-        Ok(deleted)
+        Ok(victims)
     }
 }

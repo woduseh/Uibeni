@@ -36,6 +36,8 @@ pub struct PlanRequest {
     pub slot_filter: Option<String>,
     #[serde(default)]
     pub preflight: bool,
+    #[serde(default)]
+    pub refresh_cache: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -199,6 +201,7 @@ pub fn handle_plan_cached(
     let mut lint_warnings: Vec<PromptLintWarning> = Vec::new();
     let mut checked_static_refs: BTreeSet<String> = BTreeSet::new();
     let mut missing_profiles: BTreeSet<String> = BTreeSet::new();
+    let mut invalid_profiles: BTreeSet<String> = BTreeSet::new();
     let mut invalid_workflows: BTreeSet<String> = BTreeSet::new();
     let mut bound_comfy_checks: BoundComfyCheckMap = BTreeMap::new();
     let mut needed_classes: BTreeSet<String> = BTreeSet::new();
@@ -240,7 +243,21 @@ pub fn handle_plan_cached(
         {
             slot.profile = Some(profile_path.clone());
             let loaded = if ws.join(&profile_path).is_file() {
-                Some(entry.get_or_load_profile(ws, &profile_path)?)
+                match entry.get_or_load_profile(ws, &profile_path) {
+                    Ok(profile) => Some(profile),
+                    Err(err) if req.preflight => {
+                        if invalid_profiles.insert(profile_path.clone()) {
+                            preflight_issues.push(PreflightIssue {
+                                severity: "error".to_string(),
+                                code: "PROFILE_INVALID".to_string(),
+                                target: profile_path.clone(),
+                                message: err.to_string(),
+                            });
+                        }
+                        None
+                    }
+                    Err(err) => return Err(err),
+                }
             } else {
                 if req.preflight && missing_profiles.insert(profile_path.clone()) {
                     preflight_issues.push(PreflightIssue {
@@ -253,7 +270,19 @@ pub fn handle_plan_cached(
                 None
             };
             if let Some(ref profile) = loaded {
-                let anlas = estimate_slot_anlas(profile, slot)?;
+                let anlas = match estimate_slot_anlas(profile, slot) {
+                    Ok(v) => v,
+                    Err(err) if req.preflight => {
+                        preflight_issues.push(PreflightIssue {
+                            severity: "error".to_string(),
+                            code: "PROFILE_EVAL_FAILED".to_string(),
+                            target: format!("{} ({})", slot.id, profile_path),
+                            message: err.to_string(),
+                        });
+                        0
+                    }
+                    Err(err) => return Err(err),
+                };
                 slot.estimated_anlas = anlas;
                 if matches!(slot.selection, SelectionState::Empty) {
                     estimated_anlas_total = estimated_anlas_total.saturating_add(anlas);
@@ -275,11 +304,17 @@ pub fn handle_plan_cached(
                         }
                     }
                     match profile {
-                        RenderProfile::Novelai(nai) => {
-                            if let Ok(spec) = resolve_novelai_spec(nai, slot) {
-                                lint_warnings.extend(lint_novelai_spec(&slot.id, &spec));
+                        RenderProfile::Novelai(nai) => match resolve_novelai_spec(nai, slot) {
+                            Ok(spec) => lint_warnings.extend(lint_novelai_spec(&slot.id, &spec)),
+                            Err(err) => {
+                                preflight_issues.push(PreflightIssue {
+                                    severity: "error".to_string(),
+                                    code: "NOVELAI_SPEC_INVALID".to_string(),
+                                    target: format!("{} ({})", slot.id, profile_path),
+                                    message: err.to_string(),
+                                });
                             }
-                        }
+                        },
                         RenderProfile::Comfyui(comfy) => {
                             match entry.get_or_load_comfy_workflow(ws, &comfy.workflow) {
                                 Ok(workflow) => {
@@ -342,54 +377,68 @@ pub fn handle_plan_cached(
         } else {
             RuntimeConfig::load()
         };
-        if let Ok(rt) = loaded_rt {
-            let client = ComfyUiClient::new_with_connect_timeout(
-                rt.comfyui_url.clone(),
-                rt.comfyui_auth_header.clone(),
-                3_000,
-                15_000,
-            );
-            let class_list: Vec<String> = needed_classes.into_iter().collect();
-            match client.fetch_object_info_for_classes(&class_list) {
-                Ok(object_info) => {
-                    for ((wf_path, node_id), (class_type, combo_inputs)) in bound_comfy_checks {
-                        if !object_info.contains_key(&class_type) {
-                            preflight_issues.push(PreflightIssue {
-                                severity: "error".to_string(),
-                                code: "COMFYUI_NODE_MISSING".to_string(),
-                                target: format!("{wf_path}#{node_id}"),
-                                message: format!(
-                                    "ComfyUI node class '{}' (node {}) is not installed on {}",
-                                    class_type, node_id, rt.comfyui_url
-                                ),
-                            });
-                            continue;
-                        }
-                        for (field, value) in combo_inputs {
-                            let choices =
-                                extract_comfy_input_choices(&object_info, &class_type, &field);
-                            if !choices.is_empty() && !comfy_choice_matches(&choices, &value) {
+        match loaded_rt {
+            Ok(rt) => {
+                let client = ComfyUiClient::new_with_connect_timeout(
+                    rt.comfyui_url.clone(),
+                    rt.comfyui_auth_header.clone(),
+                    3_000,
+                    15_000,
+                );
+                let class_list: Vec<String> = needed_classes.into_iter().collect();
+                match client
+                    .fetch_object_info_for_classes_with_options(&class_list, req.refresh_cache)
+                {
+                    Ok(object_info) => {
+                        for ((wf_path, node_id), (class_type, combo_inputs)) in bound_comfy_checks {
+                            if !object_info.contains_key(&class_type) {
                                 preflight_issues.push(PreflightIssue {
                                     severity: "error".to_string(),
-                                    code: "COMFYUI_ASSET_MISSING".to_string(),
-                                    target: format!("{wf_path}#{node_id}.inputs.{field}"),
+                                    code: "COMFYUI_NODE_MISSING".to_string(),
+                                    target: format!("{wf_path}#{node_id}"),
                                     message: format!(
-                                        "{}.{} = '{}' is not available on ComfyUI server ({})",
-                                        class_type, field, value, rt.comfyui_url
+                                        "ComfyUI node class '{}' (node {}) is not installed on {}",
+                                        class_type, node_id, rt.comfyui_url
                                     ),
                                 });
+                                continue;
+                            }
+                            for (field, value) in combo_inputs {
+                                let choices =
+                                    extract_comfy_input_choices(&object_info, &class_type, &field);
+                                if !choices.is_empty() && !comfy_choice_matches(&choices, &value) {
+                                    preflight_issues.push(PreflightIssue {
+                                        severity: "error".to_string(),
+                                        code: "COMFYUI_ASSET_MISSING".to_string(),
+                                        target: format!("{wf_path}#{node_id}.inputs.{field}"),
+                                        message: format!(
+                                            "{}.{} = '{}' is not available on ComfyUI server ({})",
+                                            class_type, field, value, rt.comfyui_url
+                                        ),
+                                    });
+                                }
                             }
                         }
                     }
+                    Err(err) => {
+                        preflight_issues.push(PreflightIssue {
+                            severity: "error".to_string(),
+                            code: "COMFYUI_UNREACHABLE".to_string(),
+                            target: rt.comfyui_url,
+                            message: format!(
+                                "preflight could not reach ComfyUI /object_info: {err}"
+                            ),
+                        });
+                    }
                 }
-                Err(err) => {
-                    preflight_issues.push(PreflightIssue {
-                        severity: "error".to_string(),
-                        code: "COMFYUI_UNREACHABLE".to_string(),
-                        target: rt.comfyui_url,
-                        message: format!("preflight could not reach ComfyUI /object_info: {err}"),
-                    });
-                }
+            }
+            Err(err) => {
+                preflight_issues.push(PreflightIssue {
+                    severity: "error".to_string(),
+                    code: "RUNTIME_CONFIG_INVALID".to_string(),
+                    target: "config.yaml".to_string(),
+                    message: format!("failed to load runtime config for ComfyUI preflight: {err}"),
+                });
             }
         }
     }
