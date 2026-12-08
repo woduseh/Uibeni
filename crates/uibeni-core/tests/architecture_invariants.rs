@@ -418,6 +418,7 @@ fn read_only_service_commands_create_no_runtime_dir() {
             profile: None,
             slot_filter: None,
             preflight: false,
+            refresh_cache: false,
         },
         None,
         &mut cache,
@@ -468,6 +469,19 @@ fn read_only_service_commands_create_no_runtime_dir() {
         &rt,
         &WorkerLauncher::None,
     );
+
+    export_workspace(
+        dir.path(),
+        &ExportOptions {
+            include_staged: true,
+            dry_run: true,
+            slot_ids: None,
+            force: false,
+            prune_orphans: false,
+            write_lockfile: false,
+        },
+    )
+    .unwrap();
 
     assert!(
         !dir.path().join(".uibeni").exists(),

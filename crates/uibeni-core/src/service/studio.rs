@@ -36,9 +36,39 @@ pub struct GcReport {
 }
 
 pub fn gc_workspace(workspace_dir: &Path, dry_run: bool) -> Result<GcReport> {
-    let Some(store) = AtelierStore::open_read_only(workspace_dir)? else {
+    if dry_run {
+        let Some(store) = AtelierStore::open_read_only(workspace_dir)? else {
+            return Ok(GcReport {
+                dry_run: true,
+                removed_rejected_files: 0,
+                removed_orphan_thumbs: 0,
+                removed_temp_sheets: 0,
+                freed_bytes: 0,
+            });
+        };
+        let rt_dir = store.runtime_dir();
+        let mut removed_rejected_files = 0usize;
+        let mut freed_bytes = 0u64;
+        for cand in store.list_unreferenced_rejected_candidates()? {
+            let full = rt_dir.join(&cand.file_rel_path);
+            if full.is_file() {
+                let size = std::fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
+                removed_rejected_files += 1;
+                freed_bytes = freed_bytes.saturating_add(size);
+            }
+        }
+        return finish_gc_thumbs_and_sheets(
+            &store,
+            &rt_dir,
+            true,
+            removed_rejected_files,
+            freed_bytes,
+        );
+    }
+
+    let Some(mut rw_store) = AtelierStore::open_if_exists(workspace_dir)? else {
         return Ok(GcReport {
-            dry_run,
+            dry_run: false,
             removed_rejected_files: 0,
             removed_orphan_thumbs: 0,
             removed_temp_sheets: 0,
@@ -46,51 +76,26 @@ pub fn gc_workspace(workspace_dir: &Path, dry_run: bool) -> Result<GcReport> {
         });
     };
 
-    let rt_dir = store.runtime_dir();
+    let rt_dir = rw_store.runtime_dir();
+    let victims = rw_store.claim_and_delete_unreferenced_rejected_candidates()?;
     let mut removed_rejected_files = 0usize;
     let mut freed_bytes = 0u64;
 
-    let mut gc_deleted_cand_ids = Vec::new();
-    for cand in store.list_unreferenced_rejected_candidates()? {
+    for cand in victims {
         let full = rt_dir.join(&cand.file_rel_path);
         if full.is_file() {
             let size = std::fs::metadata(&full).map(|m| m.len()).unwrap_or(0);
-            if !dry_run && std::fs::remove_file(&full).is_ok() {
-                gc_deleted_cand_ids.push(cand.id.clone());
+            if std::fs::remove_file(&full).is_ok() {
+                removed_rejected_files += 1;
+                freed_bytes = freed_bytes.saturating_add(size);
             }
-            removed_rejected_files += 1;
-            freed_bytes = freed_bytes.saturating_add(size);
-        } else if !dry_run {
-            gc_deleted_cand_ids.push(cand.id.clone());
         }
-    }
-    if !dry_run && !gc_deleted_cand_ids.is_empty() {
-        drop(store);
-        if let Some(mut rw_store) = AtelierStore::open_if_exists(workspace_dir)? {
-            let _ = rw_store.delete_unreferenced_rejected_candidates(&gc_deleted_cand_ids);
-        }
-        let Some(reopened) = AtelierStore::open_read_only(workspace_dir)? else {
-            return Ok(GcReport {
-                dry_run,
-                removed_rejected_files,
-                removed_orphan_thumbs: 0,
-                removed_temp_sheets: 0,
-                freed_bytes,
-            });
-        };
-        return finish_gc_thumbs_and_sheets(
-            &reopened,
-            &rt_dir,
-            dry_run,
-            removed_rejected_files,
-            freed_bytes,
-        );
     }
 
     finish_gc_thumbs_and_sheets(
-        &store,
+        &rw_store,
         &rt_dir,
-        dry_run,
+        false,
         removed_rejected_files,
         freed_bytes,
     )
@@ -127,11 +132,10 @@ fn finish_gc_thumbs_and_sheets(
                 let fname = path.file_name().and_then(|n| n.to_str()).unwrap_or("");
                 if !active_thumb_names.contains(fname) {
                     let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                    if !dry_run {
-                        let _ = std::fs::remove_file(&path);
+                    if dry_run || std::fs::remove_file(&path).is_ok() {
+                        removed_orphan_thumbs += 1;
+                        freed_bytes = freed_bytes.saturating_add(size);
                     }
-                    removed_orphan_thumbs += 1;
-                    freed_bytes = freed_bytes.saturating_add(size);
                 }
             }
         }
@@ -144,11 +148,10 @@ fn finish_gc_thumbs_and_sheets(
                 let path = entry.path();
                 if path.is_file() {
                     let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-                    if !dry_run {
-                        let _ = std::fs::remove_file(&path);
+                    if dry_run || std::fs::remove_file(&path).is_ok() {
+                        removed_temp_sheets += 1;
+                        freed_bytes = freed_bytes.saturating_add(size);
                     }
-                    removed_temp_sheets += 1;
-                    freed_bytes = freed_bytes.saturating_add(size);
                 }
             }
         }
@@ -226,6 +229,8 @@ pub struct StudioQueueSummary {
     pub lease: Option<WorkerLeaseInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub live_progress: Option<LiveProgressInfo>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub live_progress_by_slot: BTreeMap<String, LiveProgressInfo>,
     pub counts: QueueCounts,
     pub recent_jobs: Vec<JobRecord>,
 }
@@ -437,6 +442,7 @@ pub fn handle_studio_snapshot_cached(
             job.status,
             JobStatus::Running
                 | JobStatus::Submitting
+                | JobStatus::Cancelling
                 | JobStatus::Queued
                 | JobStatus::WaitingAnchor
         ) {
@@ -589,6 +595,12 @@ pub fn handle_studio_snapshot_cached(
         .map(|(k, items)| (k.clone(), items.iter().map(|i| i.id.clone()).collect()))
         .collect();
 
+    let live_progress = read_live_progress(workspace_dir);
+    let mut live_progress_by_slot = BTreeMap::new();
+    if let Some(ref lp) = live_progress {
+        live_progress_by_slot.insert(lp.slot_id.clone(), lp.clone());
+    }
+
     let snapshot = StudioSnapshot {
         workspace_dir: ws_display,
         workspace_name: manifest.name,
@@ -606,7 +618,8 @@ pub fn handle_studio_snapshot_cached(
         queue: StudioQueueSummary {
             paused,
             lease,
-            live_progress: read_live_progress(workspace_dir),
+            live_progress,
+            live_progress_by_slot,
             counts: queue_counts,
             recent_jobs,
         },

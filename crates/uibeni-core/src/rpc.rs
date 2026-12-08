@@ -3,10 +3,10 @@ use crate::{
     error::Result,
     init_workspace_with_options,
     service::{
-        gc_workspace, handle_batch, handle_danbooru, handle_env, handle_export,
-        handle_list_rejected, handle_plan, handle_review, handle_studio_snapshot,
-        resolve_rejected_id_or_badge, BatchRequest, DanbooruRequest, EnvRequest, ExportRequest,
-        PlanRequest, ReviewRequest, WorkerLauncher,
+        gc_workspace, handle_batch, handle_danbooru, handle_env, handle_explain_plan,
+        handle_export, handle_list_rejected, handle_plan, handle_review, handle_studio_snapshot,
+        resolve_candidate_id_or_badge, resolve_rejected_id_or_badge, BatchRequest, DanbooruRequest,
+        EnvRequest, ExplainPlanRequest, ExportRequest, PlanRequest, ReviewRequest, WorkerLauncher,
     },
     store::{AtelierStore, CropRect},
     worker::ensure_worker_spawned,
@@ -15,6 +15,10 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::Path;
+
+fn default_lint_tags_true() -> bool {
+    true
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "method", content = "params", rename_all = "snake_case")]
@@ -28,6 +32,19 @@ pub enum RpcRequest {
         slot_filter: Option<String>,
         #[serde(default)]
         preflight: bool,
+        #[serde(default)]
+        refresh_cache: bool,
+    },
+    ExplainPlan {
+        workspace_dir: String,
+        #[serde(default)]
+        profile: Option<String>,
+        #[serde(default)]
+        slot_ids: Option<Vec<String>>,
+        #[serde(default)]
+        slot_filter: Option<String>,
+        #[serde(default = "default_lint_tags_true")]
+        lint_tags: bool,
     },
     LoadStudioSnapshot {
         workspace_dir: String,
@@ -53,6 +70,11 @@ pub enum RpcRequest {
     UnlockSlot {
         workspace_dir: String,
         slot_id: String,
+    },
+    RejectCandidate {
+        workspace_dir: String,
+        slot_id: String,
+        candidate_id: String,
     },
     UnrejectCandidate {
         workspace_dir: String,
@@ -94,11 +116,13 @@ impl RpcRequest {
     pub fn workspace_dir(&self) -> Option<&str> {
         match self {
             Self::LoadPlan { workspace_dir, .. }
+            | Self::ExplainPlan { workspace_dir, .. }
             | Self::LoadStudioSnapshot { workspace_dir }
             | Self::StagePick { workspace_dir, .. }
             | Self::LockPick { workspace_dir, .. }
             | Self::LockAllStaged { workspace_dir }
             | Self::UnlockSlot { workspace_dir, .. }
+            | Self::RejectCandidate { workspace_dir, .. }
             | Self::UnrejectCandidate { workspace_dir, .. }
             | Self::ListRejected { workspace_dir, .. }
             | Self::SetCrop { workspace_dir, .. }
@@ -125,14 +149,32 @@ pub fn dispatch_rpc(request: RpcRequest) -> Result<Value> {
             profile,
             slot_filter,
             preflight,
+            refresh_cache,
         } => {
             let plan = handle_plan(&PlanRequest {
                 workspace_dir,
                 profile,
                 slot_filter,
                 preflight,
+                refresh_cache,
             })?;
             Ok(serde_json::to_value(plan)?)
+        }
+        RpcRequest::ExplainPlan {
+            workspace_dir,
+            profile,
+            slot_ids,
+            slot_filter,
+            lint_tags,
+        } => {
+            let report = handle_explain_plan(&ExplainPlanRequest {
+                workspace_dir,
+                profile,
+                slot_ids,
+                slot_filter,
+                lint_tags,
+            })?;
+            Ok(serde_json::to_value(report)?)
         }
         RpcRequest::LoadStudioSnapshot { workspace_dir } => {
             let snapshot = handle_studio_snapshot(Path::new(&workspace_dir))?;
@@ -228,6 +270,24 @@ pub fn dispatch_rpc(request: RpcRequest) -> Result<Value> {
             let studio_rev = store.studio_rev()?;
             Ok(json!({
                 "selection": selection,
+                "prev_studio_rev": prev_studio_rev,
+                "studio_rev": studio_rev,
+            }))
+        }
+        RpcRequest::RejectCandidate {
+            workspace_dir,
+            slot_id,
+            candidate_id,
+        } => {
+            let mut store = AtelierStore::open(Path::new(&workspace_dir))?;
+            let prev_studio_rev = store.studio_rev()?;
+            let resolved = resolve_candidate_id_or_badge(&store, &slot_id, &candidate_id)?;
+            let rejected = store.reject_candidates(&slot_id, &[resolved], false)?;
+            let studio_rev = store.studio_rev()?;
+            Ok(json!({
+                "slot_id": slot_id,
+                "rejected_count": rejected,
+                "selection": store.get_selection(&slot_id)?,
                 "prev_studio_rev": prev_studio_rev,
                 "studio_rev": studio_rev,
             }))
@@ -341,9 +401,11 @@ mod tests {
     use super::*;
     use crate::{
         comfyui::sha256_hex,
+        error::UibeniError,
         store::{now_epoch_ms, CandidateRecord},
         write_atomic,
     };
+    use std::fs;
     use tempfile::tempdir;
 
     #[test]
@@ -522,9 +584,95 @@ mod tests {
             profile: None,
             slot_filter: None,
             preflight: true,
+            refresh_cache: false,
         })
         .unwrap();
         assert_eq!(plan["total_slots"], json!(9));
         assert_eq!(plan["estimated_anlas_total"], json!(0));
+    }
+
+    #[test]
+    fn reject_candidate_rpc_allows_human_non_winner_cleanup_on_locked_slot_but_blocks_winner() {
+        let dir = tempdir().unwrap();
+        fs::write(
+            dir.path().join("uibeni.yaml"),
+            "version: 1\nname: locked-reject-policy\nslots:\n  - id: Hero_Default\n",
+        )
+        .unwrap();
+
+        let mut store = AtelierStore::open(dir.path()).unwrap();
+        for cid in ["cand_win", "cand_alt"] {
+            let rel = format!("candidates/Hero_Default/{cid}.png");
+            let full = store.runtime_dir().join(&rel);
+            fs::create_dir_all(full.parent().unwrap()).unwrap();
+            fs::write(&full, b"png-stub").unwrap();
+            store
+                .insert_candidate_standalone(&CandidateRecord {
+                    id: cid.into(),
+                    slot_id: "Hero_Default".into(),
+                    job_id: None,
+                    backend: "novelai".into(),
+                    profile_path: "profiles/nai.yaml".into(),
+                    file_rel_path: rel,
+                    sha256: format!("sha-{cid}"),
+                    width: 512,
+                    height: 512,
+                    seed: 1,
+                    rejected: false,
+                    meta: json!({}),
+                    created_at: now_epoch_ms(),
+                    dhash: None,
+                    sharpness: None,
+                    stage: "final".into(),
+                    parent_candidate_id: None,
+                    generation_hop: 0,
+                    recipe: None,
+                })
+                .unwrap();
+        }
+        store.lock_pick("Hero_Default", "cand_win").unwrap();
+        drop(store);
+
+        let ws_str = dir.path().to_string_lossy().to_string();
+
+        // Agent review reject must remain blocked on locked slots even for non-winners.
+        let agent_err = dispatch_rpc(RpcRequest::Review(Box::new(ReviewRequest {
+            workspace_dir: ws_str.clone(),
+            action: "reject".into(),
+            slot_id: Some("Hero_Default".into()),
+            candidate_id: Some("cand_alt".into()),
+            ..Default::default()
+        })))
+        .unwrap_err();
+        assert!(matches!(agent_err, UibeniError::SlotLocked(_)));
+
+        // Human RejectCandidate must still block rejecting the locked winner itself.
+        let winner_err = dispatch_rpc(RpcRequest::RejectCandidate {
+            workspace_dir: ws_str.clone(),
+            slot_id: "Hero_Default".into(),
+            candidate_id: "cand_win".into(),
+        })
+        .unwrap_err();
+        assert!(matches!(winner_err, UibeniError::SlotLocked(_)));
+
+        // Human RejectCandidate allows cleaning up a non-winner candidate on a locked slot.
+        let ok = dispatch_rpc(RpcRequest::RejectCandidate {
+            workspace_dir: ws_str,
+            slot_id: "Hero_Default".into(),
+            candidate_id: "cand_alt".into(),
+        })
+        .unwrap();
+        assert_eq!(ok["rejected_count"], json!(1));
+
+        let store = AtelierStore::open_read_only(dir.path()).unwrap().unwrap();
+        assert_eq!(
+            store.get_selection("Hero_Default").unwrap().state,
+            crate::manifest::SelectionState::Locked {
+                candidate_id: "cand_win".into()
+            }
+        );
+        let active = store.list_candidates("Hero_Default", false).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].id, "cand_win");
     }
 }

@@ -828,6 +828,7 @@ pub fn dispatch_plan_command(
                     profile,
                     slot_filter,
                     preflight,
+                    refresh_cache: false,
                 },
                 runtime_override,
                 cache,

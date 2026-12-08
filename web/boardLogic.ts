@@ -268,8 +268,8 @@ export function navigateBoardKey(
       const rowSlots: StudioSlotView[] = [];
       for (const cv of cols) {
         const list = matrixLayout.cellMap.get(`${rv}\u0000${cv}`);
-        if (list?.[0]) {
-          rowSlots.push(list[0]);
+        if (list && list.length > 0) {
+          rowSlots.push(...list);
         }
       }
       if (rowSlots.length > 0) {

@@ -1296,6 +1296,7 @@ mod tests {
             profile: None,
             slot_filter: None,
             preflight: true,
+            refresh_cache: false,
         })
         .unwrap();
         assert_eq!(default_plan.total_slots, 9);
@@ -1457,6 +1458,7 @@ mod tests {
             profile: None,
             slot_filter: None,
             preflight: true,
+            refresh_cache: false,
         })
         .unwrap();
         assert_eq!(plan.total_slots, 9);
@@ -1485,6 +1487,7 @@ mod tests {
             profile: None,
             slot_filter: None,
             preflight: true,
+            refresh_cache: false,
         })
         .unwrap();
         assert_eq!(plan.total_slots, 12);
@@ -1629,6 +1632,7 @@ mod tests {
             profile: None,
             slot_filter: None,
             preflight: true,
+            refresh_cache: false,
         })
         .unwrap();
         assert_eq!(plan.estimated_anlas_total, 0);

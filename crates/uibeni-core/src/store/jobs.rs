@@ -132,15 +132,16 @@ pub(super) fn reconcile_waiting_and_queued_in_tx(
     now: i64,
 ) -> Result<(usize, usize)> {
     let selected = load_selected_slot_set(tx)?;
-    let pending: Vec<(String, String, String)> = {
+    let pending: Vec<(String, String, String, Option<String>)> = {
         let mut stmt = tx.prepare(
-            "SELECT id, status, depends_on_json FROM jobs WHERE status IN ('waiting_anchor', 'queued')",
+            "SELECT id, status, depends_on_json, remote_job_id FROM jobs WHERE status IN ('waiting_anchor', 'queued')",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(1)?,
                 row.get::<_, String>(2)?,
+                row.get::<_, Option<String>>(3)?,
             ))
         })?;
         let mut out = Vec::new();
@@ -152,7 +153,7 @@ pub(super) fn reconcile_waiting_and_queued_in_tx(
 
     let mut promoted = 0usize;
     let mut demoted = 0usize;
-    for (job_id, status, deps_json) in pending {
+    for (job_id, status, deps_json, remote_job_id) in pending {
         let deps: Vec<String> = serde_json::from_str(&deps_json).unwrap_or_default();
         if status == "waiting_anchor" {
             if deps.iter().all(|dep| selected.contains(dep)) {
@@ -163,6 +164,7 @@ pub(super) fn reconcile_waiting_and_queued_in_tx(
                 promoted += 1;
             }
         } else if status == "queued"
+            && remote_job_id.is_none()
             && !deps.is_empty()
             && deps.iter().any(|dep| !selected.contains(dep))
         {
@@ -174,6 +176,29 @@ pub(super) fn reconcile_waiting_and_queued_in_tx(
         }
     }
     Ok((promoted, demoted))
+}
+
+fn ensure_worker_lease_in_tx(
+    tx: &rusqlite::Transaction<'_>,
+    worker_id: &str,
+    now: i64,
+) -> Result<()> {
+    let valid: Option<i64> = tx
+        .query_row(
+            "SELECT 1 FROM worker_lease WHERE id = 1 AND worker_id = ?1 AND expires_at > ?2",
+            params![worker_id, now],
+            |row| row.get(0),
+        )
+        .optional()?;
+    if valid.is_none() {
+        return Err(UibeniError::Backend {
+            backend: "worker",
+            code: "WORKER_LEASE_LOST".to_string(),
+            message: format!("worker lease '{worker_id}' expired or taken over"),
+            uncertain: false,
+        });
+    }
+    Ok(())
 }
 
 impl AtelierStore {
@@ -257,25 +282,38 @@ impl AtelierStore {
     }
 
     pub fn claim_next_queued_job(&mut self) -> Result<Option<JobRecord>> {
-        self.claim_next_queued_job_filtered(None)
+        self.claim_next_queued_job_filtered(None, None)
     }
 
     pub fn claim_next_queued_job_for_backend(
         &mut self,
         backend: &str,
     ) -> Result<Option<JobRecord>> {
-        self.claim_next_queued_job_filtered(Some(backend))
+        self.claim_next_queued_job_filtered(Some(backend), None)
+    }
+
+    pub fn claim_next_queued_job_for_backend_as(
+        &mut self,
+        backend: &str,
+        worker_id: &str,
+    ) -> Result<Option<JobRecord>> {
+        self.claim_next_queued_job_filtered(Some(backend), Some(worker_id))
     }
 
     fn claim_next_queued_job_filtered(
         &mut self,
         backend: Option<&str>,
+        worker_id: Option<&str>,
     ) -> Result<Option<JobRecord>> {
         if self.is_paused()? {
             return Ok(None);
         }
+        let now = now_epoch_ms();
         let tx = self.write_tx()?;
-        let (promoted, demoted) = reconcile_waiting_and_queued_in_tx(&tx, now_epoch_ms())?;
+        if let Some(wid) = worker_id {
+            ensure_worker_lease_in_tx(&tx, wid, now)?;
+        }
+        let (promoted, demoted) = reconcile_waiting_and_queued_in_tx(&tx, now)?;
         if promoted > 0 || demoted > 0 {
             bump_studio_rev_in_tx(&tx)?;
         }
@@ -284,7 +322,8 @@ impl AtelierStore {
                 "SELECT {JOB_SELECT_COLS}
                  FROM jobs
                  WHERE status = 'queued' AND backend = ?1
-                 ORDER BY created_at ASC, sample_index ASC, id ASC
+                 ORDER BY CASE WHEN remote_job_id IS NOT NULL THEN 0 ELSE 1 END ASC,
+                          created_at ASC, sample_index ASC, id ASC
                  LIMIT 1"
             );
             tx.query_row(&sql, params![be], row_to_job).optional()?
@@ -293,7 +332,8 @@ impl AtelierStore {
                 "SELECT {JOB_SELECT_COLS}
                  FROM jobs
                  WHERE status = 'queued'
-                 ORDER BY created_at ASC, sample_index ASC, id ASC
+                 ORDER BY CASE WHEN remote_job_id IS NOT NULL THEN 0 ELSE 1 END ASC,
+                          created_at ASC, sample_index ASC, id ASC
                  LIMIT 1"
             );
             tx.query_row(&sql, [], row_to_job).optional()?
@@ -322,8 +362,19 @@ impl AtelierStore {
     }
 
     pub fn mark_job_submitting(&mut self, job_id: &str) -> Result<()> {
+        self.mark_job_submitting_inner(job_id, None)
+    }
+
+    pub fn mark_job_submitting_as(&mut self, job_id: &str, worker_id: &str) -> Result<()> {
+        self.mark_job_submitting_inner(job_id, Some(worker_id))
+    }
+
+    fn mark_job_submitting_inner(&mut self, job_id: &str, worker_id: Option<&str>) -> Result<()> {
         let now = now_epoch_ms();
         let tx = self.write_tx()?;
+        if let Some(wid) = worker_id {
+            ensure_worker_lease_in_tx(&tx, wid, now)?;
+        }
         let updated = tx.execute(
             "UPDATE jobs SET status = 'submitting', updated_at = ?1
              WHERE id = ?2 AND status = 'queued'",
@@ -340,8 +391,29 @@ impl AtelierStore {
     }
 
     pub fn mark_job_running(&mut self, job_id: &str, remote_job_id: Option<&str>) -> Result<()> {
+        self.mark_job_running_inner(job_id, remote_job_id, None)
+    }
+
+    pub fn mark_job_running_as(
+        &mut self,
+        job_id: &str,
+        remote_job_id: Option<&str>,
+        worker_id: &str,
+    ) -> Result<()> {
+        self.mark_job_running_inner(job_id, remote_job_id, Some(worker_id))
+    }
+
+    fn mark_job_running_inner(
+        &mut self,
+        job_id: &str,
+        remote_job_id: Option<&str>,
+        worker_id: Option<&str>,
+    ) -> Result<()> {
         let now = now_epoch_ms();
         let tx = self.write_tx()?;
+        if let Some(wid) = worker_id {
+            ensure_worker_lease_in_tx(&tx, wid, now)?;
+        }
         let updated = tx.execute(
             "UPDATE jobs SET status = 'running', remote_job_id = COALESCE(?1, remote_job_id), updated_at = ?2
              WHERE id = ?3 AND status IN ('submitting', 'running', 'uncertain')",
@@ -354,9 +426,73 @@ impl AtelierStore {
         Ok(())
     }
 
-    pub fn mark_novelai_job_sending(&mut self, job_id: &str) -> Result<()> {
+    pub fn requeue_comfy_job_for_reattach(
+        &mut self,
+        job_id: &str,
+        remote_job_id: &str,
+    ) -> Result<bool> {
         let now = now_epoch_ms();
         let tx = self.write_tx()?;
+        let updated = tx.execute(
+            "UPDATE jobs
+             SET status = 'queued',
+                 remote_job_id = ?1,
+                 error_code = NULL,
+                 error_message = NULL,
+                 updated_at = ?2
+             WHERE id = ?3 AND backend = 'comfyui' AND status = 'uncertain'",
+            params![remote_job_id, now, job_id],
+        )?;
+        if updated > 0 {
+            bump_studio_rev_in_tx(&tx)?;
+        }
+        tx.commit()?;
+        Ok(updated > 0)
+    }
+
+    pub fn mark_comfy_job_reattached_running_as(
+        &mut self,
+        job_id: &str,
+        remote_job_id: &str,
+        worker_id: &str,
+    ) -> Result<()> {
+        let now = now_epoch_ms();
+        let tx = self.write_tx()?;
+        ensure_worker_lease_in_tx(&tx, worker_id, now)?;
+        let updated = tx.execute(
+            "UPDATE jobs
+             SET status = 'running', updated_at = ?1
+             WHERE id = ?2 AND status = 'queued' AND remote_job_id = ?3",
+            params![now, job_id, remote_job_id],
+        )?;
+        if updated == 0 {
+            return Err(UibeniError::Database(format!(
+                "job '{job_id}' could not reattach queued -> running"
+            )));
+        }
+        bump_studio_rev_in_tx(&tx)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn mark_novelai_job_sending(&mut self, job_id: &str) -> Result<()> {
+        self.mark_novelai_job_sending_inner(job_id, None)
+    }
+
+    pub fn mark_novelai_job_sending_as(&mut self, job_id: &str, worker_id: &str) -> Result<()> {
+        self.mark_novelai_job_sending_inner(job_id, Some(worker_id))
+    }
+
+    fn mark_novelai_job_sending_inner(
+        &mut self,
+        job_id: &str,
+        worker_id: Option<&str>,
+    ) -> Result<()> {
+        let now = now_epoch_ms();
+        let tx = self.write_tx()?;
+        if let Some(wid) = worker_id {
+            ensure_worker_lease_in_tx(&tx, wid, now)?;
+        }
         let updated = tx.execute(
             "UPDATE jobs SET status = 'running', updated_at = ?1
              WHERE id = ?2 AND status = 'queued'",
@@ -370,7 +506,7 @@ impl AtelierStore {
                     |row| row.get(0),
                 )
                 .optional()?;
-            if current_status.as_deref() == Some("cancelled") {
+            if matches!(current_status.as_deref(), Some("cancelled" | "cancelling")) {
                 return Err(UibeniError::Backend {
                     backend: "novelai",
                     code: "NOVELAI_CANCELLED".to_string(),
@@ -388,8 +524,27 @@ impl AtelierStore {
     }
 
     pub fn requeue_running_job_for_retry(&mut self, job_id: &str) -> Result<bool> {
+        self.requeue_running_job_for_retry_inner(job_id, None)
+    }
+
+    pub fn requeue_running_job_for_retry_as(
+        &mut self,
+        job_id: &str,
+        worker_id: &str,
+    ) -> Result<bool> {
+        self.requeue_running_job_for_retry_inner(job_id, Some(worker_id))
+    }
+
+    fn requeue_running_job_for_retry_inner(
+        &mut self,
+        job_id: &str,
+        worker_id: Option<&str>,
+    ) -> Result<bool> {
         let now = now_epoch_ms();
         let tx = self.write_tx()?;
+        if let Some(wid) = worker_id {
+            ensure_worker_lease_in_tx(&tx, wid, now)?;
+        }
         let updated = tx.execute(
             "UPDATE jobs SET status = 'queued', updated_at = ?1
              WHERE id = ?2 AND status = 'running'",
@@ -447,11 +602,17 @@ impl AtelierStore {
         };
         let now = now_epoch_ms();
         let tx = self.write_tx()?;
-        let job_meta: Option<(String, bool)> = tx
+        let job_meta: Option<(String, bool, String)> = tx
             .query_row(
-                "SELECT slot_id, auto_stage FROM jobs WHERE id = ?1",
+                "SELECT slot_id, auto_stage, status FROM jobs WHERE id = ?1",
                 params![job_id],
-                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0)),
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)? != 0,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
             )
             .optional()?;
         let expected_sql = if from_uncertain {
@@ -461,7 +622,7 @@ impl AtelierStore {
         } else {
             "UPDATE jobs
              SET status = 'completed', candidate_id = ?1, error_code = NULL, error_message = NULL, updated_at = ?2
-             WHERE id = ?3 AND status IN ('submitting', 'running')"
+             WHERE id = ?3 AND status IN ('submitting', 'running', 'cancelling')"
         };
         for candidate in candidates {
             insert_candidate_in_tx(&tx, candidate)?;
@@ -472,8 +633,8 @@ impl AtelierStore {
                 "job '{job_id}' changed state before completion (cancelled or lease fenced)"
             )));
         }
-        if let Some((slot_id, auto_stage)) = job_meta {
-            if auto_stage && candidates.len() == 1 {
+        if let Some((slot_id, auto_stage, prev_status)) = job_meta {
+            if auto_stage && prev_status != "cancelling" && candidates.len() == 1 {
                 let current = get_selection_in_tx(&tx, &slot_id)?;
                 if current.state.can_agent_update() {
                     tx.execute(
@@ -509,7 +670,7 @@ impl AtelierStore {
             "UPDATE jobs
              SET status = 'failed', error_code = ?1, error_message = ?2, diagnostic_json = COALESCE(?3, diagnostic_json), updated_at = ?4
              WHERE id = ?5
-               AND status IN ('queued', 'waiting_anchor', 'submitting', 'running', 'uncertain')",
+               AND status IN ('queued', 'waiting_anchor', 'submitting', 'running', 'cancelling', 'uncertain')",
             params![error_code, error_message, diag_str, now, job_id],
         )?;
         if updated > 0 {
@@ -557,7 +718,7 @@ impl AtelierStore {
             "UPDATE jobs
              SET status = 'uncertain', error_code = ?1, error_message = ?2, diagnostic_json = COALESCE(?3, diagnostic_json), updated_at = ?4
              WHERE id = ?5
-               AND status IN ('submitting', 'running')",
+               AND status IN ('submitting', 'running', 'cancelling')",
             params![error_code, error_message, diag_str, now, job_id],
         )?;
         if updated > 0 {
@@ -574,7 +735,27 @@ impl AtelierStore {
             "UPDATE jobs
              SET status = 'cancelled', updated_at = ?1
              WHERE id = ?2
-               AND status IN ('queued', 'waiting_anchor', 'submitting', 'running')",
+               AND status IN ('queued', 'waiting_anchor', 'submitting', 'running', 'cancelling')",
+            params![now, job_id],
+        )?;
+        if updated > 0 {
+            bump_studio_rev_in_tx(&tx)?;
+        }
+        tx.commit()?;
+        Ok(updated > 0)
+    }
+
+    pub fn mark_job_cancelling(&mut self, job_id: &str) -> Result<bool> {
+        let now = now_epoch_ms();
+        let tx = self.write_tx()?;
+        let updated = tx.execute(
+            "UPDATE jobs
+             SET status = 'cancelling',
+                 error_code = 'CANCEL_DRAINING',
+                 error_message = 'cancel requested after send; preserving in-flight result',
+                 updated_at = ?1
+             WHERE id = ?2
+               AND status IN ('submitting', 'running')",
             params![now, job_id],
         )?;
         if updated > 0 {
@@ -588,7 +769,7 @@ impl AtelierStore {
         &mut self,
         batch_id: Option<&str>,
         slot_ids: Option<&[String]>,
-    ) -> Result<(usize, Vec<JobRecord>)> {
+    ) -> Result<(usize, Vec<JobRecord>, Vec<String>)> {
         let now = now_epoch_ms();
         let slot_filter: Option<BTreeSet<&str>> =
             slot_ids.map(|ids| ids.iter().map(String::as_str).collect());
@@ -597,6 +778,7 @@ impl AtelierStore {
         let jobs = list_jobs_in_tx(&tx, batch_id)?;
         let mut cancelled = 0usize;
         let mut running_to_cancel = Vec::new();
+        let mut remote_prompts_to_cancel = Vec::new();
 
         for job in jobs {
             if let Some(ref filter) = slot_filter {
@@ -610,6 +792,11 @@ impl AtelierStore {
                         "UPDATE jobs SET status = 'cancelled', updated_at = ?1 WHERE id = ?2",
                         params![now, job.id],
                     )?;
+                    if job.backend == "comfyui" {
+                        if let Some(pid) = job.remote_job_id {
+                            remote_prompts_to_cancel.push(pid);
+                        }
+                    }
                     cancelled += 1;
                 }
                 JobStatus::Running | JobStatus::Submitting => {
@@ -622,7 +809,7 @@ impl AtelierStore {
             bump_studio_rev_in_tx(&tx)?;
         }
         tx.commit()?;
-        Ok((cancelled, running_to_cancel))
+        Ok((cancelled, running_to_cancel, remote_prompts_to_cancel))
     }
 
     pub fn list_jobs(
@@ -660,6 +847,7 @@ impl AtelierStore {
                 JobStatus::WaitingAnchor => counts.waiting_anchor = n,
                 JobStatus::Submitting => counts.submitting = n,
                 JobStatus::Running => counts.running = n,
+                JobStatus::Cancelling => counts.cancelling = n,
                 JobStatus::Completed => counts.completed = n,
                 JobStatus::Failed => counts.failed = n,
                 JobStatus::Cancelled => counts.cancelled = n,
@@ -698,7 +886,7 @@ impl AtelierStore {
         let sql = format!(
             "SELECT {JOB_SELECT_COLS}
              FROM jobs
-             WHERE status IN ('queued', 'waiting_anchor', 'submitting', 'running', 'uncertain')
+             WHERE status IN ('queued', 'waiting_anchor', 'submitting', 'running', 'cancelling', 'uncertain')
              ORDER BY created_at ASC, sample_index ASC, id ASC"
         );
         let mut stmt = self.conn.prepare(&sql)?;

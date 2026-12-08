@@ -114,7 +114,7 @@ impl AtelierStore {
                  error_code = 'WORKER_LEASE_EXPIRED',
                  error_message = 'previous worker stopped before completion; recover or inspect manually without auto-resubmitting',
                  updated_at = ?1
-             WHERE status IN ('submitting', 'running')",
+             WHERE status IN ('submitting', 'running', 'cancelling')",
             params![now],
         )?;
 
@@ -250,22 +250,27 @@ impl AtelierStore {
         Ok(true)
     }
 
-    pub fn load_export_ledger(&self) -> Result<BTreeMap<String, ExportLedgerEntry>> {
+    pub fn load_export_ledger(
+        &self,
+        target_bot_dir: &str,
+    ) -> Result<BTreeMap<String, ExportLedgerEntry>> {
         let mut stmt = self.conn.prepare(
-            "SELECT output_rel_path, slot_id, candidate_id, input_hash, format, width, height, bytes, updated_at
-             FROM export_ledger",
+            "SELECT target_bot_dir, output_rel_path, slot_id, candidate_id, input_hash, format, width, height, bytes, updated_at
+             FROM export_ledger
+             WHERE target_bot_dir = ?1",
         )?;
-        let rows = stmt.query_map([], |row| {
+        let rows = stmt.query_map(params![target_bot_dir], |row| {
             Ok(ExportLedgerEntry {
-                output_rel_path: row.get(0)?,
-                slot_id: row.get(1)?,
-                candidate_id: row.get(2)?,
-                input_hash: row.get(3)?,
-                format: row.get(4)?,
-                width: row.get::<_, i64>(5)? as u32,
-                height: row.get::<_, i64>(6)? as u32,
-                bytes: row.get::<_, i64>(7)? as usize,
-                updated_at: row.get(8)?,
+                target_bot_dir: row.get(0)?,
+                output_rel_path: row.get(1)?,
+                slot_id: row.get(2)?,
+                candidate_id: row.get(3)?,
+                input_hash: row.get(4)?,
+                format: row.get(5)?,
+                width: row.get::<_, i64>(6)? as u32,
+                height: row.get::<_, i64>(7)? as u32,
+                bytes: row.get::<_, i64>(8)? as usize,
+                updated_at: row.get(9)?,
             })
         })?;
         let mut map = BTreeMap::new();
@@ -284,9 +289,9 @@ impl AtelierStore {
         for e in entries {
             tx.execute(
                 "INSERT INTO export_ledger (
-                    output_rel_path, slot_id, candidate_id, input_hash, format, width, height, bytes, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                 ON CONFLICT(output_rel_path) DO UPDATE SET
+                    target_bot_dir, output_rel_path, slot_id, candidate_id, input_hash, format, width, height, bytes, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(target_bot_dir, output_rel_path) DO UPDATE SET
                    slot_id = excluded.slot_id,
                    candidate_id = excluded.candidate_id,
                    input_hash = excluded.input_hash,
@@ -296,6 +301,7 @@ impl AtelierStore {
                    bytes = excluded.bytes,
                    updated_at = excluded.updated_at",
                 params![
+                    e.target_bot_dir,
                     e.output_rel_path,
                     e.slot_id,
                     e.candidate_id,
@@ -312,7 +318,11 @@ impl AtelierStore {
         Ok(())
     }
 
-    pub fn delete_export_ledger_paths(&mut self, paths: &[String]) -> Result<usize> {
+    pub fn delete_export_ledger_paths(
+        &mut self,
+        target_bot_dir: &str,
+        paths: &[String],
+    ) -> Result<usize> {
         if paths.is_empty() {
             return Ok(0);
         }
@@ -320,8 +330,8 @@ impl AtelierStore {
         let mut deleted = 0usize;
         for p in paths {
             deleted += tx.execute(
-                "DELETE FROM export_ledger WHERE output_rel_path = ?1",
-                params![p],
+                "DELETE FROM export_ledger WHERE target_bot_dir = ?1 AND output_rel_path = ?2",
+                params![target_bot_dir, p],
             )?;
         }
         tx.commit()?;

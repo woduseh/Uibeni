@@ -7,9 +7,11 @@ use crate::{
         load_manifest, sanitize_workspace_rel_path, AxisItem, ExportFormat, OutfitManifestSpec,
         SelectionState, SlotRole, StudioManifest,
     },
-    paths::path_to_clean_string,
+    paths::{clean_display_path, path_to_clean_string},
     planner::{resolve_slot_plan, ResolvedSlot},
-    store::{now_epoch_ms, AtelierStore, CandidateRecord, CropRect, ExportLedgerEntry},
+    store::{
+        now_epoch_ms, runtime_dir, AtelierStore, CandidateRecord, CropRect, ExportLedgerEntry,
+    },
     write_atomic,
 };
 use image::{DynamicImage, GenericImageView, ImageFormat};
@@ -249,17 +251,38 @@ fn compute_export_input_hash(
     Ok(sha256_hex(&serde_json::to_vec(&payload)?))
 }
 
+fn normalize_target_ledger_key(target_bot_dir: &Path) -> String {
+    let cleaned = clean_display_path(target_bot_dir).replace('\\', "/");
+    let trimmed = cleaned.trim_end_matches('/');
+    if cfg!(windows) {
+        trimmed.to_ascii_lowercase()
+    } else {
+        trimmed.to_string()
+    }
+}
+
 pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result<ExportReport> {
     let manifest = load_manifest(workspace_dir)?;
     let target = manifest.target.as_ref().ok_or_else(|| {
         UibeniError::Export("uibeni.yaml has no 'target' section configured".to_string())
     })?;
     let target_bot_dir = resolve_target_dir(workspace_dir, &target.uifumi_bot_dir);
+    let target_ledger_key = normalize_target_ledger_key(&target_bot_dir);
     let plan = resolve_slot_plan(&manifest)?;
 
-    let mut store = AtelierStore::open(workspace_dir)?;
-    let selections = store.list_selections()?;
-    let ledger = store.load_export_ledger()?;
+    let mut store_opt = if options.dry_run {
+        AtelierStore::open_read_only(workspace_dir)?
+    } else {
+        Some(AtelierStore::open(workspace_dir)?)
+    };
+    let selections = match store_opt.as_ref() {
+        Some(store) => store.list_selections()?,
+        None => BTreeMap::new(),
+    };
+    let ledger = match store_opt.as_ref() {
+        Some(store) => store.load_export_ledger(&target_ledger_key)?,
+        None => BTreeMap::new(),
+    };
     let slot_filter: Option<BTreeSet<&str>> = options
         .slot_ids
         .as_ref()
@@ -316,8 +339,14 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
         pending_slots.push((slot, norm_output, sel_label, candidate_id, crop));
     }
 
-    let mut candidates_map = store.get_candidates_by_ids(&needed_cand_ids)?;
-    let rt_dir = store.runtime_dir();
+    let mut candidates_map = match store_opt.as_ref() {
+        Some(store) => store.get_candidates_by_ids(&needed_cand_ids)?,
+        None => BTreeMap::new(),
+    };
+    let rt_dir = store_opt
+        .as_ref()
+        .map(AtelierStore::runtime_dir)
+        .unwrap_or_else(|| runtime_dir(workspace_dir));
     let mut jobs: Vec<ExportJobSpec> = Vec::with_capacity(pending_slots.len());
 
     for (slot, norm_output, sel_label, candidate_id, crop) in pending_slots {
@@ -413,6 +442,7 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
                     }
                     .to_string();
                     let entry = ExportLedgerEntry {
+                        target_bot_dir: target_ledger_key.clone(),
                         output_rel_path: spec.norm_output.clone(),
                         slot_id: spec.slot.id.clone(),
                         candidate_id: spec.cand.id.clone(),
@@ -519,7 +549,9 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
     }
 
     if !options.dry_run && !ledger_updates.is_empty() {
-        store.upsert_export_ledger_entries(&ledger_updates)?;
+        if let Some(store) = store_opt.as_mut() {
+            store.upsert_export_ledger_entries(&ledger_updates)?;
+        }
     }
 
     let mut orphaned_outputs = Vec::new();
@@ -540,7 +572,9 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
                     pruned_orphans.push(rel.clone());
                 }
             }
-            store.delete_export_ledger_paths(&pruned_orphans)?;
+            if let Some(store) = store_opt.as_mut() {
+                store.delete_export_ledger_paths(&target_ledger_key, &pruned_orphans)?;
+            }
         }
     }
 
@@ -1705,5 +1739,119 @@ rules:
         assert_eq!(after_remove_lock.slots.len(), 1);
         assert!(after_remove_lock.slots.contains_key("Hero_Default"));
         assert!(!after_remove_lock.slots.contains_key("Hero_Smile"));
+    }
+
+    #[test]
+    fn export_ledger_is_scoped_per_target_bot_dir() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("atelier");
+        let bot_a = dir.path().join("bot_a");
+        let bot_b = dir.path().join("bot_b");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&bot_a).unwrap();
+        fs::create_dir_all(&bot_b).unwrap();
+
+        let write_manifest = |target_dir: &Path, include_b: bool| {
+            let slot_b_block = if include_b {
+                "  - id: Slot_B\n    role: inline\n"
+            } else {
+                ""
+            };
+            let yaml = format!(
+                "version: 1\nname: scoped-ledger\ntarget:\n  uifumi_bot_dir: \"{}\"\n  format:\n    kind: webp_lossy\n    quality: 88\nslots:\n  - id: Slot_A\n    role: inline\n{slot_b_block}",
+                target_dir.to_string_lossy().replace('\\', "/")
+            );
+            fs::write(ws.join("uibeni.yaml"), yaml).unwrap();
+        };
+
+        write_manifest(&bot_a, true);
+
+        let mut store = AtelierStore::open(&ws).unwrap();
+        let png_a = png_with_secret_text_chunk(64, 64, 255, "a");
+        let png_b = png_with_secret_text_chunk(64, 64, 255, "b");
+        write_atomic(
+            &store.runtime_dir().join("candidates/Slot_A/cand_a.png"),
+            &png_a,
+        )
+        .unwrap();
+        write_atomic(
+            &store.runtime_dir().join("candidates/Slot_B/cand_b.png"),
+            &png_b,
+        )
+        .unwrap();
+        store
+            .insert_candidate_standalone(&make_cand(
+                "cand_a",
+                "Slot_A",
+                "candidates/Slot_A/cand_a.png",
+                &png_a,
+                64,
+                64,
+            ))
+            .unwrap();
+        store
+            .insert_candidate_standalone(&make_cand(
+                "cand_b",
+                "Slot_B",
+                "candidates/Slot_B/cand_b.png",
+                &png_b,
+                64,
+                64,
+            ))
+            .unwrap();
+        store.lock_pick("Slot_A", "cand_a").unwrap();
+        store.lock_pick("Slot_B", "cand_b").unwrap();
+        drop(store);
+
+        let rep_a = export_workspace(&ws, &ExportOptions::default()).unwrap();
+        assert_eq!(rep_a.exported_count, 2);
+        assert!(bot_a.join("assets/other/image/Slot_A.webp").is_file());
+        assert!(bot_a.join("assets/other/image/Slot_B.webp").is_file());
+
+        // Switch target to bot_b (with Slot_B removed from manifest) and place pre-existing files in bot_b.
+        write_manifest(&bot_b, false);
+        let bot_b_a = bot_b.join("assets/other/image/Slot_A.webp");
+        let bot_b_unrelated = bot_b.join("assets/other/image/Slot_B.webp");
+        fs::create_dir_all(bot_b_a.parent().unwrap()).unwrap();
+        fs::write(&bot_b_a, b"stale-file-in-bot-b").unwrap();
+        fs::write(&bot_b_unrelated, b"keep-me-in-bot-b").unwrap();
+
+        let rep_b = export_workspace(
+            &ws,
+            &ExportOptions {
+                prune_orphans: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(rep_b.exported_count, 1);
+        assert_eq!(
+            rep_b.unchanged_count, 0,
+            "bot_a ledger must not skip writing into bot_b"
+        );
+        assert_eq!(rep_b.items[0].status, "updated");
+        assert_ne!(fs::read(&bot_b_a).unwrap(), b"stale-file-in-bot-b");
+        assert!(
+            rep_b.pruned_orphans.is_empty(),
+            "bot_a orphan ledger must not prune files in bot_b"
+        );
+        assert!(bot_b_unrelated.is_file());
+
+        // Switch back to bot_a (still without Slot_B): bot_a's own Slot_B.webp IS pruned.
+        write_manifest(&bot_a, false);
+        let rep_a_prune = export_workspace(
+            &ws,
+            &ExportOptions {
+                prune_orphans: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            rep_a_prune.pruned_orphans,
+            vec!["assets/other/image/Slot_B.webp".to_string()]
+        );
+        assert!(!bot_a.join("assets/other/image/Slot_B.webp").exists());
+        assert!(bot_b_unrelated.is_file());
     }
 }

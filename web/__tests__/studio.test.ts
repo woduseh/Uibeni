@@ -150,6 +150,7 @@ function makeTestSnapshot(): StudioSnapshot {
         queued: 0,
         submitting: 0,
         running: 0,
+        cancelling: 0,
         completed: 0,
         failed: 0,
         cancelled: 0,
@@ -186,6 +187,16 @@ describe('cropMath', () => {
 
     const resizedH = applyHeightWithRatio(resizedW, 0.6, lockedNorm);
     expect((resizedH.w * 832) / (resizedH.h * 1216)).toBeCloseTo(4 / 5, 1);
+
+    const landscapeRatio = 1216 / 832;
+    const lockedSquare = presetNormalizedRatio('1:1', landscapeRatio);
+    expect(lockedSquare).not.toBeNull();
+    const landscapeSquare = computeAspectPresetRect('1:1', landscapeRatio);
+    const clampedAtMaxW = applyWidthWithRatio(landscapeSquare, 1.0, lockedSquare);
+    expect((clampedAtMaxW.w * 1216) / (clampedAtMaxW.h * 832)).toBeCloseTo(1, 3);
+    expect(clampedAtMaxW.h).toBeLessThanOrEqual(1);
+    const clampedAtMaxH = applyHeightWithRatio(landscapeSquare, 1.0, lockedSquare);
+    expect((clampedAtMaxH.w * 1216) / (clampedAtMaxH.h * 832)).toBeCloseTo(1, 3);
   });
 });
 
@@ -222,6 +233,25 @@ describe('boardLogic & slotStatusText', () => {
     );
     expect(navigateBoardKey('down', 'Char_School_Smile', snap.slots, layout)).toBe('Icon_Main');
     expect(navigateBoardKey('up', 'Char_Home_Default', snap.slots, layout)).toBe('Icon_Main');
+
+    const multiSlots: StudioSlotView[] = [
+      makeSlot('S_Home_Smile_A', {
+        axis_values: { emotion: 'Smile', outfit: 'Home', pose: 'A' },
+      }),
+      makeSlot('S_Home_Smile_B', {
+        axis_values: { emotion: 'Smile', outfit: 'Home', pose: 'B' },
+      }),
+    ];
+    const multiLayout = buildMatrixLayout(
+      multiSlots,
+      multiSlots,
+      { outfit: ['Home'], emotion: ['Smile'], pose: ['A', 'B'] },
+      'outfit',
+      'emotion',
+    );
+    expect(navigateBoardKey('right', 'S_Home_Smile_A', multiSlots, multiLayout)).toBe(
+      'S_Home_Smile_B',
+    );
   });
 
   it('computes parameter diffs between candidates and patches thumbnails immutably', () => {
@@ -296,6 +326,9 @@ describe('boardLogic & slotStatusText', () => {
     const plainStaged = snap.slots.find((s) => s.id === 'Char_School_Smile');
     expect(withRefine && slotStatusText(withRefine)).toBe('리파인 대기');
     expect(plainStaged && slotStatusText(plainStaged)).toBe('가승인');
+    expect(slotStatusText(makeSlot('Draining', { active_job_status: 'cancelling' }))).toBe(
+      '결과 보존 중',
+    );
   });
 
   it('recomputes has_unreviewed_refine and dependent winner refs during optimistic recalcSnapshot', () => {

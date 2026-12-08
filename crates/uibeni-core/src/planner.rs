@@ -90,6 +90,7 @@ pub fn resolve_slot_plan(manifest: &StudioManifest) -> Result<SlotPlanSummary> {
     }
 
     let mut slots_by_id: BTreeMap<String, ResolvedSlot> = BTreeMap::new();
+    let mut slot_ids_ci: BTreeMap<String, String> = BTreeMap::new();
 
     for rule in &manifest.rules {
         validate_rule_conditions(manifest, rule)?;
@@ -103,6 +104,13 @@ pub fn resolve_slot_plan(manifest: &StudioManifest) -> Result<SlotPlanSummary> {
             if slots_by_id.contains_key(&slot_id) {
                 return Err(UibeniError::DuplicateSlot(slot_id));
             }
+            let slot_id_lower = slot_id.to_ascii_lowercase();
+            if let Some(prev_id) = slot_ids_ci.get(&slot_id_lower) {
+                return Err(UibeniError::Manifest(format!(
+                    "slot id '{slot_id}' collides case-insensitively with '{prev_id}' on Windows filesystems"
+                )));
+            }
+            slot_ids_ci.insert(slot_id_lower, slot_id.clone());
 
             let mut slot_profile = rule
                 .profile
@@ -205,7 +213,30 @@ pub fn resolve_slot_plan(manifest: &StudioManifest) -> Result<SlotPlanSummary> {
         if slots_by_id.contains_key(&slot.id) {
             return Err(UibeniError::DuplicateSlot(slot.id));
         }
+        let slot_id_lower = slot.id.to_ascii_lowercase();
+        if let Some(prev_id) = slot_ids_ci.get(&slot_id_lower) {
+            return Err(UibeniError::Manifest(format!(
+                "slot id '{}' collides case-insensitively with '{prev_id}' on Windows filesystems",
+                slot.id
+            )));
+        }
+        slot_ids_ci.insert(slot_id_lower, slot.id.clone());
         slots_by_id.insert(slot.id.clone(), slot);
+    }
+
+    let mut output_paths_ci: BTreeMap<String, String> = BTreeMap::new();
+    for (slot_id, slot) in &slots_by_id {
+        if slot.role == SlotRole::Reference {
+            continue;
+        }
+        let norm_out = slot.output_rel_path.replace('\\', "/").to_ascii_lowercase();
+        if let Some(prev_id) = output_paths_ci.get(&norm_out) {
+            return Err(UibeniError::Manifest(format!(
+                "duplicate output_rel_path '{}' shared by slots '{}' and '{}'",
+                slot.output_rel_path, prev_id, slot_id
+            )));
+        }
+        output_paths_ci.insert(norm_out, slot_id.clone());
     }
 
     let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
@@ -1123,5 +1154,59 @@ slots:
         // Bespoke slots carry optional fixed seed.
         assert_eq!(seed_of("Bespoke_Hero"), Some(424242));
         assert_eq!(seed_of("Bespoke_Random"), None);
+    }
+
+    #[test]
+    fn rejects_case_insensitive_slot_id_and_duplicate_output_path_collisions() {
+        let case_collision_yaml = r#"
+version: 1
+name: case-collision
+slots:
+  - id: Hero_Default
+  - id: hero_default
+"#;
+        let case_manifest = parse_manifest(case_collision_yaml).unwrap();
+        let case_err = resolve_slot_plan(&case_manifest).unwrap_err().to_string();
+        assert!(
+            case_err.to_ascii_lowercase().contains("case-insensitive"),
+            "err={case_err}"
+        );
+
+        let dup_output_yaml = r#"
+version: 1
+name: dup-output
+slots:
+  - id: Hero_A
+    role: inline
+    output_path: assets/other/image/shared.webp
+  - id: Hero_B
+    role: inline
+    output_path: assets/other/image/SHARED.webp
+"#;
+        let dup_manifest = parse_manifest(dup_output_yaml).unwrap();
+        let dup_err = resolve_slot_plan(&dup_manifest).unwrap_err().to_string();
+        assert!(
+            dup_err.contains("duplicate output_rel_path"),
+            "err={dup_err}"
+        );
+
+        let dup_icon_yaml = r#"
+version: 1
+name: dup-icon
+target:
+  uifumi_bot_dir: ../bot
+  icon_path: assets/icon/image/main.png
+slots:
+  - id: Icon_One
+    role: icon
+  - id: Icon_Two
+    role: icon
+"#;
+        let icon_manifest = parse_manifest(dup_icon_yaml).unwrap();
+        let icon_err = resolve_slot_plan(&icon_manifest).unwrap_err().to_string();
+        assert!(
+            icon_err.contains("duplicate output_rel_path"),
+            "err={icon_err}"
+        );
     }
 }

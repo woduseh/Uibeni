@@ -19,7 +19,7 @@ use std::{
 pub const UIBENI_RUNTIME_DIR: &str = ".uibeni";
 pub const QUEUE_DB_FILENAME: &str = "queue.db";
 pub const DEFAULT_LEASE_TTL_MS: i64 = 15_000;
-pub const SCHEMA_VERSION: i32 = 4;
+pub const SCHEMA_VERSION: i32 = 5;
 
 pub(super) const JOB_SELECT_COLS: &str =
     "id, batch_id, slot_id, profile_path, backend, sample_index, seed,
@@ -41,6 +41,7 @@ pub enum JobStatus {
     WaitingAnchor,
     Submitting,
     Running,
+    Cancelling,
     Completed,
     Failed,
     Cancelled,
@@ -54,6 +55,7 @@ impl JobStatus {
             Self::WaitingAnchor => "waiting_anchor",
             Self::Submitting => "submitting",
             Self::Running => "running",
+            Self::Cancelling => "cancelling",
             Self::Completed => "completed",
             Self::Failed => "failed",
             Self::Cancelled => "cancelled",
@@ -67,6 +69,7 @@ impl JobStatus {
             "waiting_anchor" => Ok(Self::WaitingAnchor),
             "submitting" => Ok(Self::Submitting),
             "running" => Ok(Self::Running),
+            "cancelling" => Ok(Self::Cancelling),
             "completed" => Ok(Self::Completed),
             "failed" => Ok(Self::Failed),
             "cancelled" => Ok(Self::Cancelled),
@@ -322,6 +325,8 @@ pub struct QueueCounts {
     pub waiting_anchor: usize,
     pub submitting: usize,
     pub running: usize,
+    #[serde(default)]
+    pub cancelling: usize,
     pub completed: usize,
     pub failed: usize,
     pub cancelled: usize,
@@ -339,6 +344,7 @@ pub struct SlotLastError {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportLedgerEntry {
+    pub target_bot_dir: String,
     pub output_rel_path: String,
     pub slot_id: String,
     pub candidate_id: String,
@@ -600,7 +606,7 @@ fn init_and_migrate_schema(conn: &Connection) -> Result<()> {
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
          );
-         INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('schema_version', '4');
+         INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('schema_version', '5');
          INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('queue_paused', '0');
          INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('studio_rev', '1');
 
@@ -672,7 +678,8 @@ fn init_and_migrate_schema(conn: &Connection) -> Result<()> {
          );
 
          CREATE TABLE IF NOT EXISTS export_ledger (
-            output_rel_path TEXT PRIMARY KEY,
+            target_bot_dir TEXT NOT NULL,
+            output_rel_path TEXT NOT NULL,
             slot_id TEXT NOT NULL,
             candidate_id TEXT NOT NULL,
             input_hash TEXT NOT NULL,
@@ -680,7 +687,8 @@ fn init_and_migrate_schema(conn: &Connection) -> Result<()> {
             width INTEGER NOT NULL,
             height INTEGER NOT NULL,
             bytes INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (target_bot_dir, output_rel_path)
          );
 
          CREATE TABLE IF NOT EXISTS upload_cache (
@@ -720,6 +728,7 @@ fn init_and_migrate_schema(conn: &Connection) -> Result<()> {
             "worker_lease",
             &[("event_port", "INTEGER"), ("event_token", "TEXT")],
         )?;
+        migrate_export_ledger_v5(conn)?;
 
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs (status, created_at);
@@ -731,9 +740,9 @@ fn init_and_migrate_schema(conn: &Connection) -> Result<()> {
              CREATE INDEX IF NOT EXISTS idx_candidates_slot_rejected ON candidates (slot_id, rejected, created_at);
              CREATE INDEX IF NOT EXISTS idx_candidates_sha256 ON candidates (sha256);
              CREATE INDEX IF NOT EXISTS idx_candidates_job ON candidates (job_id);
-             INSERT INTO schema_meta (key, value) VALUES ('schema_version', '4')
-               ON CONFLICT(key) DO UPDATE SET value = '4';
-             PRAGMA user_version = 4;",
+             INSERT INTO schema_meta (key, value) VALUES ('schema_version', '5')
+               ON CONFLICT(key) DO UPDATE SET value = '5';
+             PRAGMA user_version = 5;",
         )?;
         Ok(())
     })();
@@ -748,6 +757,38 @@ fn init_and_migrate_schema(conn: &Connection) -> Result<()> {
             Err(err)
         }
     }
+}
+
+fn migrate_export_ledger_v5(conn: &Connection) -> Result<()> {
+    let mut has_target_dir = false;
+    {
+        let mut stmt = conn.prepare("PRAGMA table_info(export_ledger)")?;
+        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
+        for row in rows {
+            if row? == "target_bot_dir" {
+                has_target_dir = true;
+            }
+        }
+    }
+    if !has_target_dir {
+        conn.execute_batch(
+            "DROP TABLE IF EXISTS export_ledger;
+             CREATE TABLE export_ledger (
+                target_bot_dir TEXT NOT NULL,
+                output_rel_path TEXT NOT NULL,
+                slot_id TEXT NOT NULL,
+                candidate_id TEXT NOT NULL,
+                input_hash TEXT NOT NULL,
+                format TEXT NOT NULL,
+                width INTEGER NOT NULL,
+                height INTEGER NOT NULL,
+                bytes INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (target_bot_dir, output_rel_path)
+             );",
+        )?;
+    }
+    Ok(())
 }
 
 fn ensure_table_columns(conn: &Connection, table: &str, columns: &[(&str, &str)]) -> Result<()> {
@@ -1488,5 +1529,90 @@ mod tests {
         for h in handles {
             h.join().unwrap();
         }
+    }
+
+    #[test]
+    fn worker_lease_fencing_blocks_stale_worker_claims_and_state_transitions() {
+        let dir = tempdir().unwrap();
+        let mut store = AtelierStore::open(dir.path()).unwrap();
+
+        let (acq_a, _) = store.acquire_lease("worker-a", 101, 15_000).unwrap();
+        assert!(acq_a);
+        store
+            .enqueue_batch(&[sample_job("j-fence-1", "S1", "novelai", vec![])])
+            .unwrap();
+
+        store.force_expire_lease_for_test().unwrap();
+        let (acq_b, _) = store.acquire_lease("worker-b", 202, 15_000).unwrap();
+        assert!(acq_b);
+
+        let claim_err = store
+            .claim_next_queued_job_for_backend_as("novelai", "worker-a")
+            .unwrap_err();
+        assert!(
+            matches!(claim_err, UibeniError::Backend { ref code, .. } if code == "WORKER_LEASE_LOST"),
+            "err={claim_err:?}"
+        );
+
+        let claimed = store
+            .claim_next_queued_job_for_backend_as("novelai", "worker-b")
+            .unwrap()
+            .expect("worker-b claims queued job");
+        assert_eq!(claimed.id, "j-fence-1");
+
+        let send_err = store
+            .mark_novelai_job_sending_as("j-fence-1", "worker-a")
+            .unwrap_err();
+        assert!(
+            matches!(send_err, UibeniError::Backend { ref code, .. } if code == "WORKER_LEASE_LOST"),
+            "err={send_err:?}"
+        );
+
+        store
+            .mark_novelai_job_sending_as("j-fence-1", "worker-b")
+            .unwrap();
+        assert_eq!(
+            store.get_job("j-fence-1").unwrap().unwrap().status,
+            JobStatus::Running
+        );
+    }
+
+    #[test]
+    fn gc_preserves_rejected_candidate_referenced_by_active_refine_job() {
+        let dir = tempdir().unwrap();
+        let mut store = AtelierStore::open(dir.path()).unwrap();
+
+        let parent = sample_candidate("cand-parent", "Hero");
+        store.insert_candidate_standalone(&parent).unwrap();
+        store
+            .reject_candidates("Hero", &["cand-parent".into()], false)
+            .unwrap();
+
+        let mut refine = sample_job("job-refine", "Hero", "comfyui", vec![]);
+        refine.stage = "refine".into();
+        refine.parent_candidate_id = Some("cand-parent".into());
+        store.enqueue_batch(&[refine]).unwrap();
+
+        assert!(store
+            .list_unreferenced_rejected_candidates()
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .claim_and_delete_unreferenced_rejected_candidates()
+            .unwrap()
+            .is_empty());
+        assert!(store.get_candidate("cand-parent").unwrap().is_some());
+
+        store.mark_job_cancelled("job-refine").unwrap();
+        let victims = store
+            .claim_and_delete_unreferenced_rejected_candidates()
+            .unwrap();
+        assert_eq!(victims.len(), 1);
+        assert_eq!(victims[0].id, "cand-parent");
+        assert!(store.get_candidate("cand-parent").unwrap().is_none());
+        assert!(store
+            .claim_and_delete_unreferenced_rejected_candidates()
+            .unwrap()
+            .is_empty());
     }
 }

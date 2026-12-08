@@ -22,6 +22,8 @@ function jobStatusLabel(status: JobRecord['status']): string {
       return '전송 중';
     case 'running':
       return '생성 중';
+    case 'cancelling':
+      return '결과 보존 중';
     case 'completed':
       return '완료';
     case 'failed':
@@ -43,6 +45,7 @@ function jobStatusClass(status: JobRecord['status']): string {
       return 'tone-warn';
     case 'running':
     case 'submitting':
+    case 'cancelling':
       return 'tone-gold';
     default:
       return 'tone-muted';
@@ -61,11 +64,19 @@ export function QueueDrawer({
 }: QueueDrawerProps) {
   if (!open) return null;
 
-  const { counts, lease, paused, recent_jobs, live_progress } = queue;
-  const activeTotal = counts.queued + counts.running + counts.submitting + counts.waiting_anchor;
+  const { counts, lease, paused, recent_jobs, live_progress, live_progress_by_slot } = queue;
+  const activeTotal =
+    counts.queued + counts.running + counts.submitting + counts.cancelling + counts.waiting_anchor;
+  const activeProgressList = Object.values(live_progress_by_slot ?? {});
+  const progressList =
+    activeProgressList.length > 0 ? activeProgressList : live_progress ? [live_progress] : [];
   const progressText =
-    live_progress && live_progress.max_steps > 0
-      ? ` · ${live_progress.slot_id} ${live_progress.step}/${live_progress.max_steps} 스텝`
+    progressList.length > 0
+      ? ` · ${progressList
+          .map((lp) =>
+            lp.max_steps > 0 ? `${lp.slot_id} ${lp.step}/${lp.max_steps}` : `${lp.slot_id} 실행`,
+          )
+          .join(' | ')}`
       : '';
 
   return (
@@ -150,6 +161,9 @@ export function QueueDrawer({
         <span>대기 {counts.queued}</span>
         <span>앵커 대기 {counts.waiting_anchor}</span>
         <span>실행 {counts.running + counts.submitting}</span>
+        {counts.cancelling > 0 ? (
+          <span className="tone-gold">결과 보존 중 {counts.cancelling}</span>
+        ) : null}
         <span className="tone-ok">완료 {counts.completed}</span>
         {counts.failed > 0 ? <span className="tone-beni">실패 {counts.failed}</span> : null}
         {counts.uncertain > 0 ? (

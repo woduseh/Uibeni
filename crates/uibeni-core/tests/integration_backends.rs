@@ -595,6 +595,7 @@ rules:
             profile: Some("profiles/bad.yaml".into()),
             slot_filter: None,
             preflight: true,
+            refresh_cache: false,
         },
         Some(&runtime),
     )
@@ -614,6 +615,7 @@ rules:
             profile: None,
             slot_filter: None,
             preflight: true,
+            refresh_cache: false,
         },
         Some(&runtime),
     )
@@ -1416,6 +1418,7 @@ fn seed_params_override_provenance_unreject_and_per_class_preflight() {
             profile: None,
             slot_filter: None,
             preflight: true,
+            refresh_cache: false,
         },
         Some(&runtime),
     )
@@ -1768,6 +1771,413 @@ base_caption: "1girl, solo"
     let store = AtelierStore::open_read_only(ws).unwrap().unwrap();
     let cands = store.list_candidates("Hero_default", false).unwrap();
     assert_eq!(cands.len(), 1);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+#[test]
+fn novelai_in_flight_cancel_drains_and_preserves_paid_candidate_without_auto_stage() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", server.server_addr());
+
+    let request_arrived = Arc::new(AtomicBool::new(false));
+    let allow_response = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let arrived_bg = Arc::clone(&request_arrived);
+    let allow_bg = Arc::clone(&allow_response);
+    let stop_bg = Arc::clone(&stop);
+    let sample_zip = zip_single_png(&make_png_bytes(320, 480, [110, 170, 230, 255]));
+
+    let handle = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            let Ok(Some(req)) = server.recv_timeout(std::time::Duration::from_millis(40)) else {
+                continue;
+            };
+            if req.url() == "/ai/generate-image" {
+                arrived_bg.store(true, Ordering::SeqCst);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+                while !allow_bg.load(Ordering::SeqCst) && std::time::Instant::now() < deadline {
+                    thread::sleep(std::time::Duration::from_millis(20));
+                }
+                let resp = Response::from_data(sample_zip.clone())
+                    .with_header(Header::from_bytes("Content-Type", "application/zip").unwrap());
+                let _ = req.respond(resp);
+            } else {
+                let _ = req.respond(Response::from_string("not found").with_status_code(404));
+            }
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let ws = dir.path();
+    fs::create_dir_all(ws.join("profiles")).unwrap();
+    fs::write(
+        ws.join("uibeni.yaml"),
+        "version: 1\nname: nai-drain-cancel\ndefault_profile: profiles/nai.yaml\nrules:\n  - id_template: \"Hero_default\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("profiles/nai.yaml"),
+        "backend: novelai\nmodel: nai-diffusion-5-full\nwidth: 832\nheight: 1216\nsteps: 24\njitter_min_ms: 0\njitter_max_ms: 0\nbase_caption: \"1girl, solo\"\n",
+    )
+    .unwrap();
+
+    let runtime = RuntimeConfig::for_tests(
+        base_url,
+        Some("pst-fake".into()),
+        "http://127.0.0.1:1".into(),
+    );
+
+    handle_batch(
+        &BatchRequest {
+            workspace_dir: ws.to_string_lossy().to_string(),
+            action: "enqueue".into(),
+            slot_ids: Some(vec!["Hero_default".into()]),
+            samples_per_slot: Some(1),
+            auto_stage: Some(true),
+            max_anlas: Some(0),
+            ..Default::default()
+        },
+        &runtime,
+        &WorkerLauncher::None,
+    )
+    .unwrap();
+
+    let ws_worker = ws.to_path_buf();
+    let rt_worker = runtime.clone();
+    let worker = thread::spawn(move || {
+        uibeni_core::worker::run_worker_until_idle(
+            &ws_worker,
+            &rt_worker,
+            &WorkerOptions {
+                lease_ttl_ms: 15_000,
+                heartbeat_interval_ms: 200,
+                min_jitter_floor_ms: 0,
+                enable_event_stream: false,
+            },
+        )
+        .unwrap()
+    });
+
+    let wait_start = std::time::Instant::now();
+    while !request_arrived.load(Ordering::SeqCst)
+        && wait_start.elapsed() < std::time::Duration::from_secs(3)
+    {
+        thread::sleep(std::time::Duration::from_millis(15));
+    }
+    assert!(request_arrived.load(Ordering::SeqCst));
+
+    let cancel_res = handle_batch(
+        &BatchRequest {
+            workspace_dir: ws.to_string_lossy().to_string(),
+            action: "cancel".into(),
+            ..Default::default()
+        },
+        &runtime,
+        &WorkerLauncher::None,
+    )
+    .unwrap();
+    assert_eq!(cancel_res["draining_running"], json!(1));
+    assert_eq!(cancel_res["counts"]["cancelling"], json!(1));
+
+    allow_response.store(true, Ordering::SeqCst);
+    let report = worker.join().unwrap();
+    assert_eq!(report.completed, 1);
+
+    let store = AtelierStore::open_read_only(ws).unwrap().unwrap();
+    let cands = store.list_candidates("Hero_default", false).unwrap();
+    assert_eq!(
+        cands.len(),
+        1,
+        "already-paid NovelAI response must be preserved as candidate"
+    );
+    assert_eq!(
+        store.get_selection("Hero_default").unwrap().state,
+        uibeni_core::manifest::SelectionState::Empty,
+        "cancelling job must not auto_stage over user selection"
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+#[test]
+fn comfyui_batch_recover_reattaches_pending_prompt_without_resubmitting() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", server.server_addr());
+
+    let prompt_hits = Arc::new(AtomicUsize::new(0));
+    let upload_hits = Arc::new(AtomicUsize::new(0));
+    let queue_checked = Arc::new(AtomicBool::new(false));
+    let stop = Arc::new(AtomicBool::new(false));
+
+    let prompt_bg = Arc::clone(&prompt_hits);
+    let upload_bg = Arc::clone(&upload_hits);
+    let queue_bg = Arc::clone(&queue_checked);
+    let stop_bg = Arc::clone(&stop);
+    let out_png = make_png_bytes(128, 128, [60, 210, 140, 255]);
+
+    let handle = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            let Ok(Some(req)) = server.recv_timeout(std::time::Duration::from_millis(40)) else {
+                continue;
+            };
+            let url = req.url().to_string();
+            if url == "/prompt" {
+                prompt_bg.fetch_add(1, Ordering::SeqCst);
+                let _ = req.respond(Response::from_string(r#"{"prompt_id":"pid-unexpected"}"#));
+            } else if url == "/upload/image" {
+                upload_bg.fetch_add(1, Ordering::SeqCst);
+                let _ = req.respond(Response::from_string(r#"{"name":"x.png","subfolder":""}"#));
+            } else if url == "/queue" {
+                queue_bg.store(true, Ordering::SeqCst);
+                let body = json!({
+                    "queue_running": [[0, "pid-reattach-1"]],
+                    "queue_pending": []
+                })
+                .to_string();
+                let _ = req.respond(Response::from_string(body));
+            } else if url == "/history/pid-reattach-1" {
+                if !queue_bg.load(Ordering::SeqCst) {
+                    // First poll during batch_recover sees pending; queue check confirms it is active.
+                    let _ = req.respond(Response::from_string("{}"));
+                } else {
+                    let body = json!({
+                        "pid-reattach-1": {
+                            "status": { "status_str": "success", "messages": [] },
+                            "outputs": {
+                                "9": { "images": [{ "filename": "reattached.png", "subfolder": "", "type": "output" }] }
+                            }
+                        }
+                    })
+                    .to_string();
+                    let _ = req.respond(Response::from_string(body));
+                }
+            } else if url.starts_with("/view?") {
+                let _ = req.respond(Response::from_data(out_png.clone()));
+            } else {
+                let _ = req.respond(Response::from_string("not found").with_status_code(404));
+            }
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let ws = dir.path();
+    fs::create_dir_all(ws.join("profiles")).unwrap();
+    fs::create_dir_all(ws.join("workflows")).unwrap();
+    fs::write(
+        ws.join("workflows/simple.json"),
+        r#"{ "3": { "class_type": "KSampler", "inputs": { "seed": 0 } }, "9": { "class_type": "SaveImage", "inputs": {} } }"#,
+    )
+    .unwrap();
+    fs::write(
+        ws.join("profiles/comfy.yaml"),
+        "backend: comfyui\nworkflow: workflows/simple.json\noutput_node: \"9\"\npoll_interval_ms: 50\nbindings:\n  \"3.inputs.seed\": \"@seed\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("uibeni.yaml"),
+        "version: 1\nname: comfy-reattach\ndefault_profile: profiles/comfy.yaml\nrules:\n  - id_template: \"Hero_default\"\n",
+    )
+    .unwrap();
+
+    let mut store = AtelierStore::open(ws).unwrap();
+    store
+        .enqueue_batch(&[NewJobInput {
+            id: "job-reattach".into(),
+            batch_id: "b-reattach".into(),
+            slot_id: "Hero_default".into(),
+            profile_path: "profiles/comfy.yaml".into(),
+            backend: "comfyui".into(),
+            sample_index: 1,
+            seed: 555,
+            depends_on: vec![],
+            estimated_anlas: 0,
+            batch_size: 1,
+            stage: "final".into(),
+            parent_candidate_id: None,
+            params_override: None,
+            auto_stage: false,
+        }])
+        .unwrap();
+    store.mark_job_submitting("job-reattach").unwrap();
+    store
+        .mark_job_running("job-reattach", Some("pid-reattach-1"))
+        .unwrap();
+    store
+        .mark_job_uncertain("job-reattach", "WORKER_LEASE_EXPIRED", "crash", None)
+        .unwrap();
+    drop(store);
+
+    let runtime = RuntimeConfig::for_tests("http://127.0.0.1:1".into(), None, base_url);
+    let rec = handle_batch(
+        &BatchRequest {
+            workspace_dir: ws.to_string_lossy().to_string(),
+            action: "recover".into(),
+            batch_id: Some("b-reattach".into()),
+            ..Default::default()
+        },
+        &runtime,
+        &fast_worker_launcher(),
+    )
+    .unwrap();
+
+    assert_eq!(rec["still_running"], json!(["job-reattach"]));
+    assert_eq!(rec["worker_started"], json!(true));
+    assert_eq!(
+        prompt_hits.load(Ordering::SeqCst),
+        0,
+        "re-attach must never call /prompt a second time"
+    );
+    assert_eq!(upload_hits.load(Ordering::SeqCst), 0);
+
+    let store = AtelierStore::open_read_only(ws).unwrap().unwrap();
+    let final_job = store.get_job("job-reattach").unwrap().unwrap();
+    assert_eq!(
+        final_job.status,
+        JobStatus::Completed,
+        "error_code={:?} error_message={:?}",
+        final_job.error_code,
+        final_job.error_message
+    );
+    let cands = store.list_candidates("Hero_default", false).unwrap();
+    assert_eq!(cands.len(), 1);
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+#[test]
+fn preflight_refresh_cache_bypasses_stale_object_info_and_surfaces_profile_errors() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", server.server_addr());
+
+    let info_hits = Arc::new(AtomicUsize::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let hits_bg = Arc::clone(&info_hits);
+    let stop_bg = Arc::clone(&stop);
+
+    let handle = thread::spawn(move || {
+        while !stop_bg.load(Ordering::Relaxed) {
+            let Ok(Some(req)) = server.recv_timeout(std::time::Duration::from_millis(40)) else {
+                continue;
+            };
+            let url = req.url().to_string();
+            if url == "/object_info/KSampler" || url == "/object_info" {
+                let n = hits_bg.fetch_add(1, Ordering::SeqCst) + 1;
+                if n == 1 {
+                    let _ = req.respond(Response::from_string("{}"));
+                } else {
+                    let body = json!({
+                        "KSampler": { "input": { "required": {} } }
+                    })
+                    .to_string();
+                    let _ = req.respond(Response::from_string(body));
+                }
+            } else if url == "/object_info/SaveImage" {
+                let body = json!({
+                    "SaveImage": { "input": { "required": {} } }
+                })
+                .to_string();
+                let _ = req.respond(Response::from_string(body));
+            } else {
+                let _ = req.respond(Response::from_string("not found").with_status_code(404));
+            }
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let ws = dir.path();
+    fs::create_dir_all(ws.join("profiles")).unwrap();
+    fs::create_dir_all(ws.join("workflows")).unwrap();
+    fs::write(
+        ws.join("workflows/simple.json"),
+        r#"{ "3": { "class_type": "KSampler", "inputs": { "seed": 0 } }, "9": { "class_type": "SaveImage", "inputs": {} } }"#,
+    )
+    .unwrap();
+    fs::write(
+        ws.join("profiles/comfy.yaml"),
+        "backend: comfyui\nworkflow: workflows/simple.json\noutput_node: \"9\"\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("profiles/broken.yaml"),
+        "backend: novelai\nmodel: [not_a_string]\n",
+    )
+    .unwrap();
+    fs::write(
+        ws.join("uibeni.yaml"),
+        "version: 1\nname: preflight-cache-test\ndefault_profile: profiles/comfy.yaml\nslots:\n  - id: Slot_Comfy\n  - id: Slot_Broken\n    profile: profiles/broken.yaml\n",
+    )
+    .unwrap();
+
+    let runtime = RuntimeConfig::for_tests("http://127.0.0.1:1".into(), None, base_url);
+
+    let first = handle_plan_with_runtime(
+        &PlanRequest {
+            workspace_dir: ws.to_string_lossy().to_string(),
+            profile: None,
+            slot_filter: None,
+            preflight: true,
+            refresh_cache: false,
+        },
+        Some(&runtime),
+    )
+    .unwrap();
+    let first_codes: Vec<&str> = first
+        .preflight_issues
+        .iter()
+        .map(|i| i.code.as_str())
+        .collect();
+    assert!(first_codes.contains(&"COMFYUI_NODE_MISSING"));
+    assert!(
+        first_codes.contains(&"PROFILE_INVALID"),
+        "broken profile must surface as PROFILE_INVALID issue, got={first_codes:?}"
+    );
+    let hits_after_first = info_hits.load(Ordering::SeqCst);
+    assert_eq!(hits_after_first, 1);
+
+    // Without refresh_cache, cached stale object_info is reused.
+    let cached = handle_plan_with_runtime(
+        &PlanRequest {
+            workspace_dir: ws.to_string_lossy().to_string(),
+            profile: None,
+            slot_filter: None,
+            preflight: true,
+            refresh_cache: false,
+        },
+        Some(&runtime),
+    )
+    .unwrap();
+    assert_eq!(info_hits.load(Ordering::SeqCst), 1);
+    assert!(cached
+        .preflight_issues
+        .iter()
+        .any(|i| i.code == "COMFYUI_NODE_MISSING"));
+
+    // With refresh_cache=true, stale object_info cache is bypassed and node resolves cleanly.
+    let refreshed = handle_plan_with_runtime(
+        &PlanRequest {
+            workspace_dir: ws.to_string_lossy().to_string(),
+            profile: None,
+            slot_filter: None,
+            preflight: true,
+            refresh_cache: true,
+        },
+        Some(&runtime),
+    )
+    .unwrap();
+    assert_eq!(info_hits.load(Ordering::SeqCst), 2);
+    assert!(!refreshed
+        .preflight_issues
+        .iter()
+        .any(|i| i.code == "COMFYUI_NODE_MISSING"));
+    assert!(refreshed
+        .preflight_issues
+        .iter()
+        .any(|i| i.code == "PROFILE_INVALID"));
 
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();

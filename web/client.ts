@@ -1,6 +1,7 @@
 import {
   controlBatch,
   enqueueBatch,
+  explainSlotPlan,
   exportAtelier,
   gcAtelier,
   getInitialWorkspace,
@@ -27,6 +28,7 @@ import {
 } from './api';
 import type {
   CropRect,
+  ExplainPlanReport,
   ExportReport,
   GcReport,
   LivePreviewEvent,
@@ -40,7 +42,11 @@ import type {
 
 export interface StudioEventHandlers {
   onChanged?: (payload: { workspaceDir: string; changedPaths: string[] }) => void;
-  onProgress?: (payload: { workspaceDir: string; progress: LiveProgressInfo | null }) => void;
+  onProgress?: (payload: {
+    workspaceDir: string;
+    progress: LiveProgressInfo | null;
+    slotId?: string | null;
+  }) => void;
   onPreview?: (payload: { workspaceDir: string; preview: LivePreviewEvent }) => void;
   onThumbsReady?: (payload: { workspaceDir: string; thumbs: ThumbsReadyItem[] }) => void;
   onJob?: (payload: { workspaceDir: string; job: Record<string, unknown> }) => void;
@@ -86,7 +92,8 @@ export interface StudioClient {
     workspaceDir: string,
     options: { slotIds?: string[]; samplesPerSlot?: number; maxAnlas: number },
   ): Promise<{ enqueued: number; message?: string }>;
-  runPreflight(workspaceDir: string): Promise<PreflightSummary>;
+  runPreflight(workspaceDir: string, refreshCache?: boolean): Promise<PreflightSummary>;
+  explainSlot(workspaceDir: string, slotId: string): Promise<ExplainPlanReport>;
   controlBatch(
     workspaceDir: string,
     action: 'pause' | 'resume' | 'cancel' | 'recover',
@@ -179,8 +186,12 @@ export class TauriStudioClient implements StudioClient {
     return refineBatch(workspaceDir, options);
   }
 
-  runPreflight(workspaceDir: string) {
-    return loadPlanPreflight(workspaceDir);
+  runPreflight(workspaceDir: string, refreshCache = true) {
+    return loadPlanPreflight(workspaceDir, refreshCache);
+  }
+
+  explainSlot(workspaceDir: string, slotId: string) {
+    return explainSlotPlan(workspaceDir, slotId);
   }
 
   controlBatch(

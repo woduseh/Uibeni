@@ -37,6 +37,8 @@ export function PreflightModal({
   }, []);
 
   const issues = summary?.preflight_issues ?? [];
+  const lintWarnings = summary?.lint_warnings ?? [];
+  const hasProblems = issues.length > 0 || lintWarnings.length > 0;
 
   return (
     <dialog
@@ -77,32 +79,78 @@ export function PreflightModal({
                 <span className={issues.length === 0 ? 'tone-ok' : 'tone-warn'}>
                   진단 이슈 {issues.length}건
                 </span>
+                <span className={lintWarnings.length === 0 ? 'tone-ok' : 'tone-warn'}>
+                  태그 린트 {lintWarnings.length}건
+                </span>
               </div>
 
-              {issues.length === 0 ? (
+              {!hasProblems ? (
                 <div className="preflight-ok-box">
                   <CheckCircle2 size={18} />
-                  <span>모든 프로필·정적 참조 파일·ComfyUI 노드/모델 점검을 통과했어요.</span>
+                  <span>
+                    모든 프로필·정적 참조 파일·ComfyUI 노드/모델·프롬프트 태그 점검을 통과했어요.
+                  </span>
                 </div>
               ) : (
-                <ul className="export-list">
-                  {issues.map((issue, idx) => (
-                    <li
-                      key={`${issue.code}-${issue.target}-${idx}`}
-                      className="preflight-issue-row"
-                    >
-                      <div className="preflight-issue-head">
-                        <AlertTriangle
-                          size={14}
-                          className={issue.severity === 'error' ? 'tone-beni' : 'tone-warn'}
-                        />
-                        <strong className="num">{issue.code}</strong>
-                        <span className="tone-muted preflight-target">{issue.target}</span>
-                      </div>
-                      <p className="preflight-issue-msg">{issue.message}</p>
-                    </li>
-                  ))}
-                </ul>
+                <>
+                  {issues.length > 0 ? (
+                    <ul className="export-list">
+                      {issues.map((issue, idx) => (
+                        <li
+                          key={`${issue.code}-${issue.target}-${idx}`}
+                          className="preflight-issue-row"
+                        >
+                          <div className="preflight-issue-head">
+                            <AlertTriangle
+                              size={14}
+                              className={issue.severity === 'error' ? 'tone-beni' : 'tone-warn'}
+                            />
+                            <strong className="num">{issue.code}</strong>
+                            <span className="tone-muted preflight-target">{issue.target}</span>
+                          </div>
+                          <p className="preflight-issue-msg">{issue.message}</p>
+                        </li>
+                      ))}
+                    </ul>
+                  ) : (
+                    <div className="preflight-ok-box">
+                      <CheckCircle2 size={18} />
+                      <span>
+                        프로필·참조·ComfyUI 오류는 없지만 아래 태그 린트 경고를 확인해 주세요.
+                      </span>
+                    </div>
+                  )}
+
+                  {lintWarnings.length > 0 ? (
+                    <div className="preflight-lint-section">
+                      <h3 className="preflight-subhead num">
+                        프롬프트 · 태그 린트 경고 ({lintWarnings.length}건)
+                      </h3>
+                      <ul className="export-list">
+                        {lintWarnings.map((w, idx) => (
+                          <li
+                            key={`${w.slot_id}-${w.scope}-${w.tag}-${idx}`}
+                            className="preflight-issue-row"
+                          >
+                            <div className="preflight-issue-head">
+                              <AlertTriangle size={14} className="tone-warn" />
+                              <strong className="num">{w.slot_id}</strong>
+                              <span className="tone-muted preflight-target">
+                                {w.code} · {w.scope}
+                              </span>
+                            </div>
+                            <p className="preflight-issue-msg">
+                              {w.message}
+                              {w.suggestions && w.suggestions.length > 0
+                                ? ` (추천: ${w.suggestions.join(', ')})`
+                                : ''}
+                            </p>
+                          </li>
+                        ))}
+                      </ul>
+                    </div>
+                  ) : null}
+                </>
               )}
             </>
           ) : null}

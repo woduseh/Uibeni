@@ -7,12 +7,15 @@ import {
   applyWidthWithRatio,
   clampCrop,
   computeAspectPresetRect,
+  cropRectsEqual,
   isFullFrameCrop,
   presetNormalizedRatio,
 } from '../cropMath';
 import type { CropRect } from '../types';
 
 interface CropEditorProps {
+  slotId: string;
+  candidateId: string;
   imageSrc: string;
   imageWidth: number;
   imageHeight: number;
@@ -27,6 +30,8 @@ interface CropEditorProps {
 type DragHandle = 'move' | 'nw' | 'ne' | 'sw' | 'se';
 
 export function CropEditor({
+  slotId,
+  candidateId,
   imageSrc,
   imageWidth,
   imageHeight,
@@ -39,6 +44,9 @@ export function CropEditor({
 }: CropEditorProps) {
   const [rect, setRect] = useState<CropRect>(initialCrop ?? DEFAULT_CROP);
   const [aspectPreset, setAspectPreset] = useState<AspectPreset>('free');
+  const [dirty, setDirty] = useState(false);
+  const prevIdentityRef = useRef(`${slotId}\u0000${candidateId}`);
+  const lastAppliedInitialRef = useRef<CropRect | null>(initialCrop);
   const stageRef = useRef<HTMLDivElement | null>(null);
   const dragRef = useRef<{
     handle: DragHandle;
@@ -48,27 +56,43 @@ export function CropEditor({
   } | null>(null);
 
   useEffect(() => {
-    setRect(initialCrop ?? DEFAULT_CROP);
-    if (!initialCrop) {
+    const nextIdentity = `${slotId}\u0000${candidateId}`;
+    const identityChanged = prevIdentityRef.current !== nextIdentity;
+    if (identityChanged) {
+      prevIdentityRef.current = nextIdentity;
+      lastAppliedInitialRef.current = initialCrop;
+      setRect(initialCrop ?? DEFAULT_CROP);
       setAspectPreset('free');
+      setDirty(false);
+      return;
     }
-  }, [initialCrop]);
+    if (!dirty && !cropRectsEqual(lastAppliedInitialRef.current, initialCrop)) {
+      lastAppliedInitialRef.current = initialCrop;
+      setRect(initialCrop ?? DEFAULT_CROP);
+      if (!initialCrop) {
+        setAspectPreset('free');
+      }
+    }
+  }, [slotId, candidateId, initialCrop, dirty]);
 
   const imgRatio = imageWidth > 0 && imageHeight > 0 ? imageWidth / imageHeight : 0.8;
 
   function applyAspectPreset(preset: AspectPreset) {
     setAspectPreset(preset);
     setRect(computeAspectPresetRect(preset, imgRatio));
+    setDirty(true);
   }
 
   function handleWidthChange(nextW: number) {
     const lockedNormRatio = presetNormalizedRatio(aspectPreset, imgRatio);
     setRect((prev) => applyWidthWithRatio(prev, nextW, lockedNormRatio));
+    setDirty(true);
   }
 
   function handleHeightChange(nextH: number) {
     const lockedNormRatio = presetNormalizedRatio(aspectPreset, imgRatio);
     setRect((prev) => applyHeightWithRatio(prev, nextH, lockedNormRatio));
+    setDirty(true);
   }
 
   function beginDrag(handle: DragHandle, event: React.PointerEvent<HTMLElement>) {
@@ -99,6 +123,7 @@ export function CropEditor({
           y: orig.y + dy,
         }),
       );
+      setDirty(true);
       return;
     }
 
@@ -121,25 +146,21 @@ export function CropEditor({
 
     const lockedNormRatio = presetNormalizedRatio(aspectPreset, imgRatio);
     if (lockedNormRatio) {
-      let w = x2 - x1;
-      let h = w / lockedNormRatio;
+      const availW = handle === 'nw' || handle === 'sw' ? x2 : 1 - x1;
+      const availH = handle === 'nw' || handle === 'ne' ? y2 : 1 - y1;
+      const minW = Math.max(minSize, minSize * lockedNormRatio);
+      const maxW = Math.max(minW, Math.min(availW, availH * lockedNormRatio));
+      const w = Math.min(maxW, Math.max(minW, x2 - x1));
+      const h = w / lockedNormRatio;
+      if (handle === 'nw' || handle === 'sw') {
+        x1 = x2 - w;
+      } else {
+        x2 = x1 + w;
+      }
       if (handle === 'nw' || handle === 'ne') {
-        if (y2 - h < 0) {
-          h = y2;
-          w = h * lockedNormRatio;
-        }
         y1 = y2 - h;
       } else {
-        if (y1 + h > 1) {
-          h = 1 - y1;
-          w = h * lockedNormRatio;
-        }
         y2 = y1 + h;
-      }
-      if (handle === 'nw' || handle === 'sw') {
-        x1 = Math.max(0, x2 - w);
-      } else {
-        x2 = Math.min(1, x1 + w);
       }
     }
 
@@ -151,11 +172,14 @@ export function CropEditor({
         h: y2 - y1,
       }),
     );
+    setDirty(true);
   }
 
   function endDrag(event: React.PointerEvent<HTMLElement>) {
     if (dragRef.current) {
-      event.currentTarget.releasePointerCapture(event.pointerId);
+      if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
+        event.currentTarget.releasePointerCapture(event.pointerId);
+      }
       dragRef.current = null;
     }
   }
@@ -183,6 +207,7 @@ export function CropEditor({
             onPointerDown={(e) => beginDrag('move', e)}
             onPointerMove={handlePointerMove}
             onPointerUp={endDrag}
+            onPointerCancel={endDrag}
           >
             <div className="crop-window-clip">
               <img
@@ -207,6 +232,7 @@ export function CropEditor({
                 onPointerDown={(e) => beginDrag(corner, e)}
                 onPointerMove={handlePointerMove}
                 onPointerUp={endDrag}
+                onPointerCancel={endDrag}
               />
             ))}
           </div>
@@ -248,7 +274,10 @@ export function CropEditor({
               max={Math.max(0, Math.round((1 - rect.w) * 1000) / 1000)}
               step={0.005}
               value={rect.x}
-              onChange={(e) => setRect((prev) => clampCrop({ ...prev, x: Number(e.target.value) }))}
+              onChange={(e) => {
+                setRect((prev) => clampCrop({ ...prev, x: Number(e.target.value) }));
+                setDirty(true);
+              }}
             />
             <strong className="num">{Math.round(rect.x * 100)}%</strong>
           </label>
@@ -260,7 +289,10 @@ export function CropEditor({
               max={Math.max(0, Math.round((1 - rect.h) * 1000) / 1000)}
               step={0.005}
               value={rect.y}
-              onChange={(e) => setRect((prev) => clampCrop({ ...prev, y: Number(e.target.value) }))}
+              onChange={(e) => {
+                setRect((prev) => clampCrop({ ...prev, y: Number(e.target.value) }));
+                setDirty(true);
+              }}
             />
             <strong className="num">{Math.round(rect.y * 100)}%</strong>
           </label>
@@ -302,6 +334,8 @@ export function CropEditor({
             onClick={() => {
               setRect(DEFAULT_CROP);
               setAspectPreset('free');
+              setDirty(false);
+              lastAppliedInitialRef.current = null;
               void onSave(null);
             }}
           >
@@ -313,7 +347,12 @@ export function CropEditor({
               type="button"
               className="btn-secondary"
               disabled={saving}
-              onClick={() => void onSaveBatch(payload)}
+              onClick={() => {
+                void onSaveBatch(payload).then(() => {
+                  lastAppliedInitialRef.current = payload;
+                  setDirty(false);
+                });
+              }}
             >
               <Layers size={15} />
               {groupLabel
@@ -325,10 +364,15 @@ export function CropEditor({
             type="button"
             className="btn-primary"
             disabled={saving}
-            onClick={() => void onSave(payload)}
+            onClick={() => {
+              void onSave(payload).then(() => {
+                lastAppliedInitialRef.current = payload;
+                setDirty(false);
+              });
+            }}
           >
             <Save size={15} />
-            {saving ? '저장 중...' : '프레이밍 저장'}
+            {saving ? '저장 중...' : dirty ? '프레이밍 저장 *' : '프레이밍 저장'}
           </button>
         </div>
       </div>

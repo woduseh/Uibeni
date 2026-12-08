@@ -1,6 +1,7 @@
 import {
   Activity,
   AlertTriangle,
+  CheckSquare,
   Download,
   FolderOpen,
   FolderPlus,
@@ -18,59 +19,20 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   buildMatrixLayout,
   filterSlots,
-  isSameWorkspaceDir,
   navigateBoardKey,
-  patchSnapshotThumbs,
-  recalcSnapshot,
   reconcileAxisSelection,
   slotSelectionCandidateId,
 } from './boardLogic';
 import { type StudioClient, createStudioClient } from './client';
+import { type BatchLaunchKind, BatchLaunchPopover } from './components/BatchLaunchPopover';
 import { ExportModal } from './components/ExportModal';
 import { LightboxModal, type LightboxMode } from './components/LightboxModal';
 import { PreflightModal } from './components/PreflightModal';
 import { QueueDrawer } from './components/QueueDrawer';
 import { type BoardViewMode, SlotBoard } from './components/SlotBoard';
 import { ToastStack } from './components/ToastStack';
-import type {
-  CropRect,
-  ExportReport,
-  LivePreviewEvent,
-  MatrixDensity,
-  PreflightSummary,
-  RerollOptions,
-  SlotFilterKind,
-  StudioSlotView,
-  StudioSnapshot,
-  ToastItem,
-} from './types';
-
-const RECENT_STORAGE_KEY = 'uibeni.recent_workspaces.v1';
-
-function loadRecentWorkspaces(): string[] {
-  try {
-    const raw = window.localStorage.getItem(RECENT_STORAGE_KEY);
-    if (!raw) return [];
-    const parsed = JSON.parse(raw);
-    return Array.isArray(parsed)
-      ? parsed.filter((v): v is string => typeof v === 'string' && v.trim().length > 0).slice(0, 8)
-      : [];
-  } catch {
-    return [];
-  }
-}
-
-function saveRecentWorkspace(dir: string): string[] {
-  const trimmed = dir.trim();
-  if (!trimmed) return loadRecentWorkspaces();
-  const next = [trimmed, ...loadRecentWorkspaces().filter((d) => d !== trimmed)].slice(0, 8);
-  try {
-    window.localStorage.setItem(RECENT_STORAGE_KEY, JSON.stringify(next));
-  } catch {
-    // ignore storage errors
-  }
-  return next;
-}
+import { useAtelierSession } from './hooks/useAtelierSession';
+import type { MatrixDensity, SlotFilterKind, StudioSlotView } from './types';
 
 function BeniHankoMark() {
   return (
@@ -101,14 +63,9 @@ interface AppProps {
 export function App({ client: injectedClient }: AppProps = {}) {
   const client = useMemo(() => injectedClient ?? createStudioClient(), [injectedClient]);
 
-  const [workspaceDir, setWorkspaceDir] = useState('');
-  const [snapshot, setSnapshot] = useState<StudioSnapshot | null>(null);
-  const [recentWorkspaces, setRecentWorkspaces] = useState<string[]>(() => loadRecentWorkspaces());
-
   const [filter, setFilter] = useState<SlotFilterKind>('all');
   const [anchorsOnly, setAnchorsOnly] = useState(false);
   const [query, setQuery] = useState('');
-  const [maxAnlas, setMaxAnlas] = useState(0);
   const [viewMode, setViewMode] = useState<BoardViewMode>('matrix');
   const [density, setDensity] = useState<MatrixDensity>('m');
   const [axisSelection, setAxisSelection] = useState<{ rowAxis: string; colAxis: string }>({
@@ -125,18 +82,17 @@ export function App({ client: injectedClient }: AppProps = {}) {
   const [autoAdvance, setAutoAdvance] = useState(true);
 
   const [focusedSlotId, setFocusedSlotId] = useState<string | null>(null);
+  const [selectedSlotIds, setSelectedSlotIds] = useState<Set<string>>(() => new Set());
+  const lastSelectedIdRef = useRef<string | null>(null);
   const [lightboxOpen, setLightboxOpen] = useState(false);
   const [lightboxMode, setLightboxMode] = useState<LightboxMode>('compare');
   const [activeCandidateBySlot, setActiveCandidateBySlot] = useState<Record<string, string>>({});
   const [previewCandidateBySlot, setPreviewCandidateBySlot] = useState<Record<string, string>>({});
-  const [livePreviewBySlot, setLivePreviewBySlot] = useState<Record<string, LivePreviewEvent>>({});
 
   const [queueDrawerOpen, setQueueDrawerOpen] = useState(false);
   const [exportOpen, setExportOpen] = useState(false);
-  const [exportReport, setExportReport] = useState<ExportReport | null>(null);
   const [preflightOpen, setPreflightOpen] = useState(false);
-  const [preflightLoading, setPreflightLoading] = useState(false);
-  const [preflightSummary, setPreflightSummary] = useState<PreflightSummary | null>(null);
+  const [batchPopoverKind, setBatchPopoverKind] = useState<BatchLaunchKind | null>(null);
 
   const [initDir, setInitDir] = useState('');
   const [initName, setInitName] = useState('');
@@ -144,60 +100,69 @@ export function App({ client: injectedClient }: AppProps = {}) {
   const [initTargetBot, setInitTargetBot] = useState('');
   const [initFromImage, setInitFromImage] = useState('');
 
-  const [loading, setLoading] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [statusMessage, setStatusMessage] = useState(
-    '에셋 공방 폴더를 열면 실시간 검수 보드가 연결됩니다.',
-  );
-  const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [toasts, setToasts] = useState<ToastItem[]>([]);
-
-  const activeDirRef = useRef(workspaceDir);
-  activeDirRef.current = workspaceDir;
-  const toastTimersRef = useRef<Map<string, number>>(new Map());
-
-  const dismissToast = useCallback((id: string) => {
-    const timer = toastTimersRef.current.get(id);
-    if (timer !== undefined) {
-      window.clearTimeout(timer);
-      toastTimersRef.current.delete(id);
-    }
-    setToasts((prev) => prev.filter((t) => t.id !== id));
+  const resetUiForWorkspaceSwitch = useCallback(() => {
+    setFilter('all');
+    setAnchorsOnly(false);
+    setQuery('');
+    setFocusedSlotId(null);
+    setSelectedSlotIds(new Set());
+    lastSelectedIdRef.current = null;
+    setLightboxOpen(false);
+    setLightboxMode('compare');
+    setActiveCandidateBySlot({});
+    setPreviewCandidateBySlot({});
+    setExportOpen(false);
+    setPreflightOpen(false);
+    setBatchPopoverKind(null);
   }, []);
 
-  const pushToast = useCallback(
-    (
-      message: string,
-      opts?: { tone?: ToastItem['tone']; actionLabel?: string; onAction?: () => void },
-    ) => {
-      setStatusMessage(message);
-      const id = `toast_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-      const item: ToastItem = {
-        id,
-        message,
-        tone: opts?.tone ?? 'info',
-        actionLabel: opts?.actionLabel,
-        onAction: opts?.onAction,
-      };
-      setToasts((prev) => [...prev.slice(-2), item]);
-      const timeoutMs = opts?.actionLabel ? 7000 : 4200;
-      const timer = window.setTimeout(() => {
-        dismissToast(id);
-      }, timeoutMs);
-      toastTimersRef.current.set(id, timer);
-    },
-    [dismissToast],
-  );
+  const session = useAtelierSession({
+    client,
+    onWorkspaceSwitched: resetUiForWorkspaceSwitch,
+  });
 
-  useEffect(() => {
-    const timers = toastTimersRef.current;
-    return () => {
-      for (const timer of timers.values()) {
-        window.clearTimeout(timer);
-      }
-      timers.clear();
-    };
-  }, []);
+  const {
+    workspaceDir,
+    setWorkspaceDir,
+    snapshot,
+    recentWorkspaces,
+    maxAnlas,
+    setMaxAnlas,
+    livePreviewBySlot,
+    liveProgressBySlot,
+    exportReport,
+    setExportReport,
+    preflightLoading,
+    preflightSummary,
+    loading,
+    busy,
+    setBusy,
+    statusMessage,
+    errorMessage,
+    setErrorMessage,
+    toasts,
+    dismissToast,
+    pushToast,
+    refreshWorkspace,
+    stageSlotCandidate,
+    lockSlotCandidate,
+    lockAllStaged,
+    lockSelectedStaged,
+    unlockSlot,
+    rerollSlot,
+    rejectCandidate,
+    unrejectCandidate,
+    saveCrop,
+    saveCropBatch,
+    runBatchEnqueue,
+    runBatchRefine,
+    runPreflight,
+    explainSlot,
+    cancelSlotJob,
+    runQueueAction,
+    runGc,
+    runExport,
+  } = session;
 
   const axesKey = useMemo(() => Object.keys(snapshot?.axes ?? {}).join('\u0000'), [snapshot?.axes]);
   const workspaceKey = snapshot?.workspace_dir ?? '';
@@ -214,116 +179,6 @@ export function App({ client: injectedClient }: AppProps = {}) {
       pushToast(errorMessage, { tone: 'warn' });
     }
   }, [errorMessage, anyModalOpen, pushToast]);
-
-  const refreshWorkspace = useCallback(
-    async (targetDir: string, silent = false) => {
-      const trimmed = targetDir.trim();
-      if (!trimmed) {
-        setErrorMessage('에셋 공방 폴더 경로를 입력해 주세요.');
-        return;
-      }
-      if (!silent) {
-        setLoading(true);
-      }
-      setErrorMessage(null);
-      try {
-        const next = await client.loadSnapshot(trimmed);
-        setSnapshot(next);
-        setWorkspaceDir(next.workspace_dir);
-        if (client.isDesktop) {
-          setRecentWorkspaces(saveRecentWorkspace(next.workspace_dir));
-        }
-        setStatusMessage(
-          `${next.workspace_name} · 총 ${next.total_slots}개 슬롯 (잠금 ${next.locked_slots}, 가승인 ${next.staged_slots})`,
-        );
-      } catch (err) {
-        setErrorMessage(String(err));
-      } finally {
-        if (!silent) {
-          setLoading(false);
-        }
-      }
-    },
-    [client],
-  );
-
-  useEffect(() => {
-    let unlisten: (() => void) | null = null;
-    let active = true;
-
-    void client.getInitialWorkspace().then((initial) => {
-      if (active && initial) {
-        setWorkspaceDir(initial);
-        void refreshWorkspace(initial);
-      }
-    });
-
-    void client
-      .subscribeEvents({
-        onChanged: (payload) => {
-          if (!active || !isSameWorkspaceDir(payload.workspaceDir, activeDirRef.current)) return;
-          void refreshWorkspace(activeDirRef.current, true);
-          setStatusMessage(`변경 감지 (${payload.changedPaths.length}건) · 보드 동기화`);
-        },
-        onProgress: (payload) => {
-          if (!active || !isSameWorkspaceDir(payload.workspaceDir, activeDirRef.current)) return;
-          setSnapshot((prev) =>
-            prev
-              ? {
-                  ...prev,
-                  queue: {
-                    ...prev.queue,
-                    live_progress: payload.progress,
-                  },
-                }
-              : prev,
-          );
-          if (!payload.progress) {
-            setLivePreviewBySlot({});
-          }
-        },
-        onPreview: (payload) => {
-          if (!active || !isSameWorkspaceDir(payload.workspaceDir, activeDirRef.current)) return;
-          setLivePreviewBySlot((prev) => ({
-            ...prev,
-            [payload.preview.slot_id]: payload.preview,
-          }));
-        },
-        onThumbsReady: (payload) => {
-          if (!active || !isSameWorkspaceDir(payload.workspaceDir, activeDirRef.current)) return;
-          setSnapshot((prev) => (prev ? patchSnapshotThumbs(prev, payload.thumbs) : prev));
-        },
-        onJob: (payload) => {
-          if (!active || !isSameWorkspaceDir(payload.workspaceDir, activeDirRef.current)) return;
-          const slotId = typeof payload.job.slot_id === 'string' ? payload.job.slot_id : null;
-          const status = typeof payload.job.status === 'string' ? payload.job.status : null;
-          if (
-            slotId &&
-            status &&
-            ['completed', 'failed', 'cancelled', 'uncertain'].includes(status)
-          ) {
-            setLivePreviewBySlot((prev) => {
-              if (!(slotId in prev)) return prev;
-              const next = { ...prev };
-              delete next[slotId];
-              return next;
-            });
-          }
-        },
-      })
-      .then((fn) => {
-        if (active) {
-          unlisten = fn;
-        } else {
-          fn?.();
-        }
-      });
-
-    return () => {
-      active = false;
-      unlisten?.();
-    };
-  }, [client, refreshWorkspace]);
 
   const filteredSlots = useMemo(
     () => (snapshot ? filterSlots(snapshot.slots, filter, anchorsOnly, query) : []),
@@ -394,13 +249,42 @@ export function App({ client: injectedClient }: AppProps = {}) {
     [snapshot, openSlotLightbox],
   );
 
+  const handleToggleSelectSlot = useCallback(
+    (slotId: string, opts: { shift: boolean }) => {
+      setSelectedSlotIds((prev) => {
+        const next = new Set(prev);
+        if (opts.shift && lastSelectedIdRef.current) {
+          const anchorIdx = filteredSlots.findIndex((s) => s.id === lastSelectedIdRef.current);
+          const targetIdx = filteredSlots.findIndex((s) => s.id === slotId);
+          if (anchorIdx >= 0 && targetIdx >= 0) {
+            const [lo, hi] =
+              anchorIdx < targetIdx ? [anchorIdx, targetIdx] : [targetIdx, anchorIdx];
+            for (let i = lo; i <= hi; i += 1) {
+              const id = filteredSlots[i]?.id;
+              if (id) next.add(id);
+            }
+            return next;
+          }
+        }
+        if (next.has(slotId)) {
+          next.delete(slotId);
+        } else {
+          next.add(slotId);
+        }
+        return next;
+      });
+      lastSelectedIdRef.current = slotId;
+    },
+    [filteredSlots],
+  );
+
   const handlePickFolder = useCallback(async () => {
     const picked = await client.pickFolder();
     if (picked) {
       setWorkspaceDir(picked);
       await refreshWorkspace(picked);
     }
-  }, [client, refreshWorkspace]);
+  }, [client, setWorkspaceDir, refreshWorkspace]);
 
   const handleCreateWorkspace = useCallback(
     async (event: React.FormEvent) => {
@@ -434,6 +318,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
       initTargetBot,
       initPreset,
       initFromImage,
+      setBusy,
+      setErrorMessage,
       refreshWorkspace,
       pushToast,
     ],
@@ -461,456 +347,27 @@ export function App({ client: injectedClient }: AppProps = {}) {
         pushToast(`${slot.id} 후보 전환 (최종 잠금 변경은 Enter 키)`);
         return;
       }
-      if (!snapshot) return;
-      const prevSnap = snapshot;
-      setErrorMessage(null);
-      setSnapshot((prev) =>
-        prev
-          ? recalcSnapshot({
-              ...prev,
-              slots: prev.slots.map((s) =>
-                s.id === slot.id
-                  ? { ...s, selection: { state: 'staged', candidate_id: candidateId } }
-                  : s,
-              ),
-            })
-          : prev,
-      );
-      const badge = slot.candidates.find((c) => c.id === candidateId)?.badge ?? '';
-      pushToast(`${slot.id} ${badge} 가승인(staged)`);
-
-      try {
-        await client.stagePick(prevSnap.workspace_dir, slot.id, candidateId);
-      } catch (err) {
-        setSnapshot(prevSnap);
-        setErrorMessage(String(err));
-      }
+      await stageSlotCandidate(slot, candidateId);
     },
-    [client, snapshot, pushToast],
+    [pushToast, stageSlotCandidate],
   );
 
   const handleLock = useCallback(
     async (slot: StudioSlotView, candidateId: string) => {
-      if (!snapshot) return;
-      const prevSnap = snapshot;
-      setErrorMessage(null);
-      setSnapshot((prev) =>
-        prev
-          ? recalcSnapshot({
-              ...prev,
-              slots: prev.slots.map((s) =>
-                s.id === slot.id
-                  ? {
-                      ...s,
-                      selection: { state: 'locked', candidate_id: candidateId },
-                    }
-                  : s,
-              ),
-            })
-          : prev,
-      );
-      pushToast(`${slot.id} 최종 잠금(locked) 확정`, { tone: 'ok' });
       advanceToNextUnconfirmed(slot.id);
-
-      try {
-        await client.lockPick(prevSnap.workspace_dir, slot.id, candidateId);
-      } catch (err) {
-        setSnapshot(prevSnap);
-        setErrorMessage(String(err));
-      }
+      await lockSlotCandidate(slot, candidateId);
     },
-    [client, snapshot, advanceToNextUnconfirmed, pushToast],
+    [advanceToNextUnconfirmed, lockSlotCandidate],
   );
-
-  const handleLockAllStaged = useCallback(async () => {
-    if (!snapshot || snapshot.staged_slots === 0) return;
-    const prevSnap = snapshot;
-    setBusy(true);
-    setErrorMessage(null);
-    setSnapshot((prev) =>
-      prev
-        ? recalcSnapshot({
-            ...prev,
-            slots: prev.slots.map((s) =>
-              s.selection.state === 'staged'
-                ? {
-                    ...s,
-                    selection: {
-                      state: 'locked',
-                      candidate_id: s.selection.candidate_id,
-                    },
-                  }
-                : s,
-            ),
-          })
-        : prev,
-    );
-    try {
-      const res = await client.lockAllStaged(prevSnap.workspace_dir);
-      pushToast(`가승인 ${res.locked_count}개 슬롯을 한 번에 최종 잠금했어요.`, { tone: 'ok' });
-    } catch (err) {
-      setSnapshot(prevSnap);
-      setErrorMessage(String(err));
-    } finally {
-      setBusy(false);
-    }
-  }, [client, snapshot, pushToast]);
-
-  const handleUnlock = useCallback(
-    async (slot: StudioSlotView) => {
-      if (!snapshot) return;
-      const prevSnap = snapshot;
-      setErrorMessage(null);
-      setSnapshot((prev) =>
-        prev
-          ? recalcSnapshot({
-              ...prev,
-              slots: prev.slots.map((s) =>
-                s.id === slot.id && s.selection.state === 'locked'
-                  ? {
-                      ...s,
-                      selection: {
-                        state: 'staged',
-                        candidate_id: s.selection.candidate_id,
-                      },
-                    }
-                  : s,
-              ),
-            })
-          : prev,
-      );
-      pushToast(`${slot.id} 잠금 해제`);
-
-      try {
-        await client.unlockSlot(prevSnap.workspace_dir, slot.id);
-      } catch (err) {
-        setSnapshot(prevSnap);
-        setErrorMessage(String(err));
-      }
-    },
-    [client, snapshot, pushToast],
-  );
-
-  const handleReroll = useCallback(
-    async (slot: StudioSlotView, options?: Partial<RerollOptions>) => {
-      if (!snapshot) return;
-      if (slot.selection.state === 'locked') {
-        setErrorMessage(`${slot.id} 슬롯은 잠금 상태입니다. 먼저 잠금을 해제해 주세요.`);
-        return;
-      }
-      const samples = options?.samplesPerSlot ?? 1;
-      const est = slot.estimated_anlas * samples;
-      const budget = options?.maxAnlas ?? maxAnlas;
-      if (est > budget) {
-        setErrorMessage(
-          `${slot.id} 리롤에는 예상 ${est} Anlas가 필요합니다. Anlas 상한(${budget})을 올려 주세요.`,
-        );
-        return;
-      }
-      setBusy(true);
-      setErrorMessage(null);
-      try {
-        await client.rerollSlot(snapshot.workspace_dir, slot.id, {
-          samplesPerSlot: samples,
-          maxAnlas: budget,
-          seed: options?.seed,
-          paramsOverride: options?.paramsOverride,
-        });
-        await refreshWorkspace(snapshot.workspace_dir, true);
-        const seedNote =
-          options?.seed !== undefined && options?.seed !== null ? ` (시드 ${options.seed})` : '';
-        pushToast(`${slot.id} 리롤 ${samples}건${seedNote}을 큐에 등록했어요.`, { tone: 'ok' });
-      } catch (err) {
-        setErrorMessage(String(err));
-      } finally {
-        setBusy(false);
-      }
-    },
-    [client, snapshot, maxAnlas, refreshWorkspace, pushToast],
-  );
-
-  const handleUnreject = useCallback(
-    async (slotId: string, candidateId: string) => {
-      if (!snapshot) return;
-      setBusy(true);
-      setErrorMessage(null);
-      try {
-        const res = await client.unrejectCandidate(snapshot.workspace_dir, slotId, candidateId);
-        await refreshWorkspace(snapshot.workspace_dir, true);
-        if (res.restored_count > 0) {
-          pushToast(`${slotId} 폐기 후보를 복원했어요.`, { tone: 'ok' });
-        }
-      } catch (err) {
-        setErrorMessage(String(err));
-      } finally {
-        setBusy(false);
-      }
-    },
-    [client, snapshot, refreshWorkspace, pushToast],
-  );
-
-  const handleReject = useCallback(
-    async (slot: StudioSlotView, candidateId: string) => {
-      if (!snapshot) return;
-      if (slot.selection.state === 'locked') {
-        setErrorMessage(`${slot.id} 슬롯은 잠금 상태라 후보를 폐기할 수 없습니다.`);
-        return;
-      }
-      const prevSnap = snapshot;
-      setErrorMessage(null);
-      setSnapshot((prev) =>
-        prev
-          ? recalcSnapshot({
-              ...prev,
-              slots: prev.slots.map((s) => {
-                if (s.id !== slot.id) return s;
-                const remaining = s.candidates
-                  .filter((c) => c.id !== candidateId)
-                  .map((c, idx) => ({ ...c, badge: `#${idx + 1}` }));
-                const resetSel =
-                  s.selection.state === 'staged' && s.selection.candidate_id === candidateId;
-                return {
-                  ...s,
-                  candidates: remaining,
-                  rejected_count: s.rejected_count + 1,
-                  selection: resetSel ? { state: 'empty' } : s.selection,
-                };
-              }),
-            })
-          : prev,
-      );
-
-      try {
-        await client.rejectCandidate(prevSnap.workspace_dir, slot.id, candidateId);
-        pushToast(`${slot.id} 후보 1건을 폐기했어요.`, {
-          tone: 'info',
-          actionLabel: '실행 취소',
-          onAction: () => {
-            void handleUnreject(slot.id, candidateId);
-          },
-        });
-      } catch (err) {
-        setSnapshot(prevSnap);
-        setErrorMessage(String(err));
-      }
-    },
-    [client, snapshot, pushToast, handleUnreject],
-  );
-
-  const handleSaveCrop = useCallback(
-    async (slot: StudioSlotView, crop: CropRect | null) => {
-      if (!snapshot) return;
-      const prevSnap = snapshot;
-      setErrorMessage(null);
-      setSnapshot((prev) =>
-        prev
-          ? {
-              ...prev,
-              slots: prev.slots.map((s) => (s.id === slot.id ? { ...s, crop } : s)),
-            }
-          : prev,
-      );
-
-      try {
-        await client.setSlotCrop(prevSnap.workspace_dir, slot.id, crop);
-        pushToast(crop ? `${slot.id} 프레이밍 크롭 저장 완료` : `${slot.id} 크롭 원본 복원`, {
-          tone: 'ok',
-        });
-      } catch (err) {
-        setSnapshot(prevSnap);
-        setErrorMessage(String(err));
-      }
-    },
-    [client, snapshot, pushToast],
-  );
-
-  const handleSaveCropBatch = useCallback(
-    async (slotIds: string[], crop: CropRect | null) => {
-      if (!snapshot || slotIds.length === 0) return;
-      const prevSnap = snapshot;
-      const idSet = new Set(slotIds);
-      setErrorMessage(null);
-      setSnapshot((prev) =>
-        prev
-          ? {
-              ...prev,
-              slots: prev.slots.map((s) => (idSet.has(s.id) ? { ...s, crop } : s)),
-            }
-          : prev,
-      );
-
-      try {
-        await client.setCropBatch(prevSnap.workspace_dir, slotIds, crop);
-        pushToast(`${slotIds.length}개 슬롯에 동일 프레이밍 크롭을 일괄 적용했어요.`, {
-          tone: 'ok',
-        });
-      } catch (err) {
-        setSnapshot(prevSnap);
-        setErrorMessage(String(err));
-      }
-    },
-    [client, snapshot, pushToast],
-  );
-
-  const handleEnqueueEmpty = useCallback(async () => {
-    if (!snapshot) return;
-    setBusy(true);
-    setErrorMessage(null);
-    try {
-      const res = await client.enqueueBatch(snapshot.workspace_dir, {
-        samplesPerSlot: 1,
-        maxAnlas,
-      });
-      await refreshWorkspace(snapshot.workspace_dir, true);
-      pushToast(
-        res.enqueued > 0
-          ? `미선정 슬롯 생성 ${res.enqueued}건을 큐에 등록했어요.`
-          : (res.message ?? '등록할 미선정 슬롯이 없습니다.'),
-        { tone: res.enqueued > 0 ? 'ok' : 'info' },
-      );
-    } catch (err) {
-      setErrorMessage(String(err));
-    } finally {
-      setBusy(false);
-    }
-  }, [client, snapshot, maxAnlas, refreshWorkspace, pushToast]);
-
-  const handleRefineStaged = useCallback(async () => {
-    if (!snapshot) return;
-    setBusy(true);
-    setErrorMessage(null);
-    try {
-      const res = await client.refineBatch(snapshot.workspace_dir, {
-        samplesPerSlot: 1,
-        maxAnlas,
-      });
-      await refreshWorkspace(snapshot.workspace_dir, true);
-      pushToast(
-        res.enqueued > 0
-          ? `가승인 슬롯 리파인 ${res.enqueued}건을 큐에 등록했어요.`
-          : (res.message ?? '리파인할 가승인 슬롯이 없습니다.'),
-        { tone: res.enqueued > 0 ? 'ok' : 'info' },
-      );
-    } catch (err) {
-      setErrorMessage(String(err));
-    } finally {
-      setBusy(false);
-    }
-  }, [client, snapshot, maxAnlas, refreshWorkspace, pushToast]);
 
   const handleRunPreflight = useCallback(async () => {
     if (!snapshot) return;
     setPreflightOpen(true);
-    setPreflightLoading(true);
-    setErrorMessage(null);
-    try {
-      const result = await client.runPreflight(snapshot.workspace_dir);
-      setPreflightSummary(result);
-    } catch (err) {
-      setErrorMessage(String(err));
+    const ok = await runPreflight(true);
+    if (!ok) {
       setPreflightOpen(false);
-    } finally {
-      setPreflightLoading(false);
     }
-  }, [client, snapshot]);
-
-  const handleCancelSlotJob = useCallback(
-    async (slotId: string) => {
-      if (!snapshot) return;
-      setBusy(true);
-      setErrorMessage(null);
-      try {
-        await client.controlBatch(snapshot.workspace_dir, 'cancel', { slotIds: [slotId] });
-        setLivePreviewBySlot((prev) => {
-          const next = { ...prev };
-          delete next[slotId];
-          return next;
-        });
-        await refreshWorkspace(snapshot.workspace_dir, true);
-        pushToast(`${slotId} 생성을 초반 중단했어요.`, { tone: 'warn' });
-      } catch (err) {
-        setErrorMessage(String(err));
-      } finally {
-        setBusy(false);
-      }
-    },
-    [client, snapshot, refreshWorkspace, pushToast],
-  );
-
-  const handleQueueAction = useCallback(
-    async (action: 'pause' | 'resume' | 'cancel' | 'recover', discard?: boolean) => {
-      if (!snapshot) return;
-      setBusy(true);
-      setErrorMessage(null);
-      try {
-        await client.controlBatch(snapshot.workspace_dir, action, {
-          acknowledgeDiscard: discard,
-        });
-        if (action === 'cancel') {
-          setLivePreviewBySlot({});
-        }
-        await refreshWorkspace(snapshot.workspace_dir, true);
-        const msgMap = {
-          pause: '배치 큐를 일시정지했어요.',
-          resume: '배치 큐를 재개했어요.',
-          cancel: '대기·실행 중인 배치 작업을 취소했어요.',
-          recover: discard
-            ? '회수 불가 불확실(uncertain) 작업을 자동 재제출 없이 정리했어요.'
-            : '불확실(uncertain) 작업 결과 회수를 점검했어요.',
-        };
-        pushToast(msgMap[action]);
-      } catch (err) {
-        setErrorMessage(String(err));
-      } finally {
-        setBusy(false);
-      }
-    },
-    [client, snapshot, refreshWorkspace, pushToast],
-  );
-
-  const handleRunGc = useCallback(async () => {
-    if (!snapshot) return;
-    setBusy(true);
-    setErrorMessage(null);
-    try {
-      const res = await client.gcAtelier(snapshot.workspace_dir, false);
-      const kb = Math.round(res.freed_bytes / 1024);
-      pushToast(
-        `임시 파일 정리 완료 · 폐기 ${res.removed_rejected_files}, 썸네일 ${res.removed_orphan_thumbs}, 시트 ${res.removed_temp_sheets} (${kb} KB)`,
-        { tone: 'ok' },
-      );
-    } catch (err) {
-      setErrorMessage(String(err));
-    } finally {
-      setBusy(false);
-    }
-  }, [client, snapshot, pushToast]);
-
-  const handleRunExport = useCallback(
-    async (includeStaged: boolean, dryRun: boolean, force: boolean, pruneOrphans: boolean) => {
-      if (!snapshot) return;
-      setBusy(true);
-      setErrorMessage(null);
-      try {
-        const report = await client.exportAtelier(snapshot.workspace_dir, {
-          includeStaged,
-          dryRun,
-          force,
-          pruneOrphans,
-        });
-        setExportReport(report);
-        pushToast(
-          `${dryRun ? '모의 배포' : '배포 완료'} ${report.exported_count}장 (캐시 스킵 ${report.unchanged_count ?? 0})`,
-          { tone: 'ok' },
-        );
-      } catch (err) {
-        setErrorMessage(String(err));
-      } finally {
-        setBusy(false);
-      }
-    },
-    [client, snapshot, pushToast],
-  );
+  }, [snapshot, runPreflight]);
 
   const navigateFiltered = useCallback(
     (delta: -1 | 1) => {
@@ -926,6 +383,24 @@ export function App({ client: injectedClient }: AppProps = {}) {
     },
     [filteredSlots, activeSlotIndex],
   );
+
+  useEffect(() => {
+    if (!snapshot) return;
+    const valid = new Set(snapshot.slots.map((s) => s.id));
+    setSelectedSlotIds((prev) => {
+      if (prev.size === 0) return prev;
+      let changed = false;
+      const next = new Set<string>();
+      for (const id of prev) {
+        if (valid.has(id)) {
+          next.add(id);
+        } else {
+          changed = true;
+        }
+      }
+      return changed ? next : prev;
+    });
+  }, [snapshot]);
 
   useEffect(() => {
     if (lightboxOpen && !activeSlot) {
@@ -945,6 +420,10 @@ export function App({ client: injectedClient }: AppProps = {}) {
           target.isContentEditable);
 
       if (event.key === 'Escape') {
+        if (batchPopoverKind) {
+          setBatchPopoverKind(null);
+          return;
+        }
         if (preflightOpen) {
           setPreflightOpen(false);
           return;
@@ -961,8 +440,12 @@ export function App({ client: injectedClient }: AppProps = {}) {
           setQueueDrawerOpen(false);
           return;
         }
+        if (selectedSlotIds.size > 0) {
+          setSelectedSlotIds(new Set());
+          return;
+        }
       }
-      if (isTyping || exportOpen || preflightOpen) return;
+      if (isTyping || exportOpen || preflightOpen || batchPopoverKind) return;
       if (lightboxOpen && lightboxMode === 'crop') return;
 
       const isInteractiveControl = Boolean(
@@ -1003,14 +486,22 @@ export function App({ client: injectedClient }: AppProps = {}) {
       if ((event.key === 'u' || event.key === 'U') && lightboxOpen) {
         if (current.selection.state === 'locked') {
           event.preventDefault();
-          void handleUnlock(current);
+          void unlockSlot(current);
         }
         return;
       }
 
       if (event.key === 'r' || event.key === 'R') {
-        event.preventDefault();
-        void handleReroll(current);
+        if (lightboxOpen) {
+          event.preventDefault();
+          void rerollSlot(current);
+          return;
+        }
+        if (event.shiftKey && activeSlot) {
+          event.preventDefault();
+          void rerollSlot(activeSlot);
+          return;
+        }
         return;
       }
 
@@ -1018,7 +509,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
         const cid = resolveActiveCandidateId(current);
         if (cid) {
           event.preventDefault();
-          void handleReject(current, cid);
+          void rejectCandidate(current, cid);
         }
         return;
       }
@@ -1064,21 +555,39 @@ export function App({ client: injectedClient }: AppProps = {}) {
     exportOpen,
     preflightOpen,
     queueDrawerOpen,
+    batchPopoverKind,
+    selectedSlotIds.size,
     resolveActiveCandidateId,
     openSlotLightbox,
     handleSelectCandidate,
     handleLock,
-    handleUnlock,
-    handleReroll,
-    handleReject,
+    unlockSlot,
+    rerollSlot,
+    rejectCandidate,
     navigateFiltered,
   ]);
 
   const queueCounts = snapshot?.queue.counts;
   const activeQueueTotal = queueCounts
-    ? queueCounts.queued + queueCounts.running + queueCounts.submitting + queueCounts.waiting_anchor
+    ? queueCounts.queued +
+      queueCounts.running +
+      queueCounts.submitting +
+      queueCounts.cancelling +
+      queueCounts.waiting_anchor
     : 0;
   const hasMatrixAxes = Object.keys(snapshot?.axes ?? {}).length >= 2;
+  const hasActiveFilter = filter !== 'all' || anchorsOnly || query.trim().length > 0;
+  const selectedIdsArray = useMemo(() => Array.from(selectedSlotIds), [selectedSlotIds]);
+  const selectedStagedCount = useMemo(() => {
+    if (!snapshot || selectedSlotIds.size === 0) return 0;
+    return snapshot.slots.filter((s) => selectedSlotIds.has(s.id) && s.selection.state === 'staged')
+      .length;
+  }, [snapshot, selectedSlotIds]);
+
+  const canOpenEnqueuePopover = Boolean(
+    snapshot && (snapshot.empty_slots > 0 || selectedSlotIds.size > 0),
+  );
+  const canOpenRefinePopover = Boolean(snapshot && snapshot.staged_slots > 0);
 
   return (
     <div className="studio-shell">
@@ -1136,7 +645,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
               className="btn-secondary"
               disabled={busy}
               onClick={() => void handleRunPreflight()}
-              title="프로필·정적 참조·ComfyUI 노드/모델 사전 점검"
+              title="프로필·정적 참조·ComfyUI 노드/모델·프롬프트 태그 사전 점검"
             >
               <ShieldCheck size={15} />
               <span>사전 점검</span>
@@ -1166,7 +675,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
               type="button"
               className="btn-secondary header-lock-all-btn"
               disabled={busy}
-              onClick={() => void handleLockAllStaged()}
+              onClick={() => void lockAllStaged()}
               title="AI 가승인(staged) 슬롯을 한 번에 최종 잠금(locked)합니다"
             >
               <Lock size={15} />
@@ -1298,26 +807,110 @@ export function App({ client: injectedClient }: AppProps = {}) {
               />
             </label>
 
+            <div className="batch-trigger-anchor">
+              <button
+                type="button"
+                className={`btn-secondary toolbar-batch-btn${batchPopoverKind === 'enqueue' ? ' is-open' : ''}`}
+                disabled={busy || !canOpenEnqueuePopover}
+                aria-expanded={batchPopoverKind === 'enqueue'}
+                onClick={() =>
+                  setBatchPopoverKind((prev) => (prev === 'enqueue' ? null : 'enqueue'))
+                }
+                title="대상 범위·샘플 수·예상 Anlas를 확인한 뒤 배치 생성을 등록합니다"
+              >
+                <Play size={14} />
+                <span>배치 생성</span>
+              </button>
+
+              <button
+                type="button"
+                className={`btn-secondary toolbar-batch-btn${batchPopoverKind === 'refine' ? ' is-open' : ''}`}
+                disabled={busy || !canOpenRefinePopover}
+                aria-expanded={batchPopoverKind === 'refine'}
+                onClick={() => setBatchPopoverKind((prev) => (prev === 'refine' ? null : 'refine'))}
+                title="대상 범위와 샘플 수를 확인한 뒤 2단계 리파인을 등록합니다"
+              >
+                <Sparkles size={14} />
+                <span>리파인</span>
+              </button>
+
+              {batchPopoverKind ? (
+                <BatchLaunchPopover
+                  key={batchPopoverKind}
+                  kind={batchPopoverKind}
+                  allSlots={snapshot.slots}
+                  filteredSlots={filteredSlots}
+                  selectedSlotIds={selectedSlotIds}
+                  hasActiveFilter={hasActiveFilter}
+                  maxAnlas={maxAnlas}
+                  busy={busy}
+                  onUpdateMaxAnlas={setMaxAnlas}
+                  onConfirm={(opts) => {
+                    const kind = batchPopoverKind;
+                    setBatchPopoverKind(null);
+                    if (kind === 'enqueue') {
+                      void runBatchEnqueue(opts);
+                    } else {
+                      void runBatchRefine(opts);
+                    }
+                  }}
+                  onClose={() => setBatchPopoverKind(null)}
+                />
+              ) : null}
+            </div>
+          </div>
+        </section>
+      ) : null}
+
+      {snapshot && selectedSlotIds.size > 0 ? (
+        <section className="selection-bar" aria-label="다중 선택 일괄 작업">
+          <div className="selection-bar-info num">
+            <CheckSquare size={15} />
+            <span>{selectedSlotIds.size}개 슬롯 선택됨</span>
+          </div>
+          <div className="selection-bar-actions">
+            {selectedStagedCount > 0 ? (
+              <button
+                type="button"
+                className="bar-action"
+                disabled={busy}
+                onClick={() => {
+                  void lockSelectedStaged(selectedIdsArray).then(() => {
+                    setSelectedSlotIds(new Set());
+                  });
+                }}
+              >
+                <Lock size={14} />
+                <span>선택 가승인 잠금 ({selectedStagedCount})</span>
+              </button>
+            ) : null}
             <button
               type="button"
-              className="btn-secondary toolbar-batch-btn"
-              disabled={busy || snapshot.empty_slots === 0}
-              onClick={() => void handleEnqueueEmpty()}
-              title={`미선정 슬롯 ${snapshot.empty_slots}개를 1장씩 일괄 생성 큐에 등록합니다`}
+              className="bar-action"
+              disabled={busy}
+              onClick={() => setBatchPopoverKind('enqueue')}
             >
               <Play size={14} />
-              <span>미선정 생성</span>
+              <span>선택 생성</span>
             </button>
-
+            {selectedStagedCount > 0 ? (
+              <button
+                type="button"
+                className="bar-action"
+                disabled={busy}
+                onClick={() => setBatchPopoverKind('refine')}
+              >
+                <Sparkles size={14} />
+                <span>선택 리파인</span>
+              </button>
+            ) : null}
             <button
               type="button"
-              className="btn-secondary toolbar-batch-btn"
-              disabled={busy || snapshot.staged_slots === 0}
-              onClick={() => void handleRefineStaged()}
-              title={`가승인 슬롯 ${snapshot.staged_slots}개를 2단계 리파인 큐에 등록합니다`}
+              className="bar-action"
+              onClick={() => setSelectedSlotIds(new Set())}
             >
-              <Sparkles size={14} />
-              <span>리파인</span>
+              <X size={14} />
+              <span>선택 해제</span>
             </button>
           </div>
         </section>
@@ -1462,22 +1055,25 @@ export function App({ client: injectedClient }: AppProps = {}) {
             slots={filteredSlots}
             allSlots={snapshot.slots}
             axes={snapshot.axes ?? {}}
+            matrixLayout={matrixLayout}
             viewMode={viewMode}
             density={density}
             rowAxis={rowAxis}
             colAxis={colAxis}
             focusedSlotId={focusedSlotId}
+            selectedSlotIds={selectedSlotIds}
             previewCandidateBySlot={previewCandidateBySlot}
             livePreviewBySlot={livePreviewBySlot}
-            liveProgress={snapshot.queue.live_progress ?? null}
+            liveProgressBySlot={liveProgressBySlot}
             onChangeRowAxis={setRowAxis}
             onChangeColAxis={setColAxis}
             onPreviewCandidate={(slotId, candidateId) =>
               setPreviewCandidateBySlot((prev) => ({ ...prev, [slotId]: candidateId }))
             }
             onFocusSlot={setFocusedSlotId}
+            onToggleSelectSlot={handleToggleSelectSlot}
             onOpenSlot={openSlotLightbox}
-            onCancelSlotJob={(slotId) => void handleCancelSlotJob(slotId)}
+            onCancelSlotJob={(slotId) => void cancelSlotJob(slotId)}
           />
         )}
       </main>
@@ -1489,11 +1085,14 @@ export function App({ client: injectedClient }: AppProps = {}) {
       {snapshot ? (
         <QueueDrawer
           open={queueDrawerOpen}
-          queue={snapshot.queue}
+          queue={{
+            ...snapshot.queue,
+            live_progress_by_slot: liveProgressBySlot,
+          }}
           busy={busy}
           statusMessage={statusMessage}
-          onQueueAction={(action, discard) => void handleQueueAction(action, discard)}
-          onRunGc={() => void handleRunGc()}
+          onQueueAction={(action, discard) => void runQueueAction(action, discard)}
+          onRunGc={() => void runGc()}
           onSelectSlot={openSlotById}
           onClose={() => setQueueDrawerOpen(false)}
         />
@@ -1501,7 +1100,6 @@ export function App({ client: injectedClient }: AppProps = {}) {
 
       {snapshot && lightboxOpen && activeSlot ? (
         <LightboxModal
-          key={activeSlot.id}
           slot={activeSlot}
           slotIndex={activeSlotIndex}
           totalFiltered={filteredSlots.length}
@@ -1512,22 +1110,19 @@ export function App({ client: injectedClient }: AppProps = {}) {
           groupSlotCount={activeSlotGroup.ids.length}
           groupLabel={activeSlotGroup.label}
           livePreview={livePreviewBySlot[activeSlot.id]}
-          slotProgress={
-            snapshot.queue.live_progress?.slot_id === activeSlot.id
-              ? snapshot.queue.live_progress
-              : null
-          }
+          slotProgress={liveProgressBySlot[activeSlot.id] ?? null}
           onToggleAutoAdvance={setAutoAdvance}
           onSelectCandidate={(cid) => void handleSelectCandidate(activeSlot, cid)}
           onLock={(cid) => void handleLock(activeSlot, cid)}
-          onUnlock={() => void handleUnlock(activeSlot)}
-          onReroll={(opts) => void handleReroll(activeSlot, opts)}
-          onReject={(cid) => void handleReject(activeSlot, cid)}
-          onUnreject={(cid) => handleUnreject(activeSlot.id, cid)}
+          onUnlock={() => void unlockSlot(activeSlot)}
+          onReroll={(opts) => void rerollSlot(activeSlot, opts)}
+          onReject={(cid) => void rejectCandidate(activeSlot, cid)}
+          onUnreject={(cid) => unrejectCandidate(activeSlot.id, cid)}
           onListRejected={() => client.listRejected(snapshot.workspace_dir, activeSlot.id)}
-          onCancelSlotJob={() => void handleCancelSlotJob(activeSlot.id)}
-          onSaveCrop={(crop) => handleSaveCrop(activeSlot, crop)}
-          onSaveCropBatch={(crop) => handleSaveCropBatch(activeSlotGroup.ids, crop)}
+          onExplainSlot={explainSlot}
+          onCancelSlotJob={() => void cancelSlotJob(activeSlot.id)}
+          onSaveCrop={(crop) => saveCrop(activeSlot, crop)}
+          onSaveCropBatch={(crop) => saveCropBatch(activeSlotGroup.ids, crop)}
           onNavigate={navigateFiltered}
           onModeChange={setLightboxMode}
           onClose={() => {
@@ -1547,7 +1142,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
           stagedSlots={snapshot.staged_slots}
           busy={busy}
           report={exportReport}
-          onRunExport={handleRunExport}
+          onRunExport={runExport}
           onClose={() => setExportOpen(false)}
           toasts={toasts}
           onDismissToast={dismissToast}
