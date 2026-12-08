@@ -558,6 +558,41 @@ describe('Studio UI regression suite', () => {
     });
   });
 
+  it('allows launching large (>64) batches in BatchLaunchPopover after showing soft warning', () => {
+    const manySlots = Array.from({ length: 20 }, (_, i) =>
+      makeSlot(`Slot_${i}`, { estimated_anlas: 0, selection: { state: 'empty' } }),
+    );
+    const onConfirm = vi.fn();
+
+    render(
+      <BatchLaunchPopover
+        kind="enqueue"
+        allSlots={manySlots}
+        filteredSlots={manySlots}
+        selectedSlotIds={new Set()}
+        hasActiveFilter={false}
+        maxAnlas={0}
+        busy={false}
+        onUpdateMaxAnlas={() => {}}
+        onConfirm={onConfirm}
+        onClose={() => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: '4장' }));
+    expect(screen.getByText(/대량 배치\(80장\)입니다/)).toBeTruthy();
+    const confirmBtn = screen.getByRole('button', { name: /80장 큐에 등록/ }) as HTMLButtonElement;
+    expect(confirmBtn.disabled).toBe(false);
+
+    fireEvent.click(confirmBtn);
+    expect(onConfirm).toHaveBeenCalledWith({
+      slotIds: manySlots.map((s) => s.id),
+      samplesPerSlot: 4,
+      maxAnlas: 0,
+      maxImages: 80,
+    });
+  });
+
   it('useAtelierSession resets maxAnlas on workspace switch, isolates multi-lane progress, and rejects non-winner on locked slot', async () => {
     const snapA = makeSnapshot('C:/atelier/alpha', 'Alpha', [
       makeSlot('Char_Home_Default', {

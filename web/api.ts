@@ -267,7 +267,7 @@ export async function rerollSlot(
 
 export async function enqueueBatch(
   workspaceDir: string,
-  options: { slotIds?: string[]; samplesPerSlot?: number; maxAnlas: number },
+  options: { slotIds?: string[]; samplesPerSlot?: number; maxAnlas: number; maxImages?: number },
 ): Promise<{ enqueued: number; message?: string }> {
   return rpc<{ enqueued: number; message?: string }>('batch', {
     workspace_dir: workspaceDir,
@@ -275,12 +275,13 @@ export async function enqueueBatch(
     ...(options.slotIds ? { slot_ids: options.slotIds } : {}),
     samples_per_slot: options.samplesPerSlot ?? 1,
     max_anlas: options.maxAnlas,
+    ...(options.maxImages !== undefined ? { max_images: options.maxImages } : {}),
   });
 }
 
 export async function refineBatch(
   workspaceDir: string,
-  options: { slotIds?: string[]; samplesPerSlot?: number; maxAnlas: number },
+  options: { slotIds?: string[]; samplesPerSlot?: number; maxAnlas: number; maxImages?: number },
 ): Promise<{ enqueued: number; message?: string }> {
   return rpc<{ enqueued: number; message?: string }>('batch', {
     workspace_dir: workspaceDir,
@@ -288,6 +289,7 @@ export async function refineBatch(
     ...(options.slotIds ? { slot_ids: options.slotIds } : {}),
     samples_per_slot: options.samplesPerSlot ?? 1,
     max_anlas: options.maxAnlas,
+    ...(options.maxImages !== undefined ? { max_images: options.maxImages } : {}),
   });
 }
 

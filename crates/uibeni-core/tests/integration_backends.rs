@@ -1105,17 +1105,17 @@ rules:
             },
         ])
         .unwrap();
-    store.mark_job_submitting("job-recover").unwrap();
+    store.mark_job_submitting("job-recover", None).unwrap();
     store
-        .mark_job_running("job-recover", Some("prompt-recover-1"))
+        .mark_job_running("job-recover", Some("prompt-recover-1"), None)
         .unwrap();
     store
         .mark_job_uncertain("job-recover", "COMFYUI_TIMEOUT", "lost poll", None)
         .unwrap();
 
-    store.mark_job_submitting("job-cancel").unwrap();
+    store.mark_job_submitting("job-cancel", None).unwrap();
     store
-        .mark_job_running("job-cancel", Some("prompt-cancel-1"))
+        .mark_job_running("job-cancel", Some("prompt-cancel-1"), None)
         .unwrap();
     drop(store);
 
@@ -2002,9 +2002,9 @@ fn comfyui_batch_recover_reattaches_pending_prompt_without_resubmitting() {
             auto_stage: false,
         }])
         .unwrap();
-    store.mark_job_submitting("job-reattach").unwrap();
+    store.mark_job_submitting("job-reattach", None).unwrap();
     store
-        .mark_job_running("job-reattach", Some("pid-reattach-1"))
+        .mark_job_running("job-reattach", Some("pid-reattach-1"), None)
         .unwrap();
     store
         .mark_job_uncertain("job-reattach", "WORKER_LEASE_EXPIRED", "crash", None)

@@ -1129,19 +1129,19 @@ mod tests {
 
         let cand1 = sample_candidate("cand-1", "Char_default");
         let cand2 = sample_candidate("cand-2", "Char_default");
-        store.mark_job_submitting("job-anchor").unwrap();
+        store.mark_job_submitting("job-anchor", None).unwrap();
         store
             .complete_job_with_candidate("job-anchor", &cand1)
             .unwrap();
         store.insert_candidate_standalone(&cand2).unwrap();
 
-        assert!(store.claim_next_queued_job().unwrap().is_none());
+        assert!(store.claim_next_queued_job(None, None).unwrap().is_none());
 
         let (staged, promoted) = store.stage_pick("Char_default", "cand-1").unwrap();
         assert_eq!(promoted, 1);
         assert_eq!(staged.state.candidate_id(), Some("cand-1"));
 
-        let next = store.claim_next_queued_job().unwrap().unwrap();
+        let next = store.claim_next_queued_job(None, None).unwrap().unwrap();
         assert_eq!(next.id, "job-derived");
 
         store.lock_pick("Char_default", "cand-1").unwrap();
@@ -1168,7 +1168,7 @@ mod tests {
             .unwrap();
         let c1 = sample_candidate("c-a1", "Anchor");
         let c2 = sample_candidate("c-a2", "Anchor");
-        store.mark_job_submitting("j-anchor").unwrap();
+        store.mark_job_submitting("j-anchor", None).unwrap();
         store.complete_job_with_candidate("j-anchor", &c1).unwrap();
         store.insert_candidate_standalone(&c2).unwrap();
 
@@ -1190,7 +1190,7 @@ mod tests {
             store.get_job("j-child").unwrap().unwrap().status,
             JobStatus::WaitingAnchor
         );
-        assert!(store.claim_next_queued_job().unwrap().is_none());
+        assert!(store.claim_next_queued_job(None, None).unwrap().is_none());
 
         let (_, re_promoted) = store.stage_pick("Anchor", "c-a2").unwrap();
         assert_eq!(re_promoted, 1);
@@ -1229,7 +1229,7 @@ mod tests {
         refine_job.parent_candidate_id = Some("c-draft".into());
         refine_job.auto_stage = true;
         store.enqueue_batch(&[refine_job]).unwrap();
-        store.mark_job_submitting("j-ref").unwrap();
+        store.mark_job_submitting("j-ref", None).unwrap();
 
         let mut refined = sample_candidate("c-ref", "Hero");
         refined.stage = "refine".into();
@@ -1251,7 +1251,7 @@ mod tests {
         let mut job2 = sample_job("j-after-lock", "Hero", "comfyui", vec![]);
         job2.auto_stage = true;
         store.enqueue_batch(&[job2]).unwrap();
-        store.mark_job_submitting("j-after-lock").unwrap();
+        store.mark_job_submitting("j-after-lock", None).unwrap();
         let c3 = sample_candidate("c-after", "Hero");
         store
             .complete_job_with_candidate("j-after-lock", &c3)
@@ -1282,10 +1282,10 @@ mod tests {
                 sample_job("job-run", "S2", "comfyui", vec![]),
             ])
             .unwrap();
-        store.mark_job_submitting("job-sub").unwrap();
-        store.mark_job_submitting("job-run").unwrap();
+        store.mark_job_submitting("job-sub", None).unwrap();
+        store.mark_job_submitting("job-run", None).unwrap();
         store
-            .mark_job_running("job-run", Some("prompt-xyz"))
+            .mark_job_running("job-run", Some("prompt-xyz"), None)
             .unwrap();
 
         store.force_expire_lease_for_test().unwrap();
@@ -1298,7 +1298,7 @@ mod tests {
         assert_eq!(j1.status, JobStatus::Uncertain);
         assert_eq!(j2.status, JobStatus::Uncertain);
         assert_eq!(j2.remote_job_id.as_deref(), Some("prompt-xyz"));
-        assert!(store.claim_next_queued_job().unwrap().is_none());
+        assert!(store.claim_next_queued_job(None, None).unwrap().is_none());
     }
 
     #[test]
@@ -1376,7 +1376,7 @@ mod tests {
         assert!(!store.release_lease_if_idle("w1").unwrap());
         assert!(store.has_active_lease().unwrap());
 
-        store.mark_job_submitting("j1").unwrap();
+        store.mark_job_submitting("j1", None).unwrap();
         store.mark_job_cancelled("j1").unwrap();
         assert!(store
             .complete_job_with_candidate("j1", &sample_candidate("c_late", "S1"))
@@ -1443,7 +1443,7 @@ mod tests {
             sample_job("j_fenced", "S1", "novelai", vec![]),
         ])
         .unwrap();
-        rw.mark_job_submitting("j_guard").unwrap();
+        rw.mark_job_submitting("j_guard", None).unwrap();
         assert!(rw.mark_job_cancelled("j_guard").unwrap());
         rw.fail_job("j_guard", "ERR", "late fail", None).unwrap();
         assert!(!rw
@@ -1456,7 +1456,7 @@ mod tests {
             JobStatus::Cancelled
         );
 
-        rw.mark_job_submitting("j_fenced").unwrap();
+        rw.mark_job_submitting("j_fenced", None).unwrap();
         rw.mark_job_uncertain("j_fenced", "WORKER_LEASE_EXPIRED", "fenced", None)
             .unwrap();
         assert!(!rw
@@ -1547,7 +1547,7 @@ mod tests {
         assert!(acq_b);
 
         let claim_err = store
-            .claim_next_queued_job_for_backend_as("novelai", "worker-a")
+            .claim_next_queued_job(Some("novelai"), Some("worker-a"))
             .unwrap_err();
         assert!(
             matches!(claim_err, UibeniError::Backend { ref code, .. } if code == "WORKER_LEASE_LOST"),
@@ -1555,13 +1555,13 @@ mod tests {
         );
 
         let claimed = store
-            .claim_next_queued_job_for_backend_as("novelai", "worker-b")
+            .claim_next_queued_job(Some("novelai"), Some("worker-b"))
             .unwrap()
             .expect("worker-b claims queued job");
         assert_eq!(claimed.id, "j-fence-1");
 
         let send_err = store
-            .mark_novelai_job_sending_as("j-fence-1", "worker-a")
+            .mark_novelai_job_sending("j-fence-1", Some("worker-a"))
             .unwrap_err();
         assert!(
             matches!(send_err, UibeniError::Backend { ref code, .. } if code == "WORKER_LEASE_LOST"),
@@ -1569,7 +1569,7 @@ mod tests {
         );
 
         store
-            .mark_novelai_job_sending_as("j-fence-1", "worker-b")
+            .mark_novelai_job_sending("j-fence-1", Some("worker-b"))
             .unwrap();
         assert_eq!(
             store.get_job("j-fence-1").unwrap().unwrap().status,
