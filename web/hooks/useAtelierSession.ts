@@ -670,7 +670,12 @@ export function useAtelierSession({ client, onWorkspaceSwitched }: UseAtelierSes
   );
 
   const runBatchEnqueue = useCallback(
-    async (opts: { slotIds: string[]; samplesPerSlot: number; maxAnlas: number }) => {
+    async (opts: {
+      slotIds: string[];
+      samplesPerSlot: number;
+      maxAnlas: number;
+      maxImages?: number;
+    }) => {
       if (!snapshot) return;
       setBusy(true);
       setErrorMessage(null);
@@ -679,6 +684,7 @@ export function useAtelierSession({ client, onWorkspaceSwitched }: UseAtelierSes
           slotIds: opts.slotIds,
           samplesPerSlot: opts.samplesPerSlot,
           maxAnlas: opts.maxAnlas,
+          maxImages: opts.maxImages,
         });
         await refreshWorkspace(snapshot.workspace_dir, true);
         pushToast(
@@ -697,7 +703,12 @@ export function useAtelierSession({ client, onWorkspaceSwitched }: UseAtelierSes
   );
 
   const runBatchRefine = useCallback(
-    async (opts: { slotIds: string[]; samplesPerSlot: number; maxAnlas: number }) => {
+    async (opts: {
+      slotIds: string[];
+      samplesPerSlot: number;
+      maxAnlas: number;
+      maxImages?: number;
+    }) => {
       if (!snapshot) return;
       setBusy(true);
       setErrorMessage(null);
@@ -706,6 +717,7 @@ export function useAtelierSession({ client, onWorkspaceSwitched }: UseAtelierSes
           slotIds: opts.slotIds,
           samplesPerSlot: opts.samplesPerSlot,
           maxAnlas: opts.maxAnlas,
+          maxImages: opts.maxImages,
         });
         await refreshWorkspace(snapshot.workspace_dir, true);
         pushToast(

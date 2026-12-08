@@ -497,7 +497,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
           void rerollSlot(current);
           return;
         }
-        if (event.shiftKey && activeSlot) {
+        if (activeSlot) {
           event.preventDefault();
           void rerollSlot(activeSlot);
           return;

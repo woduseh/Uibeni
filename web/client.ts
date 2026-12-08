@@ -86,11 +86,11 @@ export interface StudioClient {
   rerollSlot(workspaceDir: string, slotId: string, options: RerollOptions): Promise<void>;
   enqueueBatch(
     workspaceDir: string,
-    options: { slotIds?: string[]; samplesPerSlot?: number; maxAnlas: number },
+    options: { slotIds?: string[]; samplesPerSlot?: number; maxAnlas: number; maxImages?: number },
   ): Promise<{ enqueued: number; message?: string }>;
   refineBatch(
     workspaceDir: string,
-    options: { slotIds?: string[]; samplesPerSlot?: number; maxAnlas: number },
+    options: { slotIds?: string[]; samplesPerSlot?: number; maxAnlas: number; maxImages?: number },
   ): Promise<{ enqueued: number; message?: string }>;
   runPreflight(workspaceDir: string, refreshCache?: boolean): Promise<PreflightSummary>;
   explainSlot(workspaceDir: string, slotId: string): Promise<ExplainPlanReport>;
@@ -174,14 +174,14 @@ export class TauriStudioClient implements StudioClient {
 
   enqueueBatch(
     workspaceDir: string,
-    options: { slotIds?: string[]; samplesPerSlot?: number; maxAnlas: number },
+    options: { slotIds?: string[]; samplesPerSlot?: number; maxAnlas: number; maxImages?: number },
   ) {
     return enqueueBatch(workspaceDir, options);
   }
 
   refineBatch(
     workspaceDir: string,
-    options: { slotIds?: string[]; samplesPerSlot?: number; maxAnlas: number },
+    options: { slotIds?: string[]; samplesPerSlot?: number; maxAnlas: number; maxImages?: number },
   ) {
     return refineBatch(workspaceDir, options);
   }

@@ -5,7 +5,7 @@ import type { StudioSlotView } from '../types';
 export type BatchLaunchKind = 'enqueue' | 'refine';
 export type BatchLaunchScope = 'selected' | 'filtered' | 'all';
 
-const MAX_BATCH_IMAGES = 64;
+const SOFT_BATCH_WARN_IMAGES = 64;
 
 interface BatchLaunchPopoverProps {
   kind: BatchLaunchKind;
@@ -16,7 +16,12 @@ interface BatchLaunchPopoverProps {
   maxAnlas: number;
   busy: boolean;
   onUpdateMaxAnlas: (next: number) => void;
-  onConfirm: (opts: { slotIds: string[]; samplesPerSlot: number; maxAnlas: number }) => void;
+  onConfirm: (opts: {
+    slotIds: string[];
+    samplesPerSlot: number;
+    maxAnlas: number;
+    maxImages?: number;
+  }) => void;
   onClose: () => void;
 }
 
@@ -116,8 +121,8 @@ export function BatchLaunchPopover({
   }, [kind, targetSlots, samplesPerSlot]);
 
   const overBudget = estimatedAnlas > maxAnlas;
-  const overBatchLimit = totalImages > MAX_BATCH_IMAGES;
-  const canLaunch = !busy && targetSlots.length > 0 && !overBudget && !overBatchLimit;
+  const overBatchWarning = totalImages > SOFT_BATCH_WARN_IMAGES;
+  const canLaunch = !busy && targetSlots.length > 0 && !overBudget;
 
   return (
     <section
@@ -202,11 +207,12 @@ export function BatchLaunchPopover({
         )}
       </div>
 
-      {overBatchLimit ? (
+      {overBatchWarning ? (
         <div className="batch-popover-warn">
           <AlertTriangle size={14} />
           <span>
-            1회 배치 상한({MAX_BATCH_IMAGES}장)을 초과했어요. 범위나 샘플 수를 줄여 주세요.
+            대량 배치({totalImages}장)입니다. 확인 후 그대로 큐에 등록하거나 범위·샘플 수를 줄일 수
+            있어요.
           </span>
         </div>
       ) : null}
@@ -240,6 +246,7 @@ export function BatchLaunchPopover({
               slotIds: targetSlots.map((s) => s.id),
               samplesPerSlot,
               maxAnlas,
+              ...(overBatchWarning ? { maxImages: totalImages } : {}),
             })
           }
         >

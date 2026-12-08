@@ -611,7 +611,7 @@ fn run_novelai_lane_persistent(
         if heartbeat.is_lease_lost() {
             break;
         }
-        match store.claim_next_queued_job_for_backend_as("novelai", worker_id) {
+        match store.claim_next_queued_job(Some("novelai"), Some(worker_id)) {
             Ok(Some(job)) => {
                 wake_sibling_lane(true, coord);
                 stats.processed += 1;
@@ -806,7 +806,7 @@ fn submit_next_comfy_job(
         if heartbeat.is_lease_lost() {
             return None;
         }
-        let job = match store.claim_next_queued_job_for_backend_as("comfyui", worker_id) {
+        let job = match store.claim_next_queued_job(Some("comfyui"), Some(worker_id)) {
             Ok(Some(j)) => j,
             Ok(None) => return None,
             Err(UibeniError::Backend { ref code, .. }) if code == "WORKER_LEASE_LOST" => {
@@ -909,7 +909,7 @@ fn prepare_and_submit_comfy_job(
     }
 
     if let Some(ref existing_prompt_id) = job.remote_job_id {
-        store.mark_comfy_job_reattached_running_as(&job.id, existing_prompt_id, worker_id)?;
+        store.mark_comfy_job_reattached_running(&job.id, existing_prompt_id, Some(worker_id))?;
         let recipe = json!({
             "backend": "comfyui",
             "profile": job.profile_path,
@@ -987,7 +987,7 @@ fn prepare_and_submit_comfy_job(
     });
 
     let prompt_id = match client.submit_prompt_with_client_id(&workflow, client_id, || {
-        store.mark_job_submitting_as(&job.id, worker_id)
+        store.mark_job_submitting(&job.id, Some(worker_id))
     }) {
         Ok(id) => id,
         Err(err) => {
@@ -1002,7 +1002,7 @@ fn prepare_and_submit_comfy_job(
         }
     };
 
-    store.mark_job_running_as(&job.id, Some(&prompt_id), worker_id)?;
+    store.mark_job_running(&job.id, Some(&prompt_id), Some(worker_id))?;
 
     Ok(InFlightComfyJob {
         job: job.clone(),
@@ -1349,7 +1349,7 @@ fn execute_novelai_job(
     let mut busy_attempt = 0usize;
     let output = loop {
         let res = client.generate_image_with_timeout(&payload, spec.timeout_ms, || {
-            store.mark_novelai_job_sending_as(&job.id, worker_id)
+            store.mark_novelai_job_sending(&job.id, Some(worker_id))
         });
         *last_nai_finished = Some(Instant::now());
         match res {
@@ -1359,7 +1359,7 @@ fn execute_novelai_job(
                 uncertain: false,
                 ..
             }) if code == "NOVELAI_BUSY" && busy_attempt < MAX_BUSY_RETRIES => {
-                if !store.requeue_running_job_for_retry_as(&job.id, worker_id)? {
+                if !store.requeue_running_job_for_retry(&job.id, Some(worker_id))? {
                     return Err(UibeniError::Backend {
                         backend: "novelai",
                         code: "NOVELAI_CANCELLED".to_string(),

@@ -281,26 +281,7 @@ impl AtelierStore {
         Ok(updated > 0)
     }
 
-    pub fn claim_next_queued_job(&mut self) -> Result<Option<JobRecord>> {
-        self.claim_next_queued_job_filtered(None, None)
-    }
-
-    pub fn claim_next_queued_job_for_backend(
-        &mut self,
-        backend: &str,
-    ) -> Result<Option<JobRecord>> {
-        self.claim_next_queued_job_filtered(Some(backend), None)
-    }
-
-    pub fn claim_next_queued_job_for_backend_as(
-        &mut self,
-        backend: &str,
-        worker_id: &str,
-    ) -> Result<Option<JobRecord>> {
-        self.claim_next_queued_job_filtered(Some(backend), Some(worker_id))
-    }
-
-    fn claim_next_queued_job_filtered(
+    pub fn claim_next_queued_job(
         &mut self,
         backend: Option<&str>,
         worker_id: Option<&str>,
@@ -361,15 +342,7 @@ impl AtelierStore {
         Ok(updated)
     }
 
-    pub fn mark_job_submitting(&mut self, job_id: &str) -> Result<()> {
-        self.mark_job_submitting_inner(job_id, None)
-    }
-
-    pub fn mark_job_submitting_as(&mut self, job_id: &str, worker_id: &str) -> Result<()> {
-        self.mark_job_submitting_inner(job_id, Some(worker_id))
-    }
-
-    fn mark_job_submitting_inner(&mut self, job_id: &str, worker_id: Option<&str>) -> Result<()> {
+    pub fn mark_job_submitting(&mut self, job_id: &str, worker_id: Option<&str>) -> Result<()> {
         let now = now_epoch_ms();
         let tx = self.write_tx()?;
         if let Some(wid) = worker_id {
@@ -390,20 +363,7 @@ impl AtelierStore {
         Ok(())
     }
 
-    pub fn mark_job_running(&mut self, job_id: &str, remote_job_id: Option<&str>) -> Result<()> {
-        self.mark_job_running_inner(job_id, remote_job_id, None)
-    }
-
-    pub fn mark_job_running_as(
-        &mut self,
-        job_id: &str,
-        remote_job_id: Option<&str>,
-        worker_id: &str,
-    ) -> Result<()> {
-        self.mark_job_running_inner(job_id, remote_job_id, Some(worker_id))
-    }
-
-    fn mark_job_running_inner(
+    pub fn mark_job_running(
         &mut self,
         job_id: &str,
         remote_job_id: Option<&str>,
@@ -450,15 +410,17 @@ impl AtelierStore {
         Ok(updated > 0)
     }
 
-    pub fn mark_comfy_job_reattached_running_as(
+    pub fn mark_comfy_job_reattached_running(
         &mut self,
         job_id: &str,
         remote_job_id: &str,
-        worker_id: &str,
+        worker_id: Option<&str>,
     ) -> Result<()> {
         let now = now_epoch_ms();
         let tx = self.write_tx()?;
-        ensure_worker_lease_in_tx(&tx, worker_id, now)?;
+        if let Some(wid) = worker_id {
+            ensure_worker_lease_in_tx(&tx, wid, now)?;
+        }
         let updated = tx.execute(
             "UPDATE jobs
              SET status = 'running', updated_at = ?1
@@ -475,15 +437,7 @@ impl AtelierStore {
         Ok(())
     }
 
-    pub fn mark_novelai_job_sending(&mut self, job_id: &str) -> Result<()> {
-        self.mark_novelai_job_sending_inner(job_id, None)
-    }
-
-    pub fn mark_novelai_job_sending_as(&mut self, job_id: &str, worker_id: &str) -> Result<()> {
-        self.mark_novelai_job_sending_inner(job_id, Some(worker_id))
-    }
-
-    fn mark_novelai_job_sending_inner(
+    pub fn mark_novelai_job_sending(
         &mut self,
         job_id: &str,
         worker_id: Option<&str>,
@@ -523,19 +477,7 @@ impl AtelierStore {
         Ok(())
     }
 
-    pub fn requeue_running_job_for_retry(&mut self, job_id: &str) -> Result<bool> {
-        self.requeue_running_job_for_retry_inner(job_id, None)
-    }
-
-    pub fn requeue_running_job_for_retry_as(
-        &mut self,
-        job_id: &str,
-        worker_id: &str,
-    ) -> Result<bool> {
-        self.requeue_running_job_for_retry_inner(job_id, Some(worker_id))
-    }
-
-    fn requeue_running_job_for_retry_inner(
+    pub fn requeue_running_job_for_retry(
         &mut self,
         job_id: &str,
         worker_id: Option<&str>,

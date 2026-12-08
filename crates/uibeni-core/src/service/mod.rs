@@ -715,7 +715,7 @@ rules:
             .fail_job("job_fail_1", "HTTP_429", "rate limited", None)
             .unwrap();
         thread::sleep(Duration::from_millis(5));
-        store.mark_job_submitting("job_uncertain_2").unwrap();
+        store.mark_job_submitting("job_uncertain_2", None).unwrap();
         store
             .mark_job_uncertain("job_uncertain_2", "TIMEOUT", "gateway timed out", None)
             .unwrap();
