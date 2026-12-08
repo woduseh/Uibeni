@@ -651,11 +651,11 @@ rules:
 version: 1
 name: meta-ok
 meta:
-  author: "jaeyeon"
+  author: "creator"
   notes: "custom metadata allowed here"
 "#;
         let parsed = parse_manifest(with_meta).unwrap();
-        assert_eq!(parsed.meta["author"], serde_json::json!("jaeyeon"));
+        assert_eq!(parsed.meta["author"], serde_json::json!("creator"));
     }
 
     #[test]
