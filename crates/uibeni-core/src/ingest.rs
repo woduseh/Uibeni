@@ -79,6 +79,29 @@ pub struct IngestItem {
     pub allow_multi_hop: Option<bool>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CanvasFitMode {
+    Original,
+    Exact,
+    Cover,
+    Stretch,
+}
+
+impl CanvasFitMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Original => "original",
+            Self::Exact => "exact",
+            Self::Cover => "cover",
+            Self::Stretch => "stretch",
+        }
+    }
+}
+
+// Minor aspect-bucket deltas (e.g. NAI 832x1216 13:19 vs Nano Banana 3 832x1248 2:3 = 2.6%)
+// are probed against the anchor to pick cover-crop vs stretch-fit without distorting wide mismatches.
+const SMALL_ASPECT_DELTA_MAX: f64 = 1.08;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IngestResultItem {
     pub slot_id: String,
@@ -89,6 +112,7 @@ pub struct IngestResultItem {
     pub height: u32,
     pub backend: String,
     pub generation_hop: u32,
+    pub canvas_fit: String,
     pub feathered: bool,
     pub alignment_offset: Option<[i32; 2]>,
     pub staged: bool,
@@ -268,6 +292,7 @@ struct ValidatedIngestSpec {
 struct PreparedIngestArtifact {
     full_path: PathBuf,
     record: CandidateRecord,
+    canvas_fit: CanvasFitMode,
     feathered: bool,
     alignment_offset: Option<[i32; 2]>,
     auto_stage: bool,
@@ -348,19 +373,29 @@ pub fn ingest_candidates(
             .map(ToString::to_string)
             .or_else(|| slot.depends_on.first().cloned());
 
-        let base_image_path = if let Some((ref parent, _)) = resolved_parent {
+        let (base_image_path, anchor_hop) = if let Some((ref parent, _)) = resolved_parent {
             let p = rt_dir.join(&parent.file_rel_path);
             if p.is_file() {
-                Some(p)
+                (Some(p), 0)
             } else {
-                None
+                (None, 0)
             }
         } else if let Some(ref anchor_slot) = ref_slot_id {
-            store
-                .resolve_winner_file(anchor_slot)?
-                .map(|(_, path)| path)
+            match store.resolve_winner_file(anchor_slot)? {
+                Some((anchor_cand, path)) => {
+                    let hop = anchor_cand.generation_hop.max(
+                        anchor_cand
+                            .meta
+                            .get("generation_hop")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0) as u32,
+                    );
+                    (Some(path), hop)
+                }
+                None => (None, 0),
+            }
         } else {
-            None
+            (None, 0)
         };
 
         if item.feather_region.is_some() && base_image_path.is_none() {
@@ -382,7 +417,7 @@ pub fn ingest_candidates(
             .to_string();
         let generation_hop = match &resolved_parent {
             Some((_, hop)) => hop + 1,
-            None => 1,
+            None => anchor_hop + 1,
         };
 
         specs.push(ValidatedIngestSpec {
@@ -415,37 +450,68 @@ pub fn ingest_candidates(
                 })?
                 .to_rgba8();
 
-            let (final_rgba, feathered, alignment_offset) = if let Some(ref feather_rect) =
-                spec.feather_region
-            {
-                let base_path = spec.base_image_path.as_ref().expect("checked above");
-                let base_rgba = image::open(base_path)
-                    .map_err(|err| {
-                        UibeniError::Export(format!(
-                            "failed to decode base canvas '{}': {err}",
-                            base_path.display()
-                        ))
-                    })?
-                    .to_rgba8();
-                let fitted = cover_fit_rgba(&edited_rgba, base_rgba.width(), base_rgba.height());
-                let (blended, offset) =
-                    composite_feather_region(&base_rgba, &fitted, feather_rect, spec.feather_ratio);
-                (blended, true, Some([offset.0, offset.1]))
-            } else if spec.match_canvas {
-                if let Some(ref base_path) = spec.base_image_path {
-                    let (base_w, base_h) = image::image_dimensions(base_path).map_err(|err| {
-                        UibeniError::Export(format!(
-                            "failed to inspect base canvas '{}': {err}",
-                            base_path.display()
-                        ))
-                    })?;
-                    (cover_fit_rgba(&edited_rgba, base_w, base_h), false, None)
+            let (final_rgba, canvas_fit, feathered, alignment_offset) =
+                if let Some(ref feather_rect) = spec.feather_region {
+                    let base_path = spec.base_image_path.as_ref().expect("checked above");
+                    let base_rgba = image::open(base_path)
+                        .map_err(|err| {
+                            UibeniError::Export(format!(
+                                "failed to decode base canvas '{}': {err}",
+                                base_path.display()
+                            ))
+                        })?
+                        .to_rgba8();
+                    let (fitted, fit_mode) =
+                        fit_to_base_canvas(&base_rgba, &edited_rgba, Some(feather_rect));
+                    let (blended, offset) = composite_feather_region(
+                        &base_rgba,
+                        &fitted,
+                        feather_rect,
+                        spec.feather_ratio,
+                    );
+                    (blended, fit_mode, true, Some([offset.0, offset.1]))
+                } else if spec.match_canvas {
+                    if let Some(ref base_path) = spec.base_image_path {
+                        let (base_w, base_h) =
+                            image::image_dimensions(base_path).map_err(|err| {
+                                UibeniError::Export(format!(
+                                    "failed to inspect base canvas '{}': {err}",
+                                    base_path.display()
+                                ))
+                            })?;
+                        if edited_rgba.width() == base_w && edited_rgba.height() == base_h {
+                            (edited_rgba, CanvasFitMode::Exact, false, None)
+                        } else if should_probe_stretch_fit(
+                            edited_rgba.width(),
+                            edited_rgba.height(),
+                            base_w,
+                            base_h,
+                        ) {
+                            let base_rgba = image::open(base_path)
+                                .map_err(|err| {
+                                    UibeniError::Export(format!(
+                                        "failed to decode base canvas '{}': {err}",
+                                        base_path.display()
+                                    ))
+                                })?
+                                .to_rgba8();
+                            let (fitted, fit_mode) =
+                                fit_to_base_canvas(&base_rgba, &edited_rgba, None);
+                            (fitted, fit_mode, false, None)
+                        } else {
+                            (
+                                cover_fit_rgba(&edited_rgba, base_w, base_h),
+                                CanvasFitMode::Cover,
+                                false,
+                                None,
+                            )
+                        }
+                    } else {
+                        (edited_rgba, CanvasFitMode::Original, false, None)
+                    }
                 } else {
-                    (edited_rgba, false, None)
-                }
-            } else {
-                (edited_rgba, false, None)
-            };
+                    (edited_rgba, CanvasFitMode::Original, false, None)
+                };
 
             let out_w = final_rgba.width();
             let out_h = final_rgba.height();
@@ -475,6 +541,7 @@ pub fn ingest_candidates(
                 "parent_candidate_id": spec.parent_candidate_id,
                 "generation_hop": spec.generation_hop,
                 "instruction": spec.instruction,
+                "canvas_fit": canvas_fit.as_str(),
                 "feathered": feathered,
                 "feather_region": spec.feather_region,
                 "alignment_offset": alignment_offset,
@@ -487,6 +554,7 @@ pub fn ingest_candidates(
                 "parent_candidate_id": spec.parent_candidate_id,
                 "ref_slot_id": spec.ref_slot_id,
                 "generation_hop": spec.generation_hop,
+                "canvas_fit": canvas_fit.as_str(),
                 "feathered": feathered,
                 "alignment_offset": alignment_offset,
             });
@@ -516,6 +584,7 @@ pub fn ingest_candidates(
             Ok(PreparedIngestArtifact {
                 full_path,
                 record,
+                canvas_fit,
                 feathered,
                 alignment_offset,
                 auto_stage: spec.auto_stage,
@@ -577,6 +646,7 @@ pub fn ingest_candidates(
             height: art.record.height,
             backend: art.record.backend,
             generation_hop: art.record.generation_hop,
+            canvas_fit: art.canvas_fit.as_str().to_string(),
             feathered: art.feathered,
             alignment_offset: art.alignment_offset,
             staged: art.auto_stage,
@@ -596,17 +666,13 @@ pub fn ingest_candidates(
     ))
 }
 
-pub fn cover_fit_rgba(src: &RgbaImage, target_w: u32, target_h: u32) -> RgbaImage {
+fn cover_crop_rgba(src: &RgbaImage, target_w: u32, target_h: u32) -> RgbaImage {
     let sw = src.width();
     let sh = src.height();
-    if sw == target_w && sh == target_h {
-        return src.clone();
-    }
-
     let target_aspect = f64::from(target_w) / f64::from(target_h.max(1));
     let src_aspect = f64::from(sw) / f64::from(sh.max(1));
 
-    let cropped = if (src_aspect - target_aspect).abs() > 1e-4 {
+    if (src_aspect - target_aspect).abs() > 1e-4 {
         if src_aspect > target_aspect {
             let cw = ((f64::from(sh) * target_aspect).round() as u32).clamp(1, sw);
             let cx = (sw - cw) / 2;
@@ -618,9 +684,134 @@ pub fn cover_fit_rgba(src: &RgbaImage, target_w: u32, target_h: u32) -> RgbaImag
         }
     } else {
         src.clone()
+    }
+}
+
+pub fn cover_fit_rgba(src: &RgbaImage, target_w: u32, target_h: u32) -> RgbaImage {
+    if src.width() == target_w && src.height() == target_h {
+        return src.clone();
+    }
+    let cropped = cover_crop_rgba(src, target_w, target_h);
+    resize_rgba_fast(&cropped, target_w, target_h, ResizeQuality::High).unwrap_or(cropped)
+}
+
+fn should_probe_stretch_fit(src_w: u32, src_h: u32, target_w: u32, target_h: u32) -> bool {
+    if src_w == 0 || src_h == 0 || target_w == 0 || target_h == 0 {
+        return false;
+    }
+    let src_aspect = f64::from(src_w) / f64::from(src_h);
+    let target_aspect = f64::from(target_w) / f64::from(target_h);
+    if (src_aspect - target_aspect).abs() <= 1e-4 {
+        return false;
+    }
+    let ratio = (src_aspect / target_aspect).max(target_aspect / src_aspect);
+    ratio <= SMALL_ASPECT_DELTA_MAX
+}
+
+fn composite_pixel_over_white(px: [u8; 4]) -> [u8; 3] {
+    let a = u16::from(px[3]);
+    if a == 255 {
+        [px[0], px[1], px[2]]
+    } else {
+        let inv = 255 - a;
+        [
+            ((u16::from(px[0]) * a + 255 * inv + 127) / 255) as u8,
+            ((u16::from(px[1]) * a + 255 * inv + 127) / 255) as u8,
+            ((u16::from(px[2]) * a + 255 * inv + 127) / 255) as u8,
+        ]
+    }
+}
+
+fn canvas_alignment_l1_error(
+    base: &RgbaImage,
+    cand: &RgbaImage,
+    exclude_region: Option<&CropRect>,
+    compare_alpha: bool,
+) -> u64 {
+    let w = base.width();
+    let h = base.height();
+    let ex = exclude_region.map(|rect| {
+        let x0 = ((rect.x * f64::from(w)).floor() as u32).min(w);
+        let y0 = ((rect.y * f64::from(h)).floor() as u32).min(h);
+        let x1 = (((rect.x + rect.w) * f64::from(w)).ceil() as u32).min(w);
+        let y1 = (((rect.y + rect.h) * f64::from(h)).ceil() as u32).min(h);
+        (x0, y0, x1, y1)
+    });
+
+    let compute = |skip: Option<(u32, u32, u32, u32)>| -> Option<u64> {
+        let mut sum = 0u64;
+        let mut count = 0u64;
+        for y in 0..h {
+            for x in 0..w {
+                if let Some((x0, y0, x1, y1)) = skip {
+                    if x >= x0 && x < x1 && y >= y0 && y < y1 {
+                        continue;
+                    }
+                }
+                let bp = base.get_pixel(x, y).0;
+                let cp = cand.get_pixel(x, y).0;
+                let bc = composite_pixel_over_white(bp);
+                let cc = composite_pixel_over_white(cp);
+                sum += u64::from(bc[0].abs_diff(cc[0]))
+                    + u64::from(bc[1].abs_diff(cc[1]))
+                    + u64::from(bc[2].abs_diff(cc[2]));
+                if compare_alpha {
+                    sum += u64::from(bp[3].abs_diff(cp[3]));
+                }
+                count += 1;
+            }
+        }
+        (sum * 1024).checked_div(count)
     };
 
-    resize_rgba_fast(&cropped, target_w, target_h, ResizeQuality::High).unwrap_or(cropped)
+    compute(ex).or_else(|| compute(None)).unwrap_or(u64::MAX)
+}
+
+pub fn fit_to_base_canvas(
+    base: &RgbaImage,
+    edited: &RgbaImage,
+    exclude_region: Option<&CropRect>,
+) -> (RgbaImage, CanvasFitMode) {
+    let bw = base.width();
+    let bh = base.height();
+    if edited.width() == bw && edited.height() == bh {
+        return (edited.clone(), CanvasFitMode::Exact);
+    }
+    if !should_probe_stretch_fit(edited.width(), edited.height(), bw, bh) {
+        return (cover_fit_rgba(edited, bw, bh), CanvasFitMode::Cover);
+    }
+
+    let scale = ((bw.max(bh) as f32 / 256.0).ceil() as u32).max(1);
+    let dw = (bw / scale).max(1);
+    let dh = (bh / scale).max(1);
+
+    let base_small = if scale > 1 {
+        resize_rgba_fast(base, dw, dh, ResizeQuality::Fast).unwrap_or_else(|_| base.clone())
+    } else {
+        base.clone()
+    };
+    let cropped_edited = cover_crop_rgba(edited, bw, bh);
+    let cover_small = resize_rgba_fast(&cropped_edited, dw, dh, ResizeQuality::Fast)
+        .unwrap_or_else(|_| cropped_edited.clone());
+    let stretch_small =
+        resize_rgba_fast(edited, dw, dh, ResizeQuality::Fast).unwrap_or_else(|_| edited.clone());
+
+    let both_alpha =
+        base_small.pixels().any(|p| p.0[3] < 250) && stretch_small.pixels().any(|p| p.0[3] < 250);
+    let cover_err =
+        canvas_alignment_l1_error(&base_small, &cover_small, exclude_region, both_alpha);
+    let stretch_err =
+        canvas_alignment_l1_error(&base_small, &stretch_small, exclude_region, both_alpha);
+
+    if stretch_err < cover_err {
+        let fitted = resize_rgba_fast(edited, bw, bh, ResizeQuality::High)
+            .unwrap_or_else(|_| edited.clone());
+        (fitted, CanvasFitMode::Stretch)
+    } else {
+        let fitted = resize_rgba_fast(&cropped_edited, bw, bh, ResizeQuality::High)
+            .unwrap_or(cropped_edited);
+        (fitted, CanvasFitMode::Cover)
+    }
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1222,5 +1413,137 @@ mod tests {
             staged.items[0].target_candidate_id.as_deref(),
             Some("cand_first")
         );
+    }
+
+    #[test]
+    fn fit_to_base_canvas_auto_picks_stretch_vs_cover_for_minor_aspect_delta() {
+        // Simulate NAI 832x1216 (13:19) downscaled by 4 -> 208x304 vs NB3 2:3 -> 208x312 (2.6% delta).
+        let (bw, bh) = (208u32, 304u32);
+        let (ew, eh) = (208u32, 312u32);
+        let mut base = RgbaImage::from_pixel(bw, bh, Rgba([0, 0, 0, 0]));
+        for y in 20..(bh - 20) {
+            for x in 24..(bw - 24) {
+                let band = if y % 28 < 14 { 210u8 } else { 55u8 };
+                let col = if x % 32 < 16 { 180u8 } else { 70u8 };
+                base.put_pixel(x, y, Rgba([band, col, ((y * 255) / bh) as u8, 255]));
+            }
+        }
+
+        // Case 1: NB3-style vertical stretch onto 2:3 opaque white canvas + edited face region.
+        let mut base_on_white = RgbaImage::new(bw, bh);
+        for y in 0..bh {
+            for x in 0..bw {
+                let c = composite_pixel_over_white(base.get_pixel(x, y).0);
+                base_on_white.put_pixel(x, y, Rgba([c[0], c[1], c[2], 255]));
+            }
+        }
+        let mut stretched =
+            resize_rgba_fast(&base_on_white, ew, eh, ResizeQuality::High).expect("stretch");
+        for y in 55..95 {
+            for x in 75..133 {
+                stretched.put_pixel(x, y, Rgba([240, 40, 90, 255]));
+            }
+        }
+        let face_rect = CropRect {
+            x: 0.34,
+            y: 0.16,
+            w: 0.32,
+            h: 0.18,
+        };
+        let (fitted_s, mode_s) = fit_to_base_canvas(&base, &stretched, Some(&face_rect));
+        assert_eq!(mode_s, CanvasFitMode::Stretch);
+        assert_eq!(fitted_s.dimensions(), (bw, bh));
+
+        // Case 2: Padded 2:3 canvas (4px top/bottom bars, center matches base 1:1) -> Cover must win.
+        let mut padded = RgbaImage::from_pixel(ew, eh, Rgba([255, 255, 255, 255]));
+        for y in 0..bh {
+            for x in 0..bw {
+                padded.put_pixel(x, y + 4, *base_on_white.get_pixel(x, y));
+            }
+        }
+        let (fitted_c, mode_c) = fit_to_base_canvas(&base, &padded, Some(&face_rect));
+        assert_eq!(mode_c, CanvasFitMode::Cover);
+        assert_eq!(fitted_c.dimensions(), (bw, bh));
+
+        // Case 3: Wide aspect mismatch (>8%) stays Cover to prevent anatomical distortion.
+        let wide = RgbaImage::from_pixel(260, 260, Rgba([120, 120, 120, 255]));
+        let (_, mode_w) = fit_to_base_canvas(&base, &wide, None);
+        assert_eq!(mode_w, CanvasFitMode::Cover);
+    }
+
+    #[test]
+    fn ingest_allows_cross_slot_two_hop_provenance_and_records_stretch_fit() {
+        let dir = tempdir().expect("tempdir");
+        init_workspace_with_options(dir.path(), "two-hop-test", None, InitPreset::Hybrid)
+            .expect("init");
+
+        let (bw, bh) = (104u32, 152u32);
+        let (ew, eh) = (104u32, 156u32);
+        let mut anchor_img = RgbaImage::new(bw, bh);
+        for y in 0..bh {
+            for x in 0..bw {
+                let v = if (x / 10 + y / 10) % 2 == 0 { 45 } else { 205 };
+                anchor_img.put_pixel(x, y, Rgba([v, (y as u8).wrapping_mul(2), 140, 255]));
+            }
+        }
+        let anchor_bytes = make_png_bytes(&anchor_img);
+
+        let mut store = AtelierStore::open(dir.path()).expect("open");
+        let anchor_rel = "candidates/Char_Home_default/cand_anchor01.png";
+        write_atomic(&store.runtime_dir().join(anchor_rel), &anchor_bytes).expect("write anchor");
+        let mut anchor_rec = base_cand(
+            "cand_anchor01",
+            "Char_Home_default",
+            anchor_rel,
+            &anchor_bytes,
+        );
+        anchor_rec.width = bw;
+        anchor_rec.height = bh;
+        store
+            .insert_candidate_standalone(&anchor_rec)
+            .expect("insert anchor");
+        store
+            .lock_pick("Char_Home_default", "cand_anchor01")
+            .expect("lock anchor");
+        drop(store);
+
+        // Hop 1: NB3 outfit variant on Char_School_default derived from Char_Home_default (stretched 2:3).
+        let hop1_src = resize_rgba_fast(&anchor_img, ew, eh, ResizeQuality::High).expect("stretch");
+        let hop1_path = dir.path().join("school_nb3.png");
+        fs::write(&hop1_path, make_png_bytes(&hop1_src)).expect("write hop1");
+
+        let (hop1_rep, _) = ingest_candidates(
+            dir.path(),
+            &[IngestItem {
+                slot_id: "Char_School_default".to_string(),
+                image_path: hop1_path.to_string_lossy().to_string(),
+                ref_slot_id: Some("Char_Home_default".to_string()),
+                auto_stage: Some(true),
+                ..Default::default()
+            }],
+        )
+        .expect("hop-1 outfit ingest");
+        assert_eq!(hop1_rep.items[0].generation_hop, 1);
+        assert_eq!(hop1_rep.items[0].canvas_fit, "stretch");
+        assert_eq!(
+            (hop1_rep.items[0].width, hop1_rep.items[0].height),
+            (bw, bh)
+        );
+
+        // Hop 2: NB3 emotion variant on Char_School_smile depending on @winner(Char_School_default).
+        let hop2_path = dir.path().join("school_smile_nb3.png");
+        fs::write(&hop2_path, make_png_bytes(&hop1_src)).expect("write hop2");
+        let (hop2_rep, _) = ingest_candidates(
+            dir.path(),
+            &[IngestItem {
+                slot_id: "Char_School_smile".to_string(),
+                image_path: hop2_path.to_string_lossy().to_string(),
+                auto_stage: Some(true),
+                ..Default::default()
+            }],
+        )
+        .expect("cross-slot hop-2 emotion ingest must succeed without allow_multi_hop");
+        assert_eq!(hop2_rep.items[0].generation_hop, 2);
+        assert_eq!(hop2_rep.items[0].canvas_fit, "stretch");
     }
 }

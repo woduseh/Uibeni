@@ -89,8 +89,8 @@ reference_images:
 
 const STARTER_NAI_V5_PROFILE: &str = r#"backend: novelai
 model: nai-diffusion-5-full
-width: 832
-height: 1216
+width: 768
+height: 1152
 steps: 28
 scale: 5.2
 sampler: k_euler_ancestral
@@ -119,8 +119,8 @@ characters:
 
 const STARTER_NAI_V5_SPICY_PROFILE: &str = r#"backend: novelai
 model: nai-diffusion-5-full
-width: 832
-height: 1216
+width: 768
+height: 1152
 steps: 28
 scale: 5.3
 sampler: k_euler_ancestral
@@ -149,8 +149,8 @@ characters:
 
 const STARTER_NAI_V5_DUO_PROFILE: &str = r#"backend: novelai
 model: nai-diffusion-5-full
-width: 1216
-height: 832
+width: 1152
+height: 768
 steps: 28
 scale: 5.2
 sampler: k_euler_ancestral
@@ -1406,8 +1406,8 @@ mod tests {
         };
         let resolved_main = resolve_novelai_spec(nai_main, home_default).unwrap();
         assert_eq!(resolved_main.model, "nai-diffusion-5-full");
-        assert_eq!(resolved_main.width, 832);
-        assert_eq!(resolved_main.height, 1216);
+        assert_eq!(resolved_main.width, 768);
+        assert_eq!(resolved_main.height, 1152);
         assert_eq!(resolved_main.steps, 28);
         assert!((resolved_main.scale - 5.2).abs() < 1e-6);
         assert_eq!(resolved_main.jitter_min_ms, 1500);
