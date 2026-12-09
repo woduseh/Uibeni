@@ -36,7 +36,7 @@ NovelAI(V4.5/V5)와 ComfyUI(Anima·Illustrious/ILXL 등)를 연계해 Uimori·Ui
 .\target\release\uibeni.exe lock .\my-atelier --all-staged
 .\target\release\uibeni.exe unlock .\my-atelier Char_Home_default
 
-# 외부/나노바나나 보정 이미지를 정식 후보로 편입 (비율 보존 캔버스 정렬 + 선택적 Region Feather Lock)
+# 외부/나노바나나 보정 이미지를 정식 후보로 편입 (자동 캔버스 정렬 + 선택적 Region Feather Lock)
 .\target\release\uibeni.exe ingest .\my-atelier Char_Home_soft .\edited.png --feather 0.25,0.10,0.50,0.34
 
 # MCP 도구를 CLI/스크립트에서 직접 호출 (--args - 로 stdin JSON 전달 가능)

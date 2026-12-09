@@ -21,7 +21,7 @@ Uibeni는 평문 에셋 공방(uibeni.yaml, profiles/, workflows/, refs/)으로 
 
 - 평문 레시피 편집: uibeni.yaml, profiles/*.yaml, workflows/*.json은 일반 파일 도구로 직접 읽고 수정합니다(프리셋·@visible_outfit·-tag 소거·자유 slots: 문법은 uibeni_plan(action=\"list_presets\") 참고).
 - 기계적 안전망: 유료 Anlas 차단(max_anlas=0), 배치 상한(64), 중복 과금 방지(uncertain 격리), 사용자 잠금(locked)은 코어가 강제하므로 잠기지 않은 슬롯의 생성·가승인(staged)·크롭·리롤·리파인·외부 보정 편입(ingest)은 자유롭게 진행하세요.
-- 권장 흐름: uibeni_env → uibeni_plan → uibeni_batch → uibeni_review(다중 슬롯은 메가 시트와 decide 1회 일괄 판정 권장) → uibeni_export. 각 도구의 액션·파라미터 상세는 tools/list 스키마를 따릅니다.";
+- 권장 흐름: uibeni_env → uibeni_plan → uibeni_batch → uibeni_review(다중 슬롯은 메가 시트와 decide 1회 일괄 판정 권장) → uibeni_export. NovelAI V5 2:3 앵커(768×1152, 0 Anlas) 확정 후 외부/Nano Banana 편집 파생은 prepare_edit → ingest로 편입하며, 각 도구의 액션·파라미터 상세는 tools/list 스키마를 따릅니다.";
 
 pub fn run_stdio_server() -> io::Result<()> {
     let stdin = io::stdin();
@@ -479,7 +479,7 @@ pub fn tool_definitions() -> Value {
                     },
                     "match_anchor_canvas": {
                         "type": "boolean",
-                        "description": "ingest 전용: 기준 앵커·부모 해상도에 맞춰 비율 보존 리사이즈 여부 (기본 true)"
+                        "description": "ingest 전용: 기준 앵커·부모 해상도에 맞춰 자동 정렬(동일 비율 리사이즈, 8% 이내 미세 비율 차는 앵커와 비교해 cover/stretch 중 오차가 작은 쪽 선택; 기본 true)"
                     },
                     "feather_region": crop_rect_schema(Some("ingest 전용: 부분 합성 정규화 영역(0..1). 지정 시 해당 영역만 자연스럽게 교체하고 외부 픽셀은 원본 그대로 유지")),
                     "feather_ratio": {
@@ -505,7 +505,7 @@ pub fn tool_definitions() -> Value {
                                 "ref_slot_id": { "type": "string", "description": "캔버스 크기·부분 합성 기준 앵커 슬롯 ID 오버라이드" },
                                 "instruction": { "type": "string", "description": "편집 의도 메모" },
                                 "backend": { "type": "string", "description": "후보 출처 라벨 (기본 nanobanana)" },
-                                "match_anchor_canvas": { "type": "boolean", "description": "기준 앵커·부모 해상도에 맞춰 비율 보존 리사이즈 여부 (기본 true)" },
+                                "match_anchor_canvas": { "type": "boolean", "description": "기준 앵커·부모 해상도에 맞춰 자동 정렬(8% 이내 미세 비율 차는 앵커와 비교해 cover/stretch 자동 선택; 기본 true)" },
                                 "feather_region": crop_rect_schema(Some("부분 합성 정규화 영역(0..1)")),
                                 "feather_ratio": { "type": "number", "description": "경계 블렌딩 폭 비율 (기본 0.12, 범위 0.02..0.45)" },
                                 "auto_stage": { "type": "boolean", "description": "편입 직후 가승인(staged) 적용 여부 (기본 false)" },
