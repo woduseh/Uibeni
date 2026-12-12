@@ -4,13 +4,13 @@ use crate::{
     config::RuntimeConfig,
     error::{Result, UibeniError},
     manifest::{SelectionState, SlotRole},
-    planner::{PreflightIssue, SlotPlanSummary},
+    planner::{selected_slot_indices, PreflightIssue, SlotPlanSummary},
     profile::{
-        apply_resolved_json_bindings, collect_profile_static_image_refs, estimate_slot_anlas,
-        extract_comfy_workflow_preflight_checks, lint_comfyui_spec, lint_novelai_spec,
-        novelai_effective_model, novelai_is_medium_effort, resolve_comfyui_spec_with_workflow,
-        resolve_novelai_spec, resolve_slot_profile_path, PromptLintWarning, RenderProfile,
-        ResolvedComfyValue, ResolvedNovelAiCharacter, ResolvedNovelAiImg2Img, ResolvedNovelAiRef,
+        apply_resolved_json_bindings, compile_slot, extract_comfy_workflow_preflight_checks,
+        finish_selected_graph, lint_comfyui_spec, lint_novelai_spec, novelai_effective_model,
+        novelai_is_medium_effort, resolve_slot_profile_path, ImageBindingRef, NativeSpec,
+        PromptLintWarning, RenderProfile, ResolvedComfyValue, ResolvedNovelAiCharacter,
+        ResolvedNovelAiImg2Img, ResolvedNovelAiRef,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -185,14 +185,7 @@ pub fn handle_plan_cached(
         })
         .collect();
 
-    if let Some(ref filter) = req.slot_filter {
-        let needle = filter.trim().to_ascii_lowercase();
-        if !needle.is_empty() {
-            plan.slots
-                .retain(|s| s.id.to_ascii_lowercase().contains(&needle));
-        }
-    }
-
+    let selected = selected_slot_indices(&plan.slots, None, req.slot_filter.as_deref())?;
     let mut staged_slots = 0usize;
     let mut locked_slots = 0usize;
     let mut incomplete_slots = 0usize;
@@ -202,7 +195,6 @@ pub fn handle_plan_cached(
     let mut checked_static_refs: BTreeSet<String> = BTreeSet::new();
     let mut missing_profiles: BTreeSet<String> = BTreeSet::new();
     let mut invalid_profiles: BTreeSet<String> = BTreeSet::new();
-    let mut invalid_workflows: BTreeSet<String> = BTreeSet::new();
     let mut bound_comfy_checks: BoundComfyCheckMap = BTreeMap::new();
     let mut needed_classes: BTreeSet<String> = BTreeSet::new();
 
@@ -228,7 +220,8 @@ pub fn handle_plan_cached(
         }
     }
 
-    for slot in &mut plan.slots {
+    for &idx in &selected {
+        let slot = &mut plan.slots[idx];
         if let Some(sel) = selections.get(&slot.id) {
             slot.selection = sel.state.clone();
         }
@@ -239,137 +232,133 @@ pub fn handle_plan_cached(
             SelectionState::Locked { .. } => locked_slots += 1,
         }
 
-        if let Ok(profile_path) = resolve_slot_profile_path(&manifest, slot, req.profile.as_deref())
+        let profile_path = match resolve_slot_profile_path(&manifest, slot, req.profile.as_deref())
         {
-            slot.profile = Some(profile_path.clone());
-            let loaded = if ws.join(&profile_path).is_file() {
-                match entry.get_or_load_profile(ws, &profile_path) {
-                    Ok(profile) => Some(profile),
-                    Err(err) if req.preflight => {
-                        if invalid_profiles.insert(profile_path.clone()) {
-                            preflight_issues.push(PreflightIssue {
-                                severity: "error".to_string(),
-                                code: "PROFILE_INVALID".to_string(),
-                                target: profile_path.clone(),
-                                message: err.to_string(),
-                            });
-                        }
-                        None
-                    }
-                    Err(err) => return Err(err),
-                }
-            } else {
-                if req.preflight && missing_profiles.insert(profile_path.clone()) {
+            Ok(path) => path,
+            Err(err) if req.preflight => {
+                preflight_issues.push(PreflightIssue {
+                    severity: "error".to_string(),
+                    code: "PROFILE_MISSING".to_string(),
+                    target: slot.id.clone(),
+                    message: err.to_string(),
+                });
+                continue;
+            }
+            Err(_) if slot.profile.is_none() && req.profile.is_none() => continue,
+            Err(err) => return Err(err),
+        };
+        slot.profile = Some(profile_path.clone());
+        if !ws.join(&profile_path).is_file() {
+            if req.preflight && missing_profiles.insert(profile_path.clone()) {
+                preflight_issues.push(PreflightIssue {
+                    severity: "error".to_string(),
+                    code: "PROFILE_MISSING".to_string(),
+                    target: profile_path.clone(),
+                    message: format!("profile file '{}' not found", profile_path),
+                });
+            }
+            continue;
+        }
+        let profile = match entry.get_or_load_profile(ws, &profile_path) {
+            Ok(profile) => profile,
+            Err(err) if req.preflight => {
+                if invalid_profiles.insert(profile_path.clone()) {
                     preflight_issues.push(PreflightIssue {
                         severity: "error".to_string(),
-                        code: "PROFILE_MISSING".to_string(),
-                        target: profile_path.clone(),
-                        message: format!("profile file '{}' not found", profile_path),
+                        code: "PROFILE_INVALID".to_string(),
+                        target: profile_path,
+                        message: err.to_string(),
                     });
                 }
-                None
-            };
-            if let Some(ref profile) = loaded {
-                let anlas = match estimate_slot_anlas(profile, slot) {
-                    Ok(v) => v,
-                    Err(err) if req.preflight => {
-                        preflight_issues.push(PreflightIssue {
-                            severity: "error".to_string(),
-                            code: "PROFILE_EVAL_FAILED".to_string(),
-                            target: format!("{} ({})", slot.id, profile_path),
-                            message: err.to_string(),
-                        });
-                        0
-                    }
-                    Err(err) => return Err(err),
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        let spec = match compile_slot(ws, entry, &profile, slot) {
+            Ok(spec) => spec,
+            Err(err) if req.preflight => {
+                let code = match (&profile, &err) {
+                    (_, UibeniError::Workflow(_)) => "COMFYUI_WORKFLOW_INVALID",
+                    (RenderProfile::Comfyui(_), _) => "COMFYUI_BINDING_INVALID",
+                    _ => "NOVELAI_SPEC_INVALID",
                 };
-                slot.estimated_anlas = anlas;
-                if matches!(slot.selection, SelectionState::Empty) {
-                    estimated_anlas_total = estimated_anlas_total.saturating_add(anlas);
+                preflight_issues.push(PreflightIssue {
+                    severity: "error".to_string(),
+                    code: code.to_string(),
+                    target: format!("{} ({profile_path})", slot.id),
+                    message: err.to_string(),
+                });
+                continue;
+            }
+            Err(err) => return Err(err),
+        };
+        if matches!(slot.selection, SelectionState::Empty) {
+            estimated_anlas_total = estimated_anlas_total.saturating_add(slot.estimated_anlas);
+        }
+        if !req.preflight {
+            continue;
+        }
+        for source in spec.image_sources() {
+            if let ImageBindingRef::ImageFile(rel) = source {
+                if checked_static_refs.insert(rel.clone()) && !ws.join(rel).is_file() {
+                    preflight_issues.push(PreflightIssue {
+                        severity: "error".to_string(),
+                        code: "REF_IMAGE_MISSING".to_string(),
+                        target: rel.clone(),
+                        message: format!(
+                            "static @image('{rel}') referenced by slot '{}' not found",
+                            slot.id
+                        ),
+                    });
                 }
-                if req.preflight {
-                    for rel_img in collect_profile_static_image_refs(profile, slot) {
-                        if checked_static_refs.insert(rel_img.clone())
-                            && !ws.join(&rel_img).is_file()
-                        {
-                            preflight_issues.push(PreflightIssue {
-                                severity: "error".to_string(),
-                                code: "REF_IMAGE_MISSING".to_string(),
-                                target: rel_img.clone(),
-                                message: format!(
-                                    "static @image('{rel_img}') referenced by slot '{}' not found",
-                                    slot.id
-                                ),
-                            });
-                        }
-                    }
-                    match profile {
-                        RenderProfile::Novelai(nai) => match resolve_novelai_spec(nai, slot) {
-                            Ok(spec) => lint_warnings.extend(lint_novelai_spec(&slot.id, &spec)),
-                            Err(err) => {
-                                preflight_issues.push(PreflightIssue {
-                                    severity: "error".to_string(),
-                                    code: "NOVELAI_SPEC_INVALID".to_string(),
-                                    target: format!("{} ({})", slot.id, profile_path),
-                                    message: err.to_string(),
-                                });
-                            }
-                        },
-                        RenderProfile::Comfyui(comfy) => {
-                            match entry.get_or_load_comfy_workflow(ws, &comfy.workflow) {
-                                Ok(workflow) => {
-                                    let effective_wf = match resolve_comfyui_spec_with_workflow(
-                                        comfy,
-                                        slot,
-                                        workflow.clone(),
-                                    ) {
-                                        Ok(spec) => {
-                                            lint_warnings
-                                                .extend(lint_comfyui_spec(&slot.id, &spec));
-                                            apply_resolved_json_bindings(
-                                                &spec.workflow_template,
-                                                &spec.bindings,
-                                            )
-                                        }
-                                        Err(err) => {
-                                            preflight_issues.push(PreflightIssue {
-                                                severity: "error".to_string(),
-                                                code: "COMFYUI_BINDING_INVALID".to_string(),
-                                                target: format!("{} ({})", slot.id, profile_path),
-                                                message: err.to_string(),
-                                            });
-                                            workflow
-                                        }
-                                    };
-                                    for check in
-                                        extract_comfy_workflow_preflight_checks(&effective_wf)
-                                    {
-                                        needed_classes.insert(check.class_type.clone());
-                                        let slot_entry = bound_comfy_checks
-                                            .entry((comfy.workflow.clone(), check.node_id))
-                                            .or_insert_with(|| (check.class_type, BTreeSet::new()));
-                                        for pair in check.combo_inputs {
-                                            slot_entry.1.insert(pair);
-                                        }
-                                    }
-                                }
-                                Err(err) => {
-                                    if invalid_workflows.insert(comfy.workflow.clone()) {
-                                        preflight_issues.push(PreflightIssue {
-                                            severity: "error".to_string(),
-                                            code: "COMFYUI_WORKFLOW_INVALID".to_string(),
-                                            target: comfy.workflow.clone(),
-                                            message: err.to_string(),
-                                        });
-                                    }
-                                }
-                            }
-                        }
-                    }
+            }
+        }
+        match spec {
+            NativeSpec::Novelai(spec) => lint_warnings.extend(lint_novelai_spec(&slot.id, &spec)),
+            NativeSpec::Comfyui(spec) => {
+                lint_warnings.extend(lint_comfyui_spec(&slot.id, &spec));
+                let effective_wf =
+                    apply_resolved_json_bindings(&spec.workflow_template, &spec.bindings);
+                for check in extract_comfy_workflow_preflight_checks(&effective_wf) {
+                    needed_classes.insert(check.class_type.clone());
+                    bound_comfy_checks
+                        .entry((spec.workflow_rel_path.clone(), check.node_id))
+                        .or_insert_with(|| (check.class_type, BTreeSet::new()))
+                        .1
+                        .extend(check.combo_inputs);
                 }
             }
         }
     }
+
+    if let Err(err) = finish_selected_graph(ws, &manifest, &mut plan.slots, entry, &selected) {
+        if !req.preflight {
+            return Err(err);
+        }
+        let (code, target) = match &err {
+            UibeniError::UnknownDependency { slot, .. } => ("UNKNOWN_DEPENDENCY", slot.clone()),
+            UibeniError::DependencyCycle(nodes) => ("DEPENDENCY_CYCLE", nodes.clone()),
+            _ => ("DEPENDENCY_INVALID", manifest.name.clone()),
+        };
+        preflight_issues.push(PreflightIssue {
+            severity: "error".to_string(),
+            code: code.to_string(),
+            target,
+            message: err.to_string(),
+        });
+    }
+    if selected.len() < plan.slots.len() {
+        let needle = req
+            .slot_filter
+            .as_deref()
+            .unwrap_or_default()
+            .trim()
+            .to_ascii_lowercase();
+        plan.slots
+            .retain(|slot| slot.id.to_ascii_lowercase().contains(&needle));
+    }
+    plan.slots
+        .sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.id.cmp(&b.id)));
 
     if req.preflight && !bound_comfy_checks.is_empty() {
         let loaded_rt = if let Some(rt) = runtime_override {
@@ -469,63 +458,28 @@ pub fn handle_explain_plan_cached(
     let entry = cache.entry_mut(ws);
     let (manifest_ref, plan_ref) = entry.get_or_load_manifest_and_plan(ws)?;
     let manifest = manifest_ref.clone();
-    let plan = plan_ref.clone();
-
-    let selected_slots: Vec<_> = if let Some(ref requested) = req.slot_ids {
-        if requested.is_empty() {
-            return Err(UibeniError::Manifest(
-                "slot_ids must not be empty when specified".to_string(),
-            ));
-        }
-        let mut out = Vec::with_capacity(requested.len());
-        let mut seen = BTreeSet::new();
-        for id in requested {
-            if !seen.insert(id.as_str()) {
-                continue;
-            }
-            let slot = plan.slots.iter().find(|s| &s.id == id).ok_or_else(|| {
-                UibeniError::NotFound(format!("slot '{id}' not found in manifest"))
-            })?;
-            out.push(slot.clone());
-        }
-        out
-    } else {
-        let needle = req
-            .slot_filter
-            .as_deref()
-            .map(|s| s.trim().to_ascii_lowercase())
-            .filter(|s| !s.is_empty());
-        plan.slots
-            .iter()
-            .filter(|slot| {
-                needle
-                    .as_deref()
-                    .map(|n| slot.id.to_ascii_lowercase().contains(n))
-                    .unwrap_or(true)
-            })
-            .cloned()
-            .collect()
-    };
-
-    let mut explained = Vec::with_capacity(selected_slots.len());
+    let mut plan = plan_ref.clone();
+    let selected = selected_slot_indices(
+        &plan.slots,
+        req.slot_ids.as_deref(),
+        req.slot_filter.as_deref(),
+    )?;
+    let mut explained = Vec::with_capacity(selected.len());
     let mut estimated_anlas_total = 0u32;
     let mut lint_warning_count = 0usize;
 
-    for slot in selected_slots {
+    for &idx in &selected {
+        let slot = &mut plan.slots[idx];
         let mut profile_path_opt = slot.profile.clone();
-        let mut estimated_anlas = 0u32;
         let mut compiled = None;
         let mut lint_warnings = Vec::new();
 
-        if let Ok(profile_path) =
-            resolve_slot_profile_path(&manifest, &slot, req.profile.as_deref())
-        {
+        if slot.profile.is_some() || req.profile.is_some() {
+            let profile_path = resolve_slot_profile_path(&manifest, slot, req.profile.as_deref())?;
             profile_path_opt = Some(profile_path.clone());
             let profile = entry.get_or_load_profile(ws, &profile_path)?;
-            match &profile {
-                RenderProfile::Novelai(nai) => {
-                    let spec = resolve_novelai_spec(nai, &slot)?;
-                    estimated_anlas = spec.estimated_anlas;
+            match compile_slot(ws, entry, &profile, slot)? {
+                NativeSpec::Novelai(spec) => {
                     if req.lint_tags {
                         lint_warnings = lint_novelai_spec(&slot.id, &spec);
                     }
@@ -559,9 +513,7 @@ pub fn handle_explain_plan_cached(
                         img2img: spec.img2img,
                     });
                 }
-                RenderProfile::Comfyui(comfy) => {
-                    let workflow = entry.get_or_load_comfy_workflow(ws, &comfy.workflow)?;
-                    let spec = resolve_comfyui_spec_with_workflow(comfy, &slot, workflow)?;
+                NativeSpec::Comfyui(spec) => {
                     if req.lint_tags {
                         lint_warnings = lint_comfyui_spec(&slot.id, &spec);
                     }
@@ -593,23 +545,29 @@ pub fn handle_explain_plan_cached(
             }
         }
 
-        estimated_anlas_total = estimated_anlas_total.saturating_add(estimated_anlas);
+        estimated_anlas_total = estimated_anlas_total.saturating_add(slot.estimated_anlas);
         lint_warning_count += lint_warnings.len();
 
         explained.push(ExplainedSlotSpec {
-            slot_id: slot.id,
+            slot_id: slot.id.clone(),
             role: slot.role,
             profile: profile_path_opt,
-            output_rel_path: slot.output_rel_path,
-            depends_on: slot.depends_on,
+            output_rel_path: slot.output_rel_path.clone(),
+            depends_on: slot.depends_on.clone(),
             depth: slot.depth,
             is_anchor: slot.is_anchor,
             seed: slot.seed,
-            estimated_anlas,
-            vars: slot.vars,
+            estimated_anlas: slot.estimated_anlas,
+            vars: slot.vars.clone(),
             compiled,
             lint_warnings,
         });
+    }
+
+    finish_selected_graph(ws, &manifest, &mut plan.slots, entry, &selected)?;
+    for (explanation, idx) in explained.iter_mut().zip(selected) {
+        explanation.depth = plan.slots[idx].depth;
+        explanation.is_anchor = plan.slots[idx].is_anchor;
     }
 
     Ok(ExplainPlanReport {

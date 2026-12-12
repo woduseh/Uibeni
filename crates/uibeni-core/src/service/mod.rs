@@ -1,4 +1,6 @@
 pub mod batch;
+pub(crate) mod changes;
+pub use changes::PublishState;
 pub mod commands;
 pub mod plan;
 pub mod review;
@@ -7,8 +9,9 @@ pub mod studio;
 pub use batch::{handle_batch, BatchRequest};
 pub use commands::{
     dispatch_batch_command, dispatch_danbooru_command, dispatch_env_command, dispatch_plan_command,
-    dispatch_review_command, BatchCommand, DanbooruCommand, DanbooruRequest, EnvCommand,
-    EnvRequest, ExportRequest, PlanCommand, ReviewCommand,
+    dispatch_review_command, BatchAction, BatchCommand, DanbooruAction, DanbooruCommand,
+    DanbooruRequest, EnvAction, EnvCommand, EnvRequest, ExportRequest, PlanCommand, ReviewAction,
+    ReviewCommand,
 };
 pub use plan::{
     handle_explain_plan, handle_explain_plan_cached, handle_plan, handle_plan_cached,
@@ -111,8 +114,8 @@ pub fn handle_env(req: &EnvRequest, runtime: &RuntimeConfig) -> Result<Value> {
         _ => runtime.comfyui_url.clone(),
     };
 
-    match req.action.as_str() {
-        "status" => {
+    match req.action {
+        EnvAction::Status => {
             let target = req
                 .target
                 .as_deref()
@@ -168,15 +171,12 @@ pub fn handle_env(req: &EnvRequest, runtime: &RuntimeConfig) -> Result<Value> {
                 "comfyui": comfy_json,
             }))
         }
-        "inspect_comfyui" => {
+        EnvAction::InspectComfyui => {
             let comfy_client =
                 ComfyUiClient::new(comfy_url, runtime.comfyui_auth_header.clone(), 30_000);
             let report = comfy_client.inspect_environment(req.node_classes.as_deref())?;
             Ok(serde_json::to_value(report)?)
         }
-        other => Err(UibeniError::Manifest(format!(
-            "unsupported uibeni_env action '{other}' (expected 'status' or 'inspect_comfyui')"
-        ))),
     }
 }
 
@@ -195,8 +195,8 @@ pub fn handle_export(req: &ExportRequest) -> Result<ExportReport> {
 }
 
 pub fn handle_danbooru(req: &DanbooruRequest) -> Result<Value> {
-    match req.action.as_str() {
-        "search" => {
+    match req.action {
+        DanbooruAction::Search => {
             let query = req.query.as_deref().unwrap_or("");
             let limit = req.limit.unwrap_or(20);
             let hits = search_tags(query, req.category.as_deref(), limit);
@@ -206,7 +206,7 @@ pub fn handle_danbooru(req: &DanbooruRequest) -> Result<Value> {
                 "tags": hits,
             }))
         }
-        "validate" => {
+        DanbooruAction::Validate => {
             let tags = req.tags.as_deref().unwrap_or(&[]);
             let results = validate_tags(tags);
             Ok(json!({
@@ -214,9 +214,6 @@ pub fn handle_danbooru(req: &DanbooruRequest) -> Result<Value> {
                 "results": results,
             }))
         }
-        other => Err(UibeniError::Manifest(format!(
-            "unsupported danbooru_tag action '{other}' (expected 'search' or 'validate')"
-        ))),
     }
 }
 
@@ -248,7 +245,7 @@ mod tests {
         let before = handle_review(
             &ReviewRequest {
                 workspace_dir: ws_str.clone(),
-                action: "summary".into(),
+                action: ReviewAction::Summary,
                 ..Default::default()
             },
             &runtime,
@@ -292,7 +289,7 @@ mod tests {
         handle_review(
             &ReviewRequest {
                 workspace_dir: ws_str.clone(),
-                action: "stage_pick".into(),
+                action: ReviewAction::StagePick,
                 slot_id: Some("Char_Home_Default".into()),
                 candidate_id: Some("cand_win".into()),
                 ..Default::default()
@@ -305,7 +302,7 @@ mod tests {
         let staged_summary = handle_review(
             &ReviewRequest {
                 workspace_dir: ws_str.clone(),
-                action: "summary".into(),
+                action: ReviewAction::Summary,
                 ..Default::default()
             },
             &runtime,
@@ -332,7 +329,7 @@ mod tests {
         let locked_single = handle_review(
             &ReviewRequest {
                 workspace_dir: ws_str,
-                action: "summary".into(),
+                action: ReviewAction::Summary,
                 slot_id: Some("Char_Home_Default".into()),
                 ..Default::default()
             },
@@ -395,7 +392,7 @@ mod tests {
 
         let nai_only = handle_env(
             &EnvRequest {
-                action: "status".into(),
+                action: EnvAction::Status,
                 target: Some("novelai".into()),
                 comfyui_url: None,
                 node_classes: None,
@@ -410,7 +407,7 @@ mod tests {
 
         let comfy_only = handle_env(
             &EnvRequest {
-                action: "status".into(),
+                action: EnvAction::Status,
                 target: Some("comfyui".into()),
                 comfyui_url: None,
                 node_classes: None,
@@ -425,7 +422,7 @@ mod tests {
 
         let bad_target = handle_env(
             &EnvRequest {
-                action: "status".into(),
+                action: EnvAction::Status,
                 target: Some("unknown".into()),
                 comfyui_url: None,
                 node_classes: None,
@@ -493,7 +490,7 @@ rules:
         let res_manifest = handle_batch(
             &BatchRequest {
                 workspace_dir: ws_str.clone(),
-                action: "enqueue".into(),
+                action: BatchAction::Enqueue,
                 slot_ids: Some(vec!["Bench_S1".into(), "Bench_S2".into()]),
                 samples_per_slot: Some(2),
                 ..Default::default()
@@ -519,7 +516,7 @@ rules:
         let res_override = handle_batch(
             &BatchRequest {
                 workspace_dir: ws_str.clone(),
-                action: "enqueue".into(),
+                action: BatchAction::Enqueue,
                 slot_ids: Some(vec![
                     "Bench_S1".into(),
                     "Bench_S2".into(),
@@ -547,7 +544,7 @@ rules:
         let reroll_res = handle_review(
             &ReviewRequest {
                 workspace_dir: ws_str.clone(),
-                action: "reroll".into(),
+                action: ReviewAction::Reroll,
                 slot_id: Some("Bench_S2".into()),
                 samples_per_slot: Some(2),
                 slot_seeds: Some(BTreeMap::from([("Bench_S2".into(), 7770)])),
@@ -568,7 +565,7 @@ rules:
         let decide_res = handle_review(
             &ReviewRequest {
                 workspace_dir: ws_str.clone(),
-                action: "decide".into(),
+                action: ReviewAction::Decide,
                 reroll_slots: Some(vec!["Bench_S1".into(), "Bench_S2".into()]),
                 slot_seeds: Some(BTreeMap::from([("Bench_S1".into(), 8888)])),
                 ..Default::default()
@@ -615,7 +612,7 @@ rules:
         let refine_res = handle_batch(
             &BatchRequest {
                 workspace_dir: ws_str,
-                action: "refine".into(),
+                action: BatchAction::Refine,
                 slot_ids: Some(vec!["Bench_S1".into(), "Bench_S2".into()]),
                 slot_seeds: Some(BTreeMap::from([("Bench_S1".into(), 3333)])),
                 ..Default::default()
@@ -678,6 +675,7 @@ rules:
         store
             .enqueue_batch(&[
                 NewJobInput {
+                    input_hash: None,
                     id: "job_fail_1".into(),
                     batch_id: "b1".into(),
                     slot_id: "Char_Home_Default".into(),
@@ -694,6 +692,7 @@ rules:
                     auto_stage: false,
                 },
                 NewJobInput {
+                    input_hash: None,
                     id: "job_uncertain_2".into(),
                     batch_id: "b1".into(),
                     slot_id: "Char_Home_Default".into(),
@@ -724,7 +723,7 @@ rules:
         let summary = handle_review(
             &ReviewRequest {
                 workspace_dir: ws_str,
-                action: "summary".into(),
+                action: ReviewAction::Summary,
                 slot_id: Some("Char_Home_Default".into()),
                 ..Default::default()
             },
@@ -856,7 +855,7 @@ rules:
         let res = handle_review(
             &ReviewRequest {
                 workspace_dir: ws_str,
-                action: "lookbook".into(),
+                action: ReviewAction::Lookbook,
                 slot_ids: Some(vec!["Char_Home_Default".into(), "Char_Home_Smile".into()]),
                 title: Some("Style Lab v1".into()),
                 output_path: Some(lookbook_out.to_string_lossy().to_string()),
@@ -940,7 +939,7 @@ rules:
         let ens = handle_review(
             &ReviewRequest {
                 workspace_dir: ws_str.clone(),
-                action: "stage_preview".into(),
+                action: ReviewAction::StagePreview,
                 bg_path: Some(bg_path.to_string_lossy().to_string()),
                 sprite_paths: Some(vec![
                     sp_red.to_string_lossy().to_string(),
@@ -977,7 +976,7 @@ rules:
         let grid = handle_review(
             &ReviewRequest {
                 workspace_dir: ws_str.clone(),
-                action: "stage_preview".into(),
+                action: ReviewAction::StagePreview,
                 bg_path: Some(bg_path.to_string_lossy().to_string()),
                 sprite_paths: Some(vec![
                     sp_red.to_string_lossy().to_string(),
@@ -1049,7 +1048,7 @@ rules:
         let from_slot = handle_review(
             &ReviewRequest {
                 workspace_dir: ws_str,
-                action: "stage_preview".into(),
+                action: ReviewAction::StagePreview,
                 bg_path: Some("bg.png".into()),
                 slot_ids: Some(vec!["Hero_Stand".into()]),
                 ..Default::default()
@@ -1323,7 +1322,7 @@ slots:
         let rev_out = handle_review(
             &ReviewRequest {
                 workspace_dir: ws_str.clone(),
-                action: "unreject".into(),
+                action: ReviewAction::Unreject,
                 slot_id: Some("Char_Home_Default".into()),
                 candidate_id: Some("X1".into()),
                 ..Default::default()
@@ -1370,7 +1369,7 @@ slots:
         let err = handle_batch(
             &BatchRequest {
                 workspace_dir: ws_str.clone(),
-                action: "enqueue".into(),
+                action: BatchAction::Enqueue,
                 slot_ids: Some(vec!["Char_Home_Default".into()]),
                 samples_per_slot: Some(2),
                 auto_stage: Some(true),
@@ -1385,7 +1384,7 @@ slots:
         let ok = handle_batch(
             &BatchRequest {
                 workspace_dir: ws_str,
-                action: "enqueue".into(),
+                action: BatchAction::Enqueue,
                 slot_ids: Some(vec!["Char_Home_Default".into()]),
                 samples_per_slot: Some(1),
                 auto_stage: Some(true),

@@ -1,0 +1,19 @@
+rules:
+  - name: main-emotions
+    role: inline
+    id_template: "Char_{{outfit.id}}_{{emotion.id}}"
+    matrix:
+      outfit: all
+      emotion: all
+    vars:
+      outfit_tags: "{{outfit.tags}}"
+      outfit_natural: "{{outfit.natural}}"
+      emotion_tags: "{{emotion.tags}}"
+      emotion_natural: "{{emotion.natural}}"
+      anchor: "@winner(Char_{{outfit.id}}_default)"
+
+  - name: main-icon
+    role: icon
+    id_template: "Char_Main_Icon"
+    vars:
+      emotion_tags: "gentle smile, upper body portrait"

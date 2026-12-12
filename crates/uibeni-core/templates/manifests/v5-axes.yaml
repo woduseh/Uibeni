@@ -1,0 +1,32 @@
+characters:
+  - id: heroine
+    name: "히로인"
+    gender: girl
+    appearance: "long dark hair, amber eyes"
+    outfits_axis: outfit
+    active_outfit: Home
+    reference_image_id: Char_Home_Default
+
+axes:
+  outfit:
+    - id: Home
+      fields:
+        label: "실내복"
+        outer: "soft loungewear cardigan"
+        top: "white camisole"
+        bottom: "pleated lounge shorts"
+        legs: "bare legs"
+        feet: "indoor slippers"
+        scene: "Warm sunlit apartment living room, soft afternoon light filtering through sheer curtains, cozy indoor atmosphere."
+    - id: School
+      fields:
+        label: "교복"
+        outer: "tailored navy blazer"
+        top: "crisp white blouse, ribbon tie"
+        bottom: "pleated check skirt"
+        legs: "black kneehighs"
+        feet: "brown loafers"
+        scene: "Bright school hallway by tall windows, crisp morning sunlight, gentle depth of field."
+  emotion:
+    presets: [core6]
+    exclude: [Sad, Surprised]

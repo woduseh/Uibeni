@@ -66,14 +66,9 @@ export function BatchLaunchPopover({
     [allSlots, kind],
   );
 
-  const defaultScope: BatchLaunchScope =
-    selectedEligible.length > 0
-      ? 'selected'
-      : hasActiveFilter && filteredEligible.length > 0
-        ? 'filtered'
-        : 'all';
-
-  const [scope, setScope] = useState<BatchLaunchScope>(defaultScope);
+  const [scope, setScope] = useState<BatchLaunchScope>(
+    selectedSlotIds.size > 0 ? 'selected' : hasActiveFilter ? 'filtered' : 'all',
+  );
   const [samplesPerSlot, setSamplesPerSlot] = useState<number>(1);
 
   useEffect(() => {
@@ -100,18 +95,13 @@ export function BatchLaunchPopover({
     };
   }, [onClose]);
 
-  const effectiveScope: BatchLaunchScope =
-    scope === 'selected' && selectedEligible.length === 0
-      ? defaultScope
-      : scope === 'filtered' && !hasActiveFilter
-        ? defaultScope
-        : scope;
-
   const targetSlots =
-    effectiveScope === 'selected'
+    scope === 'selected'
       ? selectedEligible
-      : effectiveScope === 'filtered'
-        ? filteredEligible
+      : scope === 'filtered'
+        ? hasActiveFilter
+          ? filteredEligible
+          : []
         : allEligible;
 
   const totalImages = targetSlots.length * samplesPerSlot;
@@ -143,33 +133,33 @@ export function BatchLaunchPopover({
       <div className="batch-popover-section">
         <span className="batch-popover-label">대상 범위</span>
         <div className="segmented-control" role="tablist" aria-label="배치 대상 범위">
-          {selectedEligible.length > 0 ? (
+          {selectedSlotIds.size > 0 || scope === 'selected' ? (
             <button
               type="button"
               role="tab"
-              aria-selected={effectiveScope === 'selected'}
-              className={effectiveScope === 'selected' ? 'seg-item active' : 'seg-item'}
+              aria-selected={scope === 'selected'}
+              className={scope === 'selected' ? 'seg-item active' : 'seg-item'}
               onClick={() => setScope('selected')}
             >
               선택됨 ({selectedEligible.length})
             </button>
           ) : null}
-          {hasActiveFilter ? (
+          {hasActiveFilter || scope === 'filtered' ? (
             <button
               type="button"
               role="tab"
-              aria-selected={effectiveScope === 'filtered'}
-              className={effectiveScope === 'filtered' ? 'seg-item active' : 'seg-item'}
+              aria-selected={scope === 'filtered'}
+              className={scope === 'filtered' ? 'seg-item active' : 'seg-item'}
               onClick={() => setScope('filtered')}
             >
-              현재 필터 ({filteredEligible.length})
+              현재 필터 ({hasActiveFilter ? filteredEligible.length : 0})
             </button>
           ) : null}
           <button
             type="button"
             role="tab"
-            aria-selected={effectiveScope === 'all'}
-            className={effectiveScope === 'all' ? 'seg-item active' : 'seg-item'}
+            aria-selected={scope === 'all'}
+            className={scope === 'all' ? 'seg-item active' : 'seg-item'}
             onClick={() => setScope('all')}
           >
             전체 {kind === 'enqueue' ? '미선정' : '가승인'} ({allEligible.length})
@@ -206,6 +196,13 @@ export function BatchLaunchPopover({
           <span className="tone-muted">상한 {maxAnlas} Anlas</span>
         )}
       </div>
+
+      {targetSlots.length === 0 ? (
+        <div className="batch-popover-warn">
+          <AlertTriangle size={14} />
+          <span>현재 범위에 {kind === 'refine' ? '리파인' : '생성'}할 수 있는 슬롯이 없어요.</span>
+        </div>
+      ) : null}
 
       {overBatchWarning ? (
         <div className="batch-popover-warn">

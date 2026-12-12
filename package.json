@@ -6,6 +6,7 @@
   "scripts": {
     "dev:web": "vite --host 127.0.0.1 --port 5176",
     "build:web": "tsc --noEmit && vite build",
+    "test:suite": "node scripts/test-suite.mjs",
     "test:web": "vitest run",
     "check": "biome check web && tsc --noEmit",
     "format": "biome check --write web",

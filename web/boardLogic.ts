@@ -1,4 +1,5 @@
 import type {
+  ReviewScope,
   SlotFilterKind,
   StudioCandidateView,
   StudioSlotView,
@@ -8,6 +9,50 @@ import type {
 
 export function slotSelectionCandidateId(slot: StudioSlotView): string | null {
   return slot.selection.state === 'empty' ? null : slot.selection.candidate_id;
+}
+
+interface CandidateLink {
+  slotId: string;
+  candidate: StudioCandidateView;
+}
+
+export function indexCandidateLinks(slots: StudioSlotView[]) {
+  const byId = new Map<string, CandidateLink>();
+  const children = new Map<string, CandidateLink[]>();
+  for (const slot of slots) {
+    for (const candidate of slot.candidates) {
+      if (candidate.rejected) continue;
+      const link = { slotId: slot.id, candidate };
+      byId.set(candidate.id, link);
+      const parent = candidate.parent_candidate_id;
+      if (parent) {
+        const list = children.get(parent) ?? [];
+        list.push(link);
+        children.set(parent, list);
+      }
+    }
+  }
+  return { byId, children };
+}
+
+export function candidateHistory(
+  links: ReturnType<typeof indexCandidateLinks>,
+  current: StudioCandidateView,
+) {
+  const seen = new Set([current.id]);
+  const ancestors: CandidateLink[] = [];
+  let parent = current.parent_candidate_id;
+  while (parent && !seen.has(parent)) {
+    const link = links.byId.get(parent);
+    if (!link) break;
+    ancestors.push(link);
+    seen.add(parent);
+    parent = link.candidate.parent_candidate_id;
+  }
+  const children = (links.children.get(current.id) ?? []).filter(
+    (link) => !seen.has(link.candidate.id),
+  );
+  return { ancestors, children, incomplete: Boolean(parent) };
 }
 
 export function normalizeWorkspacePath(raw: string): string {
@@ -143,19 +188,36 @@ export function recalcSnapshot(snap: StudioSnapshot): StudioSnapshot {
   };
 }
 
+export function lacksAnchorRecord(slot: StudioSlotView): boolean {
+  return (
+    slot.depends_on.length > 0 && slot.selection.state !== 'empty' && slot.anchor_changed == null
+  );
+}
+
 export function filterSlots(
   slots: StudioSlotView[],
   filter: SlotFilterKind,
   anchorsOnly: boolean,
   query: string,
+  scope: ReviewScope = 'all',
 ): StudioSlotView[] {
   const needle = query.trim().toLowerCase();
+  const anchor = scope.startsWith('anchor:') ? scope.slice('anchor:'.length) : null;
   return slots.filter((slot) => {
     if (anchorsOnly && !slot.is_anchor) return false;
     if (filter === 'empty' && slot.selection.state !== 'empty') return false;
     if (filter === 'staged' && slot.selection.state !== 'staged') return false;
     if (filter === 'locked' && slot.selection.state !== 'locked') return false;
     if (filter === 'uncertain' && !slot.has_uncertain_job) return false;
+    if (anchor !== null) {
+      if (!slot.depends_on.includes(anchor)) return false;
+    } else if (scope === 'anchor_changed') {
+      if (!slot.anchor_changed) return false;
+    } else if (scope === 'anchor_unknown') {
+      if (!lacksAnchorRecord(slot)) return false;
+    } else if (scope !== 'all' && (slot.publish_state ?? 'unknown') !== scope) {
+      return false;
+    }
     if (needle) {
       const match =
         slot.id.toLowerCase().includes(needle) ||

@@ -5,13 +5,11 @@ use crate::{
     imgops::{fit_dimensions, resize_rgb_fast, resize_rgba_fast, ResizeQuality},
     manifest::{
         load_manifest, sanitize_workspace_rel_path, AxisItem, ExportFormat, OutfitManifestSpec,
-        SelectionState, SlotRole, StudioManifest,
+        SlotRole, StudioManifest, MAX_ILLUSTRATION_PROFILES,
     },
-    paths::{clean_display_path, path_to_clean_string},
+    paths::path_to_clean_string,
     planner::{resolve_slot_plan, ResolvedSlot},
-    store::{
-        now_epoch_ms, runtime_dir, AtelierStore, CandidateRecord, CropRect, ExportLedgerEntry,
-    },
+    store::{runtime_dir, AtelierStore, CropRect, ExportLedgerEntry},
     write_atomic,
 };
 use image::{DynamicImage, GenericImageView, ImageFormat};
@@ -206,59 +204,88 @@ pub struct ExportReport {
     pub orphaned_outputs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub pruned_orphans: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub items: Vec<ExportedAssetItem>,
     pub catalog: SlotCatalog,
 }
 
-struct ExportJobSpec {
-    slot: ResolvedSlot,
-    norm_output: String,
-    sel_label: &'static str,
-    cand: CandidateRecord,
-    crop: Option<CropRect>,
-    src_path: PathBuf,
-    dest_path: PathBuf,
-    dest_existed_before: bool,
-    input_hash: String,
-    effective_format: ExportFormat,
-    effective_max_dimension: Option<u32>,
-    ledger_hit: Option<ExportLedgerEntry>,
-    existed_in_ledger: bool,
-}
+mod plan;
+mod publish;
 
-struct ProcessedExportRow {
-    item: ExportedAssetItem,
-    inline_asset: Option<CatalogInlineAsset>,
-    icon: Option<String>,
-    ledger_entry: Option<ExportLedgerEntry>,
-    provenance: LockedSlotProvenance,
-}
+use plan::{plan_export, Destination};
+use publish::{file_hash, publish, read_optional, FileChange};
 
-fn compute_export_input_hash(
+pub(crate) fn compute_export_input_hash(
     cand_sha256: &str,
     crop: Option<&CropRect>,
     max_dimension: Option<u32>,
     output_rel_path: &str,
     default_format: &ExportFormat,
 ) -> Result<String> {
-    let payload = serde_json::json!({
+    let mut payload = serde_json::json!({
         "sha256": cand_sha256,
         "crop": crop,
         "max_dimension": max_dimension,
         "output_rel_path": output_rel_path,
         "format": default_format,
     });
+    payload.sort_all_objects();
     Ok(sha256_hex(&serde_json::to_vec(&payload)?))
 }
 
-fn normalize_target_ledger_key(target_bot_dir: &Path) -> String {
-    let cleaned = clean_display_path(target_bot_dir).replace('\\', "/");
-    let trimmed = cleaned.trim_end_matches('/');
+pub(crate) fn output_ledger_key(output: &str) -> String {
+    let normalized = output.replace('\\', "/");
     if cfg!(windows) {
-        trimmed.to_ascii_lowercase()
+        normalized.to_lowercase()
     } else {
-        trimmed.to_string()
+        normalized
     }
+}
+
+pub(crate) fn index_ledger(
+    raw_ledger: &BTreeMap<String, ExportLedgerEntry>,
+) -> BTreeMap<String, ExportLedgerEntry> {
+    let mut ledger = BTreeMap::<String, ExportLedgerEntry>::new();
+    for entry in raw_ledger.values() {
+        let path = output_ledger_key(&entry.output_rel_path);
+        if ledger
+            .get(&path)
+            .is_none_or(|e| e.updated_at <= entry.updated_at)
+        {
+            ledger.insert(path, entry.clone());
+        }
+    }
+    ledger
+}
+
+pub(crate) fn normalize_target_ledger_key(target_bot_dir: &Path) -> String {
+    // A new target must have the same key before and after its directory is created.
+    let absolute =
+        std::path::absolute(target_bot_dir).unwrap_or_else(|_| target_bot_dir.to_owned());
+    let resolved = absolute
+        .ancestors()
+        .find_map(|part| {
+            let ancestor = fs::canonicalize(part).ok()?;
+            Some(ancestor.join(absolute.strip_prefix(part).ok()?))
+        })
+        .unwrap_or(absolute);
+    let clean = path_to_clean_string(&resolved).replace('\\', "/");
+    let key = clean.trim_end_matches('/');
+    if cfg!(windows) {
+        key.to_ascii_lowercase()
+    } else {
+        key.into()
+    }
+}
+
+#[derive(Default)]
+struct Changes {
+    files: Vec<FileChange>,
+    upserts: Vec<ExportLedgerEntry>,
+    obsolete: Vec<String>,
+    profile_digest: Option<String>,
+    warnings: Vec<String>,
 }
 
 pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result<ExportReport> {
@@ -267,364 +294,132 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
         UibeniError::Export("uibeni.yaml has no 'target' section configured".to_string())
     })?;
     let target_bot_dir = resolve_target_dir(workspace_dir, &target.uifumi_bot_dir);
-    let target_ledger_key = normalize_target_ledger_key(&target_bot_dir);
+    let key = normalize_target_ledger_key(&target_bot_dir);
     let plan = resolve_slot_plan(&manifest)?;
-
-    let mut store_opt = if options.dry_run {
+    let mut store = if options.dry_run {
         AtelierStore::open_read_only(workspace_dir)?
     } else {
         Some(AtelierStore::open(workspace_dir)?)
     };
-    let selections = match store_opt.as_ref() {
-        Some(store) => store.list_selections()?,
-        None => BTreeMap::new(),
-    };
-    let ledger = match store_opt.as_ref() {
-        Some(store) => store.load_export_ledger(&target_ledger_key)?,
-        None => BTreeMap::new(),
-    };
-    let slot_filter: Option<BTreeSet<&str>> = options
-        .slot_ids
+    let pending = plan_export(&plan.slots, store.as_ref(), options)?;
+    let raw_ledger = store
         .as_ref()
-        .map(|ids| ids.iter().map(String::as_str).collect());
-
-    let mut missing_slots = Vec::new();
-    let mut skipped_empty_count = 0usize;
-    let mut skipped_staged_count = 0usize;
-    let mut planned_outputs: BTreeSet<String> = BTreeSet::new();
-    let mut pending_slots: Vec<(
-        &ResolvedSlot,
-        String,
-        &'static str,
-        String,
-        Option<CropRect>,
-    )> = Vec::new();
-    let mut needed_cand_ids: Vec<String> = Vec::new();
-
-    for slot in &plan.slots {
-        let norm_output = validate_export_output_path(&slot.output_rel_path)?;
-        planned_outputs.insert(norm_output.clone());
-
-        if let Some(ref filter) = slot_filter {
-            if !filter.contains(slot.id.as_str()) {
-                continue;
-            }
-        }
-
-        let sel_rec = selections.get(&slot.id);
-        let (sel_label, candidate_id, crop) = match sel_rec.map(|s| &s.state) {
-            Some(SelectionState::Locked { candidate_id }) => (
-                "locked",
-                candidate_id.clone(),
-                sel_rec.and_then(|s| s.crop.clone()),
-            ),
-            Some(SelectionState::Staged { candidate_id }) if options.include_staged => (
-                "staged",
-                candidate_id.clone(),
-                sel_rec.and_then(|s| s.crop.clone()),
-            ),
-            Some(SelectionState::Staged { .. }) => {
-                skipped_staged_count += 1;
-                missing_slots.push(slot.id.clone());
-                continue;
-            }
-            _ => {
-                skipped_empty_count += 1;
-                missing_slots.push(slot.id.clone());
-                continue;
-            }
-        };
-
-        needed_cand_ids.push(candidate_id.clone());
-        pending_slots.push((slot, norm_output, sel_label, candidate_id, crop));
-    }
-
-    let mut candidates_map = match store_opt.as_ref() {
-        Some(store) => store.get_candidates_by_ids(&needed_cand_ids)?,
-        None => BTreeMap::new(),
+        .map(|s| s.load_export_ledger(&key))
+        .transpose()?
+        .unwrap_or_default();
+    let ledger = index_ledger(&raw_ledger);
+    let dest = Destination {
+        target,
+        dir: &target_bot_dir,
+        key: &key,
+        ledger: &ledger,
+        runtime: &runtime_dir(workspace_dir),
+        options,
     };
-    let rt_dir = store_opt
-        .as_ref()
-        .map(AtelierStore::runtime_dir)
-        .unwrap_or_else(|| runtime_dir(workspace_dir));
-    let mut jobs: Vec<ExportJobSpec> = Vec::with_capacity(pending_slots.len());
-
-    for (slot, norm_output, sel_label, candidate_id, crop) in pending_slots {
-        let cand = candidates_map.remove(&candidate_id).ok_or_else(|| {
-            UibeniError::NotFound(format!(
-                "selected candidate '{candidate_id}' for slot '{}' not found",
-                slot.id
-            ))
-        })?;
-        let src_path = rt_dir.join(&cand.file_rel_path);
-        let dest_path =
-            target_bot_dir.join(norm_output.replace('/', std::path::MAIN_SEPARATOR_STR));
-        let dest_existed_before = dest_path.is_file();
-        let effective_format = slot
-            .export_format
-            .clone()
-            .unwrap_or_else(|| target.format.clone());
-        let effective_max_dimension = slot.max_dimension.or(target.max_dimension);
-        let input_hash = compute_export_input_hash(
-            &cand.sha256,
-            crop.as_ref(),
-            effective_max_dimension,
-            &norm_output,
-            &effective_format,
-        )?;
-        let prev_entry = ledger.get(&norm_output);
-        let ledger_hit = if !options.force && dest_existed_before {
-            prev_entry.filter(|e| e.input_hash == input_hash).cloned()
-        } else {
-            None
-        };
-
-        jobs.push(ExportJobSpec {
-            slot: slot.clone(),
-            norm_output,
-            sel_label,
-            cand,
-            crop,
-            src_path,
-            dest_path,
-            dest_existed_before,
-            input_hash,
-            effective_format,
-            effective_max_dimension,
-            existed_in_ledger: prev_entry.is_some(),
-            ledger_hit,
-        });
-    }
-
-    let dry_run = options.dry_run;
-    let now = now_epoch_ms();
-
-    let processed: Vec<Result<ProcessedExportRow>> = jobs
+    let prepared = pending
+        .jobs
         .into_par_iter()
-        .map(|spec| {
-            let asset_stem = Path::new(&spec.norm_output)
-                .file_stem()
-                .and_then(|s| s.to_str())
-                .unwrap_or(&spec.slot.id)
-                .to_string();
+        .map(|job| dest.prepare(job))
+        .collect::<Result<Vec<_>>>()?;
 
-            let (out_w, out_h, out_bytes_len, fmt_label, status, ledger_entry) =
-                if let Some(hit) = spec.ledger_hit {
-                    (
-                        hit.width,
-                        hit.height,
-                        hit.bytes,
-                        hit.format,
-                        "unchanged".to_string(),
-                        None,
-                    )
-                } else {
-                    let raw_bytes = fs::read(&spec.src_path).map_err(|err| {
-                        UibeniError::Export(format!(
-                            "failed to read candidate '{}': {err}",
-                            spec.src_path.display()
-                        ))
-                    })?;
-                    let (encoded_bytes, out_w, out_h, fmt_label) = process_and_encode_image(
-                        &raw_bytes,
-                        spec.crop.as_ref(),
-                        spec.effective_max_dimension,
-                        &spec.norm_output,
-                        &spec.effective_format,
-                    )?;
-                    if !dry_run {
-                        write_atomic(&spec.dest_path, &encoded_bytes)?;
-                    }
-                    let status = if spec.existed_in_ledger || spec.dest_existed_before {
-                        "updated"
-                    } else {
-                        "added"
-                    }
-                    .to_string();
-                    let entry = ExportLedgerEntry {
-                        target_bot_dir: target_ledger_key.clone(),
-                        output_rel_path: spec.norm_output.clone(),
-                        slot_id: spec.slot.id.clone(),
-                        candidate_id: spec.cand.id.clone(),
-                        input_hash: spec.input_hash,
-                        format: fmt_label.clone(),
-                        width: out_w,
-                        height: out_h,
-                        bytes: encoded_bytes.len(),
-                        updated_at: now,
-                    };
-                    (
-                        out_w,
-                        out_h,
-                        encoded_bytes.len(),
-                        fmt_label,
-                        status,
-                        Some(entry),
-                    )
-                };
-
-            let inline_asset = if spec.slot.role == SlotRole::Inline {
-                Some(CatalogInlineAsset {
-                    slot_id: spec.slot.id.clone(),
-                    asset_stem: asset_stem.clone(),
-                    output_rel_path: spec.norm_output.clone(),
-                    img_tag: format!("<img src=\"{asset_stem}\">"),
-                    when_to_use: spec.slot.when_to_use.clone(),
-                    axis_values: spec.slot.axis_values.clone(),
-                    vars: spec.slot.vars.clone(),
-                })
-            } else {
-                None
-            };
-            let icon = if spec.slot.role == SlotRole::Icon {
-                Some(spec.norm_output.clone())
-            } else {
-                None
-            };
-
-            let provenance = LockedSlotProvenance {
-                selection_state: spec.sel_label.to_string(),
-                candidate_id: spec.cand.id.clone(),
-                output_rel_path: spec.norm_output.clone(),
-                sha256: spec.cand.sha256,
-                backend: spec.cand.backend,
-                profile_path: spec.cand.profile_path,
-                seed: spec.cand.seed,
-                width: out_w,
-                height: out_h,
-                stage: spec.cand.stage,
-                generation_hop: spec.cand.generation_hop,
-                parent_candidate_id: spec.cand.parent_candidate_id,
-                crop: spec.crop,
-                recipe: spec.cand.recipe,
-            };
-
-            let item = ExportedAssetItem {
-                slot_id: spec.slot.id,
-                role: spec.slot.role,
-                selection_state: spec.sel_label.to_string(),
-                candidate_id: spec.cand.id,
-                output_rel_path: spec.norm_output,
-                asset_stem,
-                format: fmt_label,
-                width: out_w,
-                height: out_h,
-                bytes: out_bytes_len,
-                status,
-            };
-
-            Ok(ProcessedExportRow {
-                item,
-                inline_asset,
-                icon,
-                ledger_entry,
-                provenance,
-            })
-        })
-        .collect();
-
-    let mut items = Vec::with_capacity(processed.len());
+    let mut changes = Changes::default();
+    let mut items = Vec::with_capacity(prepared.len());
     let mut inline_assets = Vec::new();
     let mut icon_asset = None;
-    let mut ledger_updates = Vec::new();
-    let mut exported_provenances: BTreeMap<String, LockedSlotProvenance> = BTreeMap::new();
-    let mut unchanged_count = 0usize;
-
-    for res in processed {
-        let row = res?;
-        if row.item.status == "unchanged" {
-            unchanged_count += 1;
+    let mut exported_provenances = BTreeMap::new();
+    let mut published_paths = BTreeMap::new();
+    for asset in prepared {
+        if let Some(change) = asset.change {
+            changes.files.push(change);
         }
-        if let Some(inline) = row.inline_asset {
+        if let Some(inline) = asset.inline {
             inline_assets.push(inline);
         }
-        if let Some(icon) = row.icon {
-            icon_asset = Some(icon);
+        if asset.item.role == SlotRole::Icon {
+            icon_asset = Some(asset.item.output_rel_path.clone());
         }
-        if let Some(entry) = row.ledger_entry {
-            ledger_updates.push(entry);
+        let path = asset.item.output_rel_path.clone();
+        published_paths.insert(output_ledger_key(&path), path.clone());
+        let previous = raw_ledger.get(&path);
+        if !previous.is_some_and(|prev| {
+            prev.input_hash == asset.ledger.input_hash
+                && prev.output_sha256 == asset.ledger.output_sha256
+                && prev.candidate_id == asset.ledger.candidate_id
+                && prev.slot_id == asset.ledger.slot_id
+        }) {
+            changes.upserts.push(asset.ledger);
         }
-        exported_provenances.insert(row.item.slot_id.clone(), row.provenance);
-        items.push(row.item);
+        exported_provenances.insert(asset.item.slot_id.clone(), asset.provenance);
+        items.push(asset.item);
     }
 
-    if !options.dry_run && !ledger_updates.is_empty() {
-        if let Some(store) = store_opt.as_mut() {
-            store.upsert_export_ledger_entries(&ledger_updates)?;
+    for path in raw_ledger.keys() {
+        if published_paths
+            .get(&output_ledger_key(path))
+            .is_some_and(|new| new != path)
+        {
+            changes.obsolete.push(path.clone());
         }
     }
-
-    let mut orphaned_outputs = Vec::new();
-    let mut pruned_orphans = Vec::new();
-    if options.slot_ids.is_none() {
-        for tracked_path in ledger.keys() {
-            if !planned_outputs.contains(tracked_path) {
-                orphaned_outputs.push(tracked_path.clone());
-            }
-        }
-        if options.prune_orphans && !options.dry_run && !orphaned_outputs.is_empty() {
-            for rel in &orphaned_outputs {
-                if validate_export_output_path(rel).is_ok() {
-                    let full = target_bot_dir.join(rel.replace('/', std::path::MAIN_SEPARATOR_STR));
-                    if full.is_file() {
-                        let _ = fs::remove_file(&full);
-                    }
-                    pruned_orphans.push(rel.clone());
-                }
-            }
-            if let Some(store) = store_opt.as_mut() {
-                store.delete_export_ledger_paths(&target_ledger_key, &pruned_orphans)?;
-            }
-        }
-    }
-
-    let axes_summary = build_axes_summary(&manifest.axes, &inline_assets);
+    let (orphaned_outputs, pruned_orphans) = changes.plan_orphans(&dest, &pending.outputs)?;
     let illustration_profiles = compile_uimori_appearance_profiles(&manifest);
-    let illustration_profiles_path =
-        (!illustration_profiles.is_empty()).then(|| "illustration-profiles.json".to_string());
-    if !options.dry_run && !illustration_profiles.is_empty() {
-        let mut profiles_json = serde_json::to_string_pretty(&illustration_profiles)?;
-        profiles_json.push('\n');
-        write_atomic(
-            &target_bot_dir.join("illustration-profiles.json"),
-            profiles_json.as_bytes(),
-        )?;
-    }
-    let uifumi_lorebook_block = build_uifumi_lorebook_block(&inline_assets, &axes_summary);
-
-    let planned_slot_ids: BTreeSet<&str> = plan.slots.iter().map(|s| s.id.as_str()).collect();
-    let pruned_set: BTreeSet<&str> = pruned_orphans.iter().map(String::as_str).collect();
-    let lockfile_path = if !options.dry_run && options.write_lockfile {
-        write_atelier_lockfile(
+    let profile_owner = store
+        .as_ref()
+        .map(|s| s.export_profile_sha256(&key))
+        .transpose()?
+        .flatten();
+    let illustration_profiles_path = changes.plan_profiles(
+        &target_bot_dir,
+        &illustration_profiles,
+        profile_owner.as_deref(),
+        options.slot_ids.is_some(),
+        items.is_empty(),
+    )?;
+    let lockfile_path = if options.write_lockfile {
+        changes.plan_lockfile(
             workspace_dir,
             &target_bot_dir,
             &manifest.name,
-            &planned_slot_ids,
-            &pruned_set,
+            &plan.slots,
             exported_provenances,
+            options,
         )?
     } else {
         None
     };
+    if !options.dry_run {
+        let store = store.as_mut().expect("non-dry runs have an open store");
+        publish(changes.files, || {
+            store.apply_export_ledger_changes(
+                &key,
+                &changes.upserts,
+                &changes.obsolete,
+                changes.profile_digest.as_deref(),
+            )
+        })?;
+    }
 
+    let axes_summary = build_axes_summary(&manifest.axes, &inline_assets);
+    let uifumi_lorebook_block = build_uifumi_lorebook_block(&inline_assets, &axes_summary);
     Ok(ExportReport {
         dry_run: options.dry_run,
         include_staged: options.include_staged,
         target_bot_dir: path_to_clean_string(&target_bot_dir),
         exported_count: items.len(),
-        unchanged_count,
-        skipped_empty_count,
-        skipped_staged_count,
+        unchanged_count: items.iter().filter(|i| i.status == "unchanged").count(),
+        skipped_empty_count: pending.missing_slots.len() - pending.skipped_staged,
+        skipped_staged_count: pending.skipped_staged,
         illustration_profiles_path,
         lockfile_path,
         orphaned_outputs,
         pruned_orphans,
+        warnings: changes.warnings,
         items,
         catalog: SlotCatalog {
             workspace_name: manifest.name,
             inline_assets,
             icon_asset,
-            missing_slots,
+            missing_slots: pending.missing_slots,
             axes_summary,
             illustration_profiles,
             uifumi_lorebook_block,
@@ -632,60 +427,162 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
     })
 }
 
-fn write_atelier_lockfile(
-    workspace_dir: &Path,
-    target_bot_dir: &Path,
-    workspace_name: &str,
-    planned_slot_ids: &BTreeSet<&str>,
-    pruned_orphans: &BTreeSet<&str>,
-    exported_provenances: BTreeMap<String, LockedSlotProvenance>,
-) -> Result<Option<String>> {
-    let lock_path = workspace_dir.join(LOCKFILE_FILENAME);
-    let existing_bytes = fs::read(&lock_path).ok();
-
-    let mut merged_slots: BTreeMap<String, LockedSlotProvenance> = existing_bytes
-        .as_deref()
-        .and_then(|bytes| std::str::from_utf8(bytes).ok())
-        .and_then(|raw| from_yaml_str::<AtelierLockfile>(raw).ok())
-        .map(|lf| {
-            lf.slots
-                .into_iter()
-                .filter(|(slot_id, prov)| {
-                    planned_slot_ids.contains(slot_id.as_str())
-                        && !pruned_orphans.contains(prov.output_rel_path.as_str())
-                        && target_bot_dir
-                            .join(
-                                prov.output_rel_path
-                                    .replace('/', std::path::MAIN_SEPARATOR_STR),
-                            )
-                            .is_file()
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    for (slot_id, prov) in exported_provenances {
-        merged_slots.insert(slot_id, prov);
+impl Changes {
+    fn plan_orphans(
+        &mut self,
+        dest: &Destination<'_>,
+        planned: &BTreeSet<String>,
+    ) -> Result<(Vec<String>, Vec<String>)> {
+        let options = dest.options;
+        let mut orphans = Vec::new();
+        let mut pruned = Vec::new();
+        if options.slot_ids.is_some() {
+            return Ok((orphans, pruned));
+        }
+        for (key, entry) in dest.ledger {
+            if planned.contains(key) {
+                continue;
+            }
+            let rel = validate_export_output_path(&entry.output_rel_path)?;
+            orphans.push(rel.clone());
+            if !options.prune_orphans {
+                continue;
+            }
+            let path = dest.dir.join(&rel);
+            if let Some(hash) = file_hash(&path)? {
+                if entry.output_sha256.as_ref() != Some(&hash) {
+                    self.warnings.push(format!(
+                        "원래 배포한 파일인지 확인할 수 없어 ‘{rel}’을 유지했어요."
+                    ));
+                    continue;
+                }
+                self.files.push(FileChange {
+                    path,
+                    expected_hash: Some(hash),
+                    contents: None,
+                });
+            }
+            if !options.dry_run {
+                self.obsolete.push(entry.output_rel_path.clone());
+                pruned.push(rel);
+            }
+        }
+        Ok((orphans, pruned))
     }
 
-    if merged_slots.is_empty() && existing_bytes.is_none() {
-        return Ok(None);
+    fn plan_profiles(
+        &mut self,
+        dir: &Path,
+        profiles: &[UimoriAppearanceProfile],
+        previous: Option<&str>,
+        partial: bool,
+        empty: bool,
+    ) -> Result<Option<String>> {
+        if profiles.is_empty() || partial {
+            return Ok(None);
+        }
+        let name = "illustration-profiles.json";
+        if dir.join("cast.yaml").try_exists()? {
+            self.warnings
+                .push(format!("cast.yaml에서 관리하는 {name}은 그대로 두었어요."));
+            return Ok(None);
+        }
+        let path = dir.join(name);
+        let current = file_hash(&path)?;
+        if empty && current.is_some() {
+            return Ok(None);
+        }
+        if profiles.len() > MAX_ILLUSTRATION_PROFILES {
+            return Err(UibeniError::Export(format!(
+                "{name} supports up to {MAX_ILLUSTRATION_PROFILES} profiles, got {}",
+                profiles.len()
+            )));
+        }
+        let mut contents = serde_json::to_vec_pretty(profiles)?;
+        contents.push(b'\n');
+        let hash = sha256_hex(&contents);
+        if current.as_ref() != Some(&hash) {
+            if current.is_some() && current.as_deref() != previous {
+                self.warnings.push(format!(
+                    "기존 {name}이 외부에서 수정됐거나 작성 주체가 불분명해 그대로 두었어요."
+                ));
+                return Ok(None);
+            }
+            self.files.push(FileChange {
+                path,
+                expected_hash: current,
+                contents: Some(contents),
+            });
+        }
+        if previous != Some(&hash) {
+            self.profile_digest = Some(hash);
+        }
+        Ok(Some(name.into()))
     }
 
-    let lockfile = AtelierLockfile {
-        version: 1,
-        workspace_name: workspace_name.to_string(),
-        slots: merged_slots,
-    };
-    let mut rendered = serde_saphyr::to_string(&lockfile).map_err(|err| {
-        UibeniError::Export(format!("failed to serialize {LOCKFILE_FILENAME}: {err}"))
-    })?;
-    if !rendered.ends_with('\n') {
-        rendered.push('\n');
+    fn plan_lockfile(
+        &mut self,
+        workspace_dir: &Path,
+        target_bot_dir: &Path,
+        workspace_name: &str,
+        slots: &[ResolvedSlot],
+        exported: BTreeMap<String, LockedSlotProvenance>,
+        options: &ExportOptions,
+    ) -> Result<Option<String>> {
+        let path = workspace_dir.join(LOCKFILE_FILENAME);
+        let existing = read_optional(&path)?;
+        let mut lock = if let Some(bytes) = &existing {
+            let text = std::str::from_utf8(bytes)
+                .map_err(|e| UibeniError::Export(format!("{LOCKFILE_FILENAME}: {e}")))?;
+            let lock: AtelierLockfile = from_yaml_str(text)
+                .map_err(|e| UibeniError::Export(format!("{LOCKFILE_FILENAME}: {e}")))?;
+            if lock.version != 1 {
+                return Err(UibeniError::Export(format!(
+                    "unsupported {LOCKFILE_FILENAME} version {}",
+                    lock.version
+                )));
+            }
+            lock
+        } else {
+            AtelierLockfile {
+                version: 1,
+                workspace_name: workspace_name.into(),
+                slots: BTreeMap::new(),
+            }
+        };
+        if options.dry_run || (exported.is_empty() && self.obsolete.is_empty()) {
+            return Ok(None);
+        }
+        if options.slot_ids.is_none() {
+            let planned: BTreeSet<_> = slots.iter().map(|s| s.id.as_str()).collect();
+            let removed: BTreeSet<_> = self.obsolete.iter().map(|p| output_ledger_key(p)).collect();
+            lock.slots.retain(|id, prov| {
+                planned.contains(id.as_str())
+                    && !removed.contains(&output_ledger_key(&prov.output_rel_path))
+                    && target_bot_dir.join(&prov.output_rel_path).is_file()
+            });
+        }
+        lock.workspace_name = workspace_name.into();
+        lock.slots.extend(exported);
+        if lock.slots.is_empty() && existing.is_none() {
+            return Ok(None);
+        }
+        let mut rendered = serde_saphyr::to_string(&lock).map_err(|err| {
+            UibeniError::Export(format!("failed to serialize {LOCKFILE_FILENAME}: {err}"))
+        })?;
+        if !rendered.ends_with('\n') {
+            rendered.push('\n');
+        }
+        let display = path_to_clean_string(&path);
+        if existing.as_deref() != Some(rendered.as_bytes()) {
+            self.files.push(FileChange {
+                path,
+                expected_hash: existing.as_deref().map(sha256_hex),
+                contents: Some(rendered.into_bytes()),
+            });
+        }
+        Ok(Some(display))
     }
-    if existing_bytes.as_deref() != Some(rendered.as_bytes()) {
-        write_atomic(&lock_path, rendered.as_bytes())?;
-    }
-    Ok(Some(path_to_clean_string(&lock_path)))
 }
 
 fn non_empty_trimmed(val: Option<&str>, max_chars: usize) -> Option<String> {
@@ -844,7 +741,7 @@ pub fn compile_uimori_appearance_profiles(
                     .collect()
             })
             .unwrap_or_default();
-        for item in char_axis.iter().take(32) {
+        for item in char_axis {
             let Some(appearance) =
                 non_empty_trimmed(item.fields.get("appearance").map(String::as_str), 2000)
             else {
@@ -945,7 +842,7 @@ fn build_uifumi_lorebook_block(
     lines.join("\n")
 }
 
-fn resolve_target_dir(workspace_dir: &Path, raw: &str) -> PathBuf {
+pub(crate) fn resolve_target_dir(workspace_dir: &Path, raw: &str) -> PathBuf {
     let p = PathBuf::from(raw.trim());
     if p.is_absolute() {
         p
@@ -954,7 +851,7 @@ fn resolve_target_dir(workspace_dir: &Path, raw: &str) -> PathBuf {
     }
 }
 
-fn validate_export_output_path(output_rel_path: &str) -> Result<String> {
+pub(crate) fn validate_export_output_path(output_rel_path: &str) -> Result<String> {
     let norm = sanitize_workspace_rel_path(output_rel_path)?;
     if !norm.starts_with("assets/") && !norm.starts_with("refs/") {
         return Err(UibeniError::Export(format!(
@@ -1808,7 +1705,6 @@ rules:
         assert!(bot_a.join("assets/other/image/Slot_A.webp").is_file());
         assert!(bot_a.join("assets/other/image/Slot_B.webp").is_file());
 
-        // Switch target to bot_b (with Slot_B removed from manifest) and place pre-existing files in bot_b.
         write_manifest(&bot_b, false);
         let bot_b_a = bot_b.join("assets/other/image/Slot_A.webp");
         let bot_b_unrelated = bot_b.join("assets/other/image/Slot_B.webp");
@@ -1816,28 +1712,32 @@ rules:
         fs::write(&bot_b_a, b"stale-file-in-bot-b").unwrap();
         fs::write(&bot_b_unrelated, b"keep-me-in-bot-b").unwrap();
 
-        let rep_b = export_workspace(
-            &ws,
-            &ExportOptions {
-                prune_orphans: true,
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let prune = ExportOptions {
+            prune_orphans: true,
+            ..Default::default()
+        };
+        let conflict = export_workspace(&ws, &prune).unwrap_err();
+        assert!(conflict.to_string().contains("Slot_A.webp"));
+        assert_eq!(fs::read(&bot_b_a).unwrap(), b"stale-file-in-bot-b");
+        fs::rename(&bot_b_a, bot_b.join("original.webp")).unwrap();
+        let rep_b = export_workspace(&ws, &prune).unwrap();
         assert_eq!(rep_b.exported_count, 1);
         assert_eq!(
             rep_b.unchanged_count, 0,
             "bot_a ledger must not skip writing into bot_b"
         );
-        assert_eq!(rep_b.items[0].status, "updated");
+        assert_eq!(rep_b.items[0].status, "added");
         assert_ne!(fs::read(&bot_b_a).unwrap(), b"stale-file-in-bot-b");
+        fs::remove_file(&bot_b_a).unwrap();
+        let restored = export_workspace(&ws, &prune).unwrap();
+        assert_eq!(restored.items[0].status, "updated");
+        assert!(bot_b_a.is_file());
         assert!(
             rep_b.pruned_orphans.is_empty(),
             "bot_a orphan ledger must not prune files in bot_b"
         );
         assert!(bot_b_unrelated.is_file());
 
-        // Switch back to bot_a (still without Slot_B): bot_a's own Slot_B.webp IS pruned.
         write_manifest(&bot_a, false);
         let rep_a_prune = export_workspace(
             &ws,

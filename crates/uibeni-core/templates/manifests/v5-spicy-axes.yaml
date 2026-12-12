@@ -1,0 +1,29 @@
+characters:
+  - id: heroine
+    name: "히로인"
+    gender: girl
+    appearance: "long dark hair, amber eyes"
+    outfits_axis: outfit
+    active_outfit: Daywear
+    reference_image_id: Char_Daywear_Default
+
+axes:
+  outfit:
+    - id: Daywear
+      fields:
+        label: "일상복"
+        top: "off-shoulder knit sweater, delicate choker"
+        bottom: "pleated mini skirt"
+        legs: "sheer black thighhighs"
+        feet: "loafers"
+        scene: "Sunlit private studio apartment with warm wood tones and sheer curtains."
+    - id: Boudoir
+      fields:
+        label: "침실 슬립"
+        top: "sheer black lace negligee camisole, thin straps"
+        bottom: "matching lace shorts"
+        legs: "bare legs"
+        scene: "Dimly lit bedroom at night, warm bedside lamp glow across rumpled satin sheets."
+  emotion:
+    presets: [core6, spicy]
+    exclude: [Sad, Surprised]

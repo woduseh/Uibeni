@@ -10,6 +10,7 @@ interface ExportModalProps {
   stagedSlots: number;
   busy: boolean;
   report: ExportReport | null;
+  onClearReport: () => void;
   onRunExport: (
     includeStaged: boolean,
     dryRun: boolean,
@@ -28,7 +29,7 @@ function statusLabel(status?: string): string {
     case 'updated':
       return '갱신';
     case 'unchanged':
-      return '캐시 스킵';
+      return '변경 없음';
     default:
       return '배포';
   }
@@ -41,6 +42,7 @@ export function ExportModal({
   stagedSlots,
   busy,
   report,
+  onClearReport,
   onRunExport,
   onClose,
   toasts = [],
@@ -110,10 +112,11 @@ export function ExportModal({
             <span>AI 가승인 {stagedSlots}개</span>
           </div>
 
-          <div className="export-options">
+          <div className="export-options" onChange={onClearReport}>
             <label className="switch-row">
               <input
                 type="checkbox"
+                disabled={busy}
                 checked={includeStaged}
                 onChange={(event) => setIncludeStaged(event.target.checked)}
               />
@@ -122,24 +125,26 @@ export function ExportModal({
             <label className="switch-row">
               <input
                 type="checkbox"
+                disabled={busy}
                 checked={force}
                 onChange={(event) => setForce(event.target.checked)}
               />
-              <span>증분 캐시 무시하고 모든 대상 다시 인코딩</span>
+              <span>변경이 없는 이미지도 다시 인코딩</span>
             </label>
             <label className="switch-row">
               <input
                 type="checkbox"
+                disabled={busy}
                 checked={pruneOrphans}
                 onChange={(event) => setPruneOrphans(event.target.checked)}
               />
-              <span>매니페스트에서 제거된 이전 배포 고아 파일 정리</span>
+              <span>매니페스트에서 빠진 이전 배포 파일 정리</span>
             </label>
           </div>
 
           <p className="export-note">
-            변경이 없는 슬롯은 SQLite 배포 원장으로 즉시 건너뛰고, 새 이미지와 수정된 크롭만
-            멀티코어 SIMD 리사이즈와 메타데이터 제거를 거쳐 배포합니다.
+            기본적으로 새 이미지와 변경된 슬롯만 처리해요. 다시 인코딩하거나 정리할 때도 외부에서
+            수정한 파일은 보호해요.
           </p>
 
           <div className="export-actions">
@@ -167,8 +172,8 @@ export function ExportModal({
             <section className="export-report">
               <div className="export-report-top">
                 <strong className="num">
-                  {report.dry_run ? '모의 결과' : '배포 완료'} {report.exported_count}장 (캐시 스킵{' '}
-                  {report.unchanged_count ?? 0}, 미선정 {report.skipped_empty_count}, 가승인 스킵{' '}
+                  {report.dry_run ? '모의 결과' : '배포 완료'} {report.exported_count}장 (변경 없음{' '}
+                  {report.unchanged_count ?? 0}, 미선정 {report.skipped_empty_count}, 가승인 제외{' '}
                   {report.skipped_staged_count})
                 </strong>
                 <div className="export-copy-pair">
@@ -193,12 +198,20 @@ export function ExportModal({
                 </div>
               </div>
 
+              {report.warnings?.length ? (
+                <ul className="export-warnings" aria-label="배포 경고">
+                  {report.warnings.map((warning) => (
+                    <li key={warning}>{warning}</li>
+                  ))}
+                </ul>
+              ) : null}
+
               {(report.orphaned_outputs?.length ?? 0) > 0 ? (
                 <p className="export-orphan-note num">
-                  고아 파일 {report.orphaned_outputs?.length}건 감지
+                  이전 배포 파일 {report.orphaned_outputs?.length}건이 매니페스트에서 빠졌어요.
                   {(report.pruned_orphans?.length ?? 0) > 0
                     ? ` (${report.pruned_orphans?.length}건 정리 완료)`
-                    : ' (고아 파일 정리 옵션으로 제거 가능)'}
+                    : ''}
                 </p>
               ) : null}
 

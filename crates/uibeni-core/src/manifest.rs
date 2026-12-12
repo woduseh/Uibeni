@@ -379,10 +379,12 @@ fn is_valid_uimori_ref_image_id(value: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(*b, b'_' | b'-' | b'.'))
 }
 
+pub(crate) const MAX_ILLUSTRATION_PROFILES: usize = 256;
+
 fn validate_characters(manifest: &StudioManifest) -> Result<()> {
-    if manifest.characters.len() > 32 {
+    if manifest.characters.len() > MAX_ILLUSTRATION_PROFILES {
         return Err(UibeniError::Manifest(format!(
-            "manifest supports at most 32 characters, got {}",
+            "manifest supports at most {MAX_ILLUSTRATION_PROFILES} characters, got {}",
             manifest.characters.len()
         )));
     }

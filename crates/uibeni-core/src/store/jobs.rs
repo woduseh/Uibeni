@@ -1,7 +1,7 @@
 use super::{
     bump_studio_rev_in_tx, get_selection_in_tx, insert_candidate_in_tx, load_selected_slot_set,
     now_epoch_ms, row_to_job, AtelierStore, CandidateRecord, JobRecord, JobStatus, NewJobInput,
-    QueueCounts, SlotLastError, JOB_SELECT_COLS,
+    QueueCounts, SlotLastError,
 };
 use crate::{
     error::{Result, UibeniError},
@@ -15,22 +15,18 @@ pub(super) fn list_jobs_in_tx(
     tx: &rusqlite::Transaction<'_>,
     batch_id: Option<&str>,
 ) -> Result<Vec<JobRecord>> {
-    let (sql, binds): (String, Vec<String>) = if let Some(bid) = batch_id {
+    let (sql, binds): (&str, Vec<&str>) = if let Some(bid) = batch_id {
         (
-            format!(
-                "SELECT {JOB_SELECT_COLS} FROM jobs WHERE batch_id = ?1 ORDER BY created_at ASC, sample_index ASC, id ASC"
-            ),
-            vec![bid.to_string()],
+            "SELECT jobs.* FROM jobs WHERE batch_id = ?1 ORDER BY created_at ASC, sample_index ASC, id ASC",
+            vec![bid],
         )
     } else {
         (
-            format!(
-                "SELECT {JOB_SELECT_COLS} FROM jobs ORDER BY created_at ASC, sample_index ASC, id ASC"
-            ),
+            "SELECT jobs.* FROM jobs ORDER BY created_at ASC, sample_index ASC, id ASC",
             Vec::new(),
         )
     };
-    let mut stmt = tx.prepare(&sql)?;
+    let mut stmt = tx.prepare(sql)?;
     let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), row_to_job)?;
     let mut out = Vec::new();
     for row in rows {
@@ -76,8 +72,8 @@ pub(super) fn enqueue_batch_in_tx(
             "INSERT INTO jobs (
                 id, batch_id, slot_id, profile_path, backend, sample_index, seed,
                 status, depends_on_json, estimated_anlas, created_at, updated_at,
-                batch_size, stage, parent_candidate_id, params_override_json, auto_stage
-             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)",
+                batch_size, stage, parent_candidate_id, params_override_json, auto_stage, input_hash
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
             params![
                 job.id,
                 job.batch_id,
@@ -96,6 +92,7 @@ pub(super) fn enqueue_batch_in_tx(
                 job.parent_candidate_id,
                 override_json,
                 if job.auto_stage { 1i64 } else { 0i64 },
+                job.input_hash,
             ],
         )?;
         inserted.push(JobRecord {
@@ -109,6 +106,7 @@ pub(super) fn enqueue_batch_in_tx(
             status,
             depends_on: job.depends_on.clone(),
             estimated_anlas: job.estimated_anlas,
+            input_hash: job.input_hash.clone(),
             batch_size,
             stage,
             parent_candidate_id: job.parent_candidate_id.clone(),
@@ -238,13 +236,15 @@ impl AtelierStore {
             }
         }
 
-        if !jobs.is_empty() {
-            tx.execute(
-                "INSERT INTO schema_meta (key, value) VALUES ('queue_paused', '0')
-                 ON CONFLICT(key) DO UPDATE SET value = '0'",
-                [],
-            )?;
-            mutated = true;
+        if by_agent {
+            for job in jobs {
+                if !get_selection_in_tx(&tx, &job.slot_id)?
+                    .state
+                    .can_agent_update()
+                {
+                    return Err(UibeniError::SlotLocked(job.slot_id.clone()));
+                }
+            }
         }
         let inserted = enqueue_batch_in_tx(&tx, jobs, now)?;
         let (promoted, demoted) = reconcile_waiting_and_queued_in_tx(&tx, now)?;
@@ -299,25 +299,21 @@ impl AtelierStore {
             bump_studio_rev_in_tx(&tx)?;
         }
         let next = if let Some(be) = backend {
-            let sql = format!(
-                "SELECT {JOB_SELECT_COLS}
+            let sql = "SELECT jobs.*
                  FROM jobs
                  WHERE status = 'queued' AND backend = ?1
                  ORDER BY CASE WHEN remote_job_id IS NOT NULL THEN 0 ELSE 1 END ASC,
                           created_at ASC, sample_index ASC, id ASC
-                 LIMIT 1"
-            );
-            tx.query_row(&sql, params![be], row_to_job).optional()?
+                 LIMIT 1";
+            tx.query_row(sql, params![be], row_to_job).optional()?
         } else {
-            let sql = format!(
-                "SELECT {JOB_SELECT_COLS}
+            let sql = "SELECT jobs.*
                  FROM jobs
                  WHERE status = 'queued'
                  ORDER BY CASE WHEN remote_job_id IS NOT NULL THEN 0 ELSE 1 END ASC,
                           created_at ASC, sample_index ASC, id ASC
-                 LIMIT 1"
-            );
-            tx.query_row(&sql, [], row_to_job).optional()?
+                 LIMIT 1";
+            tx.query_row(sql, [], row_to_job).optional()?
         };
         tx.commit()?;
         Ok(next)
@@ -343,24 +339,7 @@ impl AtelierStore {
     }
 
     pub fn mark_job_submitting(&mut self, job_id: &str, worker_id: Option<&str>) -> Result<()> {
-        let now = now_epoch_ms();
-        let tx = self.write_tx()?;
-        if let Some(wid) = worker_id {
-            ensure_worker_lease_in_tx(&tx, wid, now)?;
-        }
-        let updated = tx.execute(
-            "UPDATE jobs SET status = 'submitting', updated_at = ?1
-             WHERE id = ?2 AND status = 'queued'",
-            params![now, job_id],
-        )?;
-        if updated == 0 {
-            return Err(UibeniError::Database(format!(
-                "job '{job_id}' could not transition queued -> submitting"
-            )));
-        }
-        bump_studio_rev_in_tx(&tx)?;
-        tx.commit()?;
-        Ok(())
+        self.begin_submission(job_id, worker_id, JobStatus::Submitting)
     }
 
     pub fn mark_job_running(
@@ -442,36 +421,61 @@ impl AtelierStore {
         job_id: &str,
         worker_id: Option<&str>,
     ) -> Result<()> {
+        self.begin_submission(job_id, worker_id, JobStatus::Running)
+    }
+
+    fn begin_submission(
+        &mut self,
+        job_id: &str,
+        worker_id: Option<&str>,
+        next: JobStatus,
+    ) -> Result<()> {
         let now = now_epoch_ms();
         let tx = self.write_tx()?;
         if let Some(wid) = worker_id {
             ensure_worker_lease_in_tx(&tx, wid, now)?;
         }
-        let updated = tx.execute(
-            "UPDATE jobs SET status = 'running', updated_at = ?1
-             WHERE id = ?2 AND status = 'queued'",
-            params![now, job_id],
+        let (slot_id, status, paused): (String, String, bool) = tx.query_row(
+            "SELECT slot_id, status, EXISTS(
+                 SELECT 1 FROM schema_meta WHERE key = 'queue_paused' AND value = '1'
+             ) FROM jobs WHERE id = ?1",
+            params![job_id],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-        if updated == 0 {
-            let current_status: Option<String> = tx
-                .query_row(
-                    "SELECT status FROM jobs WHERE id = ?1",
-                    params![job_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if matches!(current_status.as_deref(), Some("cancelled" | "cancelling")) {
-                return Err(UibeniError::Backend {
-                    backend: "novelai",
-                    code: "NOVELAI_CANCELLED".to_string(),
-                    message: "job cancelled before send".to_string(),
-                    uncertain: false,
-                });
-            }
+        if matches!(status.as_str(), "cancelled" | "cancelling") {
+            let (backend, code) = if next == JobStatus::Running {
+                ("novelai", "NOVELAI_CANCELLED")
+            } else {
+                ("comfyui", "COMFYUI_CANCELLED")
+            };
+            return Err(UibeniError::Backend {
+                backend,
+                code: code.into(),
+                message: "job cancelled before send".into(),
+                uncertain: false,
+            });
+        }
+        if paused {
+            return Err(UibeniError::Backend {
+                backend: "worker",
+                code: "QUEUE_PAUSED".into(),
+                message: "queue paused before send".into(),
+                uncertain: false,
+            });
+        }
+        if !get_selection_in_tx(&tx, &slot_id)?.state.can_agent_update() {
+            return Err(UibeniError::SlotLocked(slot_id));
+        }
+        if status != "queued" {
             return Err(UibeniError::Database(format!(
-                "job '{job_id}' could not transition queued -> running"
+                "job '{job_id}' could not transition {status} -> {}",
+                next.as_str()
             )));
         }
+        tx.execute(
+            "UPDATE jobs SET status = ?1, updated_at = ?2 WHERE id = ?3",
+            params![next.as_str(), now, job_id],
+        )?;
         bump_studio_rev_in_tx(&tx)?;
         tx.commit()?;
         Ok(())
@@ -759,7 +763,7 @@ impl AtelierStore {
         batch_id: Option<&str>,
         status_filter: Option<JobStatus>,
     ) -> Result<Vec<JobRecord>> {
-        let mut sql = format!("SELECT {JOB_SELECT_COLS} FROM jobs WHERE 1=1");
+        let mut sql = String::from("SELECT jobs.* FROM jobs WHERE 1=1");
         let mut binds: Vec<String> = Vec::new();
         if let Some(bid) = batch_id {
             sql.push_str(" AND batch_id = ?");
@@ -825,13 +829,11 @@ impl AtelierStore {
     }
 
     pub fn list_active_and_uncertain_jobs(&self) -> Result<Vec<JobRecord>> {
-        let sql = format!(
-            "SELECT {JOB_SELECT_COLS}
+        let sql = "SELECT jobs.*
              FROM jobs
              WHERE status IN ('queued', 'waiting_anchor', 'submitting', 'running', 'cancelling', 'uncertain')
-             ORDER BY created_at ASC, sample_index ASC, id ASC"
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
+             ORDER BY created_at ASC, sample_index ASC, id ASC";
+        let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map([], row_to_job)?;
         let mut out = Vec::new();
         for row in rows {
@@ -841,13 +843,11 @@ impl AtelierStore {
     }
 
     pub fn list_recent_jobs(&self, limit: usize) -> Result<Vec<JobRecord>> {
-        let sql = format!(
-            "SELECT {JOB_SELECT_COLS}
+        let sql = "SELECT jobs.*
              FROM jobs
              ORDER BY updated_at DESC, id ASC
-             LIMIT ?1"
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
+             LIMIT ?1";
+        let mut stmt = self.conn.prepare(sql)?;
         let rows = stmt.query_map(params![limit.max(1) as i64], row_to_job)?;
         let mut out = Vec::new();
         for row in rows {
@@ -918,10 +918,10 @@ impl AtelierStore {
     }
 
     pub fn get_job(&self, job_id: &str) -> Result<Option<JobRecord>> {
-        let sql = format!("SELECT {JOB_SELECT_COLS} FROM jobs WHERE id = ?1");
+        let sql = "SELECT jobs.* FROM jobs WHERE id = ?1";
         let job = self
             .conn
-            .query_row(&sql, params![job_id], row_to_job)
+            .query_row(sql, params![job_id], row_to_job)
             .optional()?;
         Ok(job)
     }

@@ -4,7 +4,7 @@
 
 NovelAI(V4.5/V5)와 ComfyUI(Anima·Illustrious/ILXL 등)를 연계해 Uimori·Uifumi 챗봇용 캐릭터·감정·상황 에셋 세트를 대량 자동화·검수·배포하는 Windows 네이티브 화실이자 초경량 CLI·MCP 도구입니다.
 
-- **평문 슬롯 공방(Unpacked-First)**: `uibeni.yaml`과 백엔드 네이티브 프로필(`profiles/`)을 평문으로 관리하고, 실행 큐와 후보 원본만 `.uibeni/` 로컬 캐시에 격리합니다.
+- **평문 슬롯 공방(Unpacked-First)**: `uibeni.yaml`과 백엔드 네이티브 프로필(`profiles/`)을 평문으로 관리하고, 실행 큐·선정 이력·후보 원본은 `.uibeni/`에 보관합니다.
 - **다중 규칙 슬롯 플래너(DAG)**: `4복장 × 28감정 + 예외 단건 + 대표 아이콘`처럼 복합적인 목표 에셋 세트를 선언하고 `@winner(<slot_id>)` 앵커 의존성과 순환 참조를 정적 검증합니다.
 - **3단 깔때기 & 비전 컨택트 시트**: 앵커 확정 → 파생 배치 → 좌측 기준(`REF`) + 번호 후보(`#1..#N`) 비교 시트 합성을 통해 AI 에이전트가 1차 가승인(`staged`)·리롤을 수행하고, 사용자가 Tauri 스튜디오에서 최종 확정(`locked`)합니다.
 - **기계적 비용·안전 가드레일**: 확인 토큰 절차 없이 샘플링·검수를 허용하되 유료 Anlas 기본 차단(`max_anlas = 0`), 장수 상한, NovelAI 동시성 1 + 랜덤 지터 딜레이, `submitting`/`uncertain` 저널링으로 중복 과금을 막습니다.
@@ -43,6 +43,15 @@ NovelAI(V4.5/V5)와 ComfyUI(Anima·Illustrious/ILXL 등)를 연계해 Uimori·Ui
 '{"action":"status"}' | .\target\release\uibeni.exe call uibeni_env --args -
 ```
 
+## 공방 보존과 검수
+
+- 백업할 때는 작업을 멈춘 뒤 평문 레시피·참조 파일과 함께 `.uibeni/queue.db`(남아 있는 WAL 포함), `.uibeni/candidates/`, `uibeni.lock.yaml`을 보존하세요. 썸네일과 비교 시트는 다시 만들 수 있습니다.
+- `uibeni doctor <공방> --json`으로 원본과 배포 해시, 선정 기록, DB에 등록되지 않은 원본을 대조합니다. 미등록 원본은 이미 응답을 받은 결과일 수 있습니다. 재생성 전에 파일을 확인하고 `ingest`로 편입하세요.
+- 조회와 모의 배포는 DB를 이전하지 않습니다. 첫 쓰기에서 기존 이력을 보존하며 v6으로 이전합니다. 대상이 불분명한 옛 배포 기록은 자동 삭제나 덮어쓰기 근거로 사용하지 않습니다.
+- 등록 후 생성 입력이나 예상 비용이 달라지면 해당 요청은 전송하지 않습니다. 앵커는 선정 시점에 연결하며, 입력 해시가 없는 예전 작업에도 예상 비용 증가 차단이 적용됩니다. 일시정지 중 등록한 작업은 재개할 때 실행됩니다.
+- Studio는 마지막 배포 기록과 현재 선정·크롭·출력 설정을 비교합니다. 실물 파일은 배포 및 `doctor`에서 검사합니다. 이전 기록에 해시가 없으면 재인코딩한 결과와 일치하는 파일만 인계하며 `--force`도 외부 변경을 보호합니다. `cast.yaml`이 있는 작품의 외형 프로필은 우이코보에서 관리합니다.
+- 큰 공방에서는 `uibeni_review`의 `summary`에 `compact: true`와 `limit`을 지정하고 `next_offset`을 다음 요청의 `offset`으로 전달하세요. `changed_only`는 변경된 선정·배포 입력과 실제 앵커 변경을, `affected_by`는 해당 앵커에 직간접으로 의존하는 슬롯을 찾습니다. 예전 후보에서 `anchor_changed: null`은 비교 기록이 없다는 의미입니다.
+
 ## MCP 서버 등록 (Antigravity / Claude Code / Codex)
 
 평문 레시피 읽기·쓰기는 에이전트의 기본 파일 도구에 맡기고, stdio MCP로는 6개 도메인 도구(`uibeni_env`, `uibeni_plan`, `uibeni_batch`, `uibeni_review`, `uibeni_export`, `danbooru_tag`)만 제공합니다.
@@ -70,3 +79,5 @@ npm.cmd install
 npm.cmd run verify
 npm.cmd run verify:release
 ```
+
+같은 상위 폴더에 의존성을 설치한 `uimori`와 PATH의 `uifumi`가 있으면 `cargo build -p uibeni-cli` 후 `npm.cmd run test:suite`로 임시 공방의 배포·CHARX 왕복·외형 검증을 실행할 수 있습니다.

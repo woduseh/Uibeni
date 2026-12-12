@@ -1,0 +1,27 @@
+axes:
+  outfit:
+    - id: Home
+      fields:
+        tags: "casual cardigan, warm indoor lighting"
+        natural: "wearing a soft casual cardigan in warm indoor lighting"
+    - id: School
+      fields:
+        tags: "navy blazer school uniform, classroom hallway"
+        natural: "wearing a navy blazer school uniform in a sunlit hallway"
+  emotion:
+    - id: default
+      fields:
+        tags: "calm neutral expression, gentle gaze"
+        natural: "a calm neutral expression looking gently toward the viewer"
+    - id: smile
+      fields:
+        tags: "warm smile, relaxed eyes"
+        natural: "a warm genuine smile with relaxed eyes"
+    - id: angry
+      fields:
+        tags: "angry, furrowed brow, glaring"
+        natural: "visibly angry with furrowed brows and a sharp glare"
+    - id: embarrassed
+      fields:
+        tags: "deep blush, averting gaze, flustered"
+        natural: "deeply blushing and averting her gaze in embarrassment"

@@ -1,5 +1,4 @@
 import {
-  AlertTriangle,
   ChevronLeft,
   ChevronRight,
   Columns2,
@@ -21,11 +20,11 @@ import {
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { resolveImageSrc, resolveThumbSrc } from '../api';
-import { computeRecipeDiff } from '../boardLogic';
+import { candidateHistory, indexCandidateLinks } from '../boardLogic';
+import { useReviewShortcuts } from '../hooks/useReviewShortcuts';
 import type {
   CropRect,
   ExplainedSlotSpec,
-  JobParamsOverride,
   LivePreviewEvent,
   LiveProgressInfo,
   RerollOptions,
@@ -34,14 +33,17 @@ import type {
   ToastItem,
 } from '../types';
 import { CropEditor } from './CropEditor';
+import { LightboxInspector } from './LightboxInspector';
+import { PUBLISH_LABELS } from './ReviewScopeFilter';
 import { ToastStack } from './ToastStack';
 
 export type LightboxMode = 'compare' | 'grid' | 'wipe' | 'onion' | 'crop';
 type CanvasBackdrop = 'dark' | 'neutral' | 'checker';
-type InspectorTab = 'recipe' | 'prompt';
 
 interface LightboxModalProps {
   slot: StudioSlotView;
+  allSlots?: StudioSlotView[];
+  onInspectCandidate?: (slotId: string, candidateId: string) => void;
   slotIndex: number;
   totalFiltered: number;
   activeCandidateId: string | null;
@@ -62,10 +64,9 @@ interface LightboxModalProps {
   onListRejected: () => Promise<StudioCandidateView[]>;
   onExplainSlot?: (slotId: string) => Promise<ExplainedSlotSpec | null>;
   onCancelSlotJob?: () => void;
-  onSaveCrop: (crop: CropRect | null) => Promise<void>;
-  onSaveCropBatch: (crop: CropRect | null) => Promise<void>;
+  onSaveCrop: (crop: CropRect | null) => Promise<boolean>;
+  onSaveCropBatch: (crop: CropRect | null) => Promise<boolean>;
   onNavigate: (delta: -1 | 1) => void;
-  onModeChange?: (mode: LightboxMode) => void;
   onClose: () => void;
   toasts?: ToastItem[];
   onDismissToast?: (id: string) => void;
@@ -81,6 +82,8 @@ function clampPan(x: number, y: number, zoom: number): { x: number; y: number } 
 
 export function LightboxModal({
   slot,
+  allSlots,
+  onInspectCandidate,
   slotIndex,
   totalFiltered,
   activeCandidateId,
@@ -104,7 +107,6 @@ export function LightboxModal({
   onSaveCrop,
   onSaveCropBatch,
   onNavigate,
-  onModeChange,
   onClose,
   toasts = [],
   onDismissToast,
@@ -118,20 +120,11 @@ export function LightboxModal({
   const [onionOpacity, setOnionOpacity] = useState(55);
 
   const [inspectorOpen, setInspectorOpen] = useState(false);
-  const [inspectorTab, setInspectorTab] = useState<InspectorTab>('recipe');
-  const [diffCandidateId, setDiffCandidateId] = useState<string>('');
-  const [onlyDiffs, setOnlyDiffs] = useState(false);
-  const [explainedSlot, setExplainedSlot] = useState<ExplainedSlotSpec | null>(null);
-  const [loadingExplain, setLoadingExplain] = useState(false);
-  const [explainError, setExplainError] = useState<string | null>(null);
-
-  const [lockSeed, setLockSeed] = useState(true);
-  const [overridePrimary, setOverridePrimary] = useState('');
-  const [overrideSecondary, setOverrideSecondary] = useState('');
-
   const [rejectedOpen, setRejectedOpen] = useState(false);
   const [rejectedItems, setRejectedItems] = useState<StudioCandidateView[]>([]);
   const [loadingRejected, setLoadingRejected] = useState(false);
+  const [rejectedError, setRejectedError] = useState<string | null>(null);
+  const [reference, setReference] = useState<{ owner: string; id: string } | null>(null);
 
   const prevSlotIdRef = useRef<string>(slot.id);
 
@@ -149,9 +142,33 @@ export function LightboxModal({
   const wipeBoxRef = useRef<HTMLDivElement | null>(null);
   const wipeDraggingRef = useRef(false);
 
-  useEffect(() => {
-    onModeChange?.(mode);
-  }, [mode, onModeChange]);
+  const activeCandidate =
+    slot.candidates.find((c) => c.id === activeCandidateId) ?? slot.candidates[0] ?? null;
+  const sourceSlots = useMemo(() => allSlots ?? [slot], [allSlots, slot]);
+  const links = useMemo(() => indexCandidateLinks(sourceSlots), [sourceSlots]);
+  const history = useMemo(
+    () => (activeCandidate ? candidateHistory(links, activeCandidate) : null),
+    [links, activeCandidate],
+  );
+  const comparisons = useMemo(() => {
+    if (!history) return [];
+    const { ancestors, children } = history;
+    const parents = ancestors.map((link, index) => {
+      const original = !link.candidate.parent_candidate_id && link.candidate.generation_hop === 0;
+      const label = original ? '원본' : index === 0 ? '직전 단계' : `${index + 1}단계 전`;
+      return { ...link, label };
+    });
+    return [...parents, ...children.map((link) => ({ ...link, label: '파생본' }))];
+  }, [history]);
+  const defaultRef = slot.ref_image_path ? null : (comparisons[0] ?? null);
+  const compared =
+    reference && reference.owner === activeCandidate?.id
+      ? (comparisons.find((link) => link.candidate.id === reference.id) ?? defaultRef)
+      : defaultRef;
+  const refSrc = resolveImageSrc(compared?.candidate.abs_path ?? slot.ref_image_path);
+  const refTitle = compared?.label ?? 'REF 기준';
+  const refLabel = compared ? `${compared.slotId} ${compared.candidate.badge}` : slot.ref_label;
+  const activeSrc = resolveImageSrc(activeCandidate?.abs_path);
 
   useEffect(() => {
     const body = lightboxBodyRef.current;
@@ -187,6 +204,7 @@ export function LightboxModal({
     const dialog = dialogRef.current;
     if (dialog && !dialog.open) {
       dialog.showModal();
+      dialog.focus();
     }
     return () => {
       if (dialog?.open) {
@@ -201,51 +219,15 @@ export function LightboxModal({
     setZoom(1);
     setPan({ x: 0, y: 0 });
     setFlickerRef(false);
-    setDiffCandidateId('');
-    setOverridePrimary('');
-    setOverrideSecondary('');
     setRejectedOpen(false);
     setRejectedItems([]);
-    setExplainedSlot(null);
-    setExplainError(null);
-    setMode((prev) => {
-      if (
-        (prev === 'wipe' || prev === 'onion') &&
-        (!slot.ref_image_path || slot.candidates.length === 0)
-      ) {
-        return 'compare';
-      }
-      if ((prev === 'grid' || prev === 'crop') && slot.candidates.length === 0) {
-        return 'compare';
-      }
-      return prev;
-    });
-  }, [slot.id, slot.ref_image_path, slot.candidates.length]);
+    setReference(null);
+  }, [slot.id]);
 
   useEffect(() => {
-    if (!inspectorOpen || inspectorTab !== 'prompt' || !onExplainSlot) return;
-    let alive = true;
-    setLoadingExplain(true);
-    setExplainError(null);
-    void onExplainSlot(slot.id)
-      .then((spec) => {
-        if (alive) setExplainedSlot(spec);
-      })
-      .catch((err) => {
-        if (alive) setExplainError(String(err));
-      })
-      .finally(() => {
-        if (alive) setLoadingExplain(false);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [inspectorOpen, inspectorTab, slot.id, onExplainSlot]);
+    if (!activeSrc || ((mode === 'wipe' || mode === 'onion') && !refSrc)) setMode('compare');
+  }, [activeSrc, refSrc, mode]);
 
-  const activeCandidate: StudioCandidateView | null =
-    slot.candidates.find((c) => c.id === activeCandidateId) ?? slot.candidates[0] ?? null;
-  const activeSrc = activeCandidate ? resolveImageSrc(activeCandidate.abs_path) : null;
-  const refSrc = resolveImageSrc(slot.ref_image_path);
   const isCancelling = slot.active_job_status === 'cancelling';
   const isGenerating =
     slot.active_job_status === 'running' || slot.active_job_status === 'submitting' || isCancelling;
@@ -259,23 +241,11 @@ export function LightboxModal({
     activeCandidate && isLocked && lockedId === activeCandidate.id,
   );
 
-  const otherCandidates = useMemo(
-    () => slot.candidates.filter((c) => c.id !== activeCandidate?.id),
-    [slot.candidates, activeCandidate?.id],
-  );
-  const diffTarget = useMemo(
-    () => otherCandidates.find((c) => c.id === diffCandidateId) ?? null,
-    [otherCandidates, diffCandidateId],
-  );
-  const recipeRows = useMemo(() => {
-    if (!activeCandidate) return [];
-    const rows = computeRecipeDiff(activeCandidate, diffTarget);
-    return diffTarget && onlyDiffs ? rows.filter((r) => r.changed) : rows;
-  }, [activeCandidate, diffTarget, onlyDiffs]);
-
   useEffect(() => {
     if (!rejectedOpen) return;
+    setRejectedError(null);
     if (slot.rejected_count === 0) {
+      setLoadingRejected(false);
       setRejectedItems([]);
       return;
     }
@@ -285,6 +255,9 @@ export function LightboxModal({
       .then((list) => {
         if (alive) setRejectedItems(list);
       })
+      .catch((err) => {
+        if (alive) setRejectedError(String(err));
+      })
       .finally(() => {
         if (alive) setLoadingRejected(false);
       });
@@ -293,75 +266,65 @@ export function LightboxModal({
     };
   }, [rejectedOpen, slot.rejected_count, onListRejected]);
 
+  function cycleZoom() {
+    if (zoom < 1.5) setZoom(2);
+    else if (zoom < 2.5) setZoom(3);
+    else resetZoom();
+  }
+
+  useReviewShortcuts(true, (key, event) => {
+    if (key === 'escape') {
+      event.preventDefault();
+      onClose();
+      return;
+    }
+    if (mode === 'crop') return;
+    if (event.code === 'Space' && mode === 'compare' && refSrc) {
+      event.preventDefault();
+      setFlickerRef(true);
+    } else if (key === 'z') {
+      cycleZoom();
+    } else if (key === 'g' && activeCandidate) {
+      setMode(mode === 'grid' ? 'compare' : 'grid');
+    } else if ((key === 'w' || key === 'o') && refSrc && activeCandidate) {
+      const next = key === 'w' ? 'wipe' : 'onion';
+      setMode(mode === next ? 'compare' : next);
+    } else if (key === 'i') {
+      setInspectorOpen((prev) => !prev);
+    } else if (key === 'arrowleft' || key === 'arrowright') {
+      event.preventDefault();
+      onNavigate(key === 'arrowleft' ? -1 : 1);
+    } else if (!busy) {
+      const candidate = slot.candidates[Number(key) - 1];
+      if (candidate && /^[1-9]$/.test(key)) {
+        onSelectCandidate(candidate.id);
+      } else if (key === 'enter' && activeCandidate && !isActiveCandLocked) {
+        event.preventDefault();
+        onLock(activeCandidate.id);
+      } else if (key === 'u' && isLocked) {
+        onUnlock();
+      } else if (key === 'r') {
+        onReroll();
+      } else if ((key === 'x' || key === 'delete') && activeCandidate && !isActiveCandLocked) {
+        onReject(activeCandidate.id);
+      }
+    }
+  });
+
   useEffect(() => {
-    function onKeyDown(event: KeyboardEvent) {
-      if (event.metaKey || event.ctrlKey || event.altKey) return;
-      if (mode === 'crop') return;
-      const target = event.target as HTMLElement | null;
-      if (
-        target &&
-        (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')
-      ) {
-        return;
-      }
-      if (event.code === 'Space' && mode === 'compare') {
-        event.preventDefault();
-        setFlickerRef(true);
-        return;
-      }
-      if (event.key === 'z' || event.key === 'Z') {
-        event.preventDefault();
-        setZoom((prev) => {
-          const next = prev < 1.5 ? 2 : prev < 2.5 ? 3 : 1;
-          if (next === 1) setPan({ x: 0, y: 0 });
-          return next;
-        });
-        return;
-      }
-      if (event.key === 'g' || event.key === 'G') {
-        event.preventDefault();
-        setMode((prev) => (prev === 'grid' ? 'compare' : 'grid'));
-        return;
-      }
-      if (event.key === 'w' || event.key === 'W') {
-        if (slot.ref_image_path && slot.candidates.length > 0) {
-          event.preventDefault();
-          setMode((prev) => (prev === 'wipe' ? 'compare' : 'wipe'));
-        }
-        return;
-      }
-      if (event.key === 'o' || event.key === 'O') {
-        if (slot.ref_image_path && slot.candidates.length > 0) {
-          event.preventDefault();
-          setMode((prev) => (prev === 'onion' ? 'compare' : 'onion'));
-        }
-        return;
-      }
-      if (event.key === 'i' || event.key === 'I') {
-        event.preventDefault();
-        setInspectorOpen((prev) => !prev);
-      }
-    }
-
     function onKeyUp(event: KeyboardEvent) {
-      if (event.code === 'Space') {
-        setFlickerRef(false);
-      }
+      if (event.code === 'Space') setFlickerRef(false);
     }
-
     function onWindowBlur() {
       setFlickerRef(false);
     }
-
-    window.addEventListener('keydown', onKeyDown);
     window.addEventListener('keyup', onKeyUp);
     window.addEventListener('blur', onWindowBlur);
     return () => {
-      window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
       window.removeEventListener('blur', onWindowBlur);
     };
-  }, [mode, slot.ref_image_path, slot.candidates.length]);
+  }, []);
 
   const zoomTransform =
     zoom > 1 ? { transform: `scale(${zoom}) translate(${pan.x}px, ${pan.y}px)` } : undefined;
@@ -430,29 +393,6 @@ export function LightboxModal({
     setWipePercent(Math.max(0, Math.min(100, Math.round(pct * 10) / 10)));
   }
 
-  const isComfyBackend = (activeCandidate?.backend ?? '').toLowerCase() === 'comfyui';
-
-  function handleSubmitVariantReroll(event: React.FormEvent) {
-    event.preventDefault();
-    const paramsOverride: JobParamsOverride = {};
-    const p1 = overridePrimary.trim() ? Number(overridePrimary) : Number.NaN;
-    const p2 = overrideSecondary.trim() ? Number(overrideSecondary) : Number.NaN;
-    if (isComfyBackend) {
-      if (Number.isFinite(p1)) paramsOverride.cfg = p1;
-      if (Number.isFinite(p2)) paramsOverride.denoise = p2;
-    } else {
-      if (Number.isFinite(p1)) paramsOverride.scale = p1;
-      if (Number.isFinite(p2)) paramsOverride.strength = p2;
-    }
-    const hasOverride = Object.keys(paramsOverride).length > 0;
-    onReroll({
-      samplesPerSlot: 1,
-      maxAnlas,
-      seed: lockSeed && activeCandidate ? activeCandidate.seed : null,
-      paramsOverride: hasOverride ? paramsOverride : null,
-    });
-  }
-
   const stepCurrent = livePreview?.step ?? slotProgress?.step ?? 0;
   const stepMax = livePreview?.max_steps ?? slotProgress?.max_steps ?? 0;
 
@@ -477,7 +417,9 @@ export function LightboxModal({
             <h2>{slot.id}</h2>
             <span className="lightbox-meta num">
               {slotIndex + 1} / {totalFiltered} · {slot.output_rel_path}
-              {slot.estimated_anlas > 0 ? ` · 예상 ${slot.estimated_anlas} Anlas` : ' · 무료 생성'}
+              {` · 예상 ${slot.estimated_anlas} Anlas`}
+              {slot.publish_state ? ` · ${PUBLISH_LABELS[slot.publish_state]}` : ''}
+              {slot.anchor_changed ? ' · 선정본 앵커 변경' : ''}
               {zoom > 1 ? ` · ${zoom.toFixed(1)}×` : ''}
             </span>
           </div>
@@ -573,15 +515,7 @@ export function LightboxModal({
                     : `현재 ${zoom.toFixed(1)}× (클릭 전환)`
                 }
                 aria-label="동기화 줌 전환"
-                onClick={() => {
-                  if (zoom < 1.5) {
-                    setZoom(2);
-                  } else if (zoom < 2.5) {
-                    setZoom(3);
-                  } else {
-                    resetZoom();
-                  }
-                }}
+                onClick={cycleZoom}
               >
                 {zoom > 1 ? <ZoomOut size={17} /> : <ZoomIn size={17} />}
               </button>
@@ -625,6 +559,44 @@ export function LightboxModal({
           </div>
         </header>
 
+        {mode !== 'crop' && activeCandidate && (comparisons.length > 0 || history?.incomplete) ? (
+          <div className="comparison-source">
+            {comparisons.length > 0 ? (
+              <label>
+                <span>비교 기준</span>
+                <select
+                  value={compared?.candidate.id ?? ''}
+                  onChange={(event) =>
+                    setReference({ owner: activeCandidate.id, id: event.target.value })
+                  }
+                >
+                  {slot.ref_image_path ? (
+                    <option value="">REF · {slot.ref_label ?? '기준 이미지'}</option>
+                  ) : null}
+                  {comparisons.map(({ candidate, slotId, label }) => (
+                    <option key={candidate.id} value={candidate.id}>
+                      {label} · {slotId} {candidate.badge} · {candidate.backend}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
+            {compared && onInspectCandidate ? (
+              <button
+                type="button"
+                className="bar-action"
+                title="선정 상태를 바꾸지 않고 이 후보를 열어요"
+                onClick={() => onInspectCandidate(compared.slotId, compared.candidate.id)}
+              >
+                기준 후보 열기 <ChevronRight size={13} />
+              </button>
+            ) : null}
+            {history?.incomplete ? (
+              <span className="tone-warn">이전 후보를 모두 찾을 수 없어요.</span>
+            ) : null}
+          </div>
+        ) : null}
+
         {isGenerating ? (
           <div className="lightbox-live-banner">
             <span className="num">
@@ -667,8 +639,8 @@ export function LightboxModal({
                 {refSrc ? (
                   <div className={`quad-cell is-ref canvas-${backdrop}`}>
                     <div className="quad-head">
-                      <span className="pane-title-anchor">REF 기준</span>
-                      <span className="pane-sub">{slot.ref_label ?? '기준'}</span>
+                      <span className="pane-title-anchor">{refTitle}</span>
+                      <span className="pane-sub">{refLabel ?? '기준'}</span>
                     </div>
                     <div className="quad-frame">
                       <img src={refSrc} alt="REF 기준 이미지" />
@@ -708,7 +680,9 @@ export function LightboxModal({
             ) : mode === 'wipe' && refSrc && activeSrc ? (
               <div className="wipe-stage-wrap">
                 <div className="wipe-caption-bar">
-                  <span className="pane-title-anchor">왼쪽: REF ({slot.ref_label ?? '기준'})</span>
+                  <span className="pane-title-anchor">
+                    왼쪽 · {refTitle} {refLabel}
+                  </span>
                   <div className="wipe-slider-inline">
                     <span className="tone-muted num">커튼 {Math.round(wipePercent)}%</span>
                     <input
@@ -812,7 +786,7 @@ export function LightboxModal({
               <div className="wipe-stage-wrap">
                 <div className="wipe-caption-bar">
                   <span className="pane-title-anchor">
-                    어니언 스킨: REF + 후보 {activeCandidate?.badge}
+                    어니언 스킨 · {refTitle} + 후보 {activeCandidate?.badge}
                   </span>
                   <label className="wipe-slider-inline">
                     <span className="tone-muted num">후보 불투명도 {onionOpacity}%</span>
@@ -861,10 +835,10 @@ export function LightboxModal({
               <div className="compare-stage">
                 <section className="compare-pane compare-ref">
                   <div className="pane-caption">
-                    <span className="pane-title-anchor">REF 기준</span>
+                    <span className="pane-title-anchor">{refTitle}</span>
                     <span className="pane-sub">
-                      {slot.ref_label
-                        ? slot.ref_label
+                      {refLabel
+                        ? refLabel
                         : slot.is_anchor
                           ? '최상위 기준 앵커'
                           : '참조 이미지 없음'}
@@ -881,7 +855,7 @@ export function LightboxModal({
                     {refSrc ? (
                       <img
                         src={refSrc}
-                        alt={`기준 이미지 ${slot.ref_label ?? ''}`}
+                        alt={`기준 이미지 ${refLabel ?? ''}`}
                         draggable={false}
                         style={zoomTransform}
                       />
@@ -899,7 +873,7 @@ export function LightboxModal({
                   <div className="pane-caption">
                     <span>
                       {flickerRef && refSrc
-                        ? 'REF 플리커 미리보기 (Space 떼면 복귀)'
+                        ? `${refTitle} 미리보기 (Space 떼면 복귀)`
                         : activeCandidate
                           ? `후보 ${activeCandidate.badge}${activeCandidate.stage !== 'final' ? ` · ${activeCandidate.stage}` : ''}${zoom > 1 ? ` · ${zoom.toFixed(1)}×` : ''}`
                           : livePreviewSrc
@@ -950,226 +924,15 @@ export function LightboxModal({
             )}
           </div>
 
-          {inspectorOpen ? (
-            <aside className="lightbox-inspector" aria-label="레시피 및 프롬프트 진단 패널">
-              <div
-                className="segmented-control inspector-tabs"
-                role="tablist"
-                aria-label="인스펙터 탭"
-              >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={inspectorTab === 'recipe'}
-                  className={inspectorTab === 'recipe' ? 'seg-item active' : 'seg-item'}
-                  onClick={() => setInspectorTab('recipe')}
-                >
-                  레시피 · 변형
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={inspectorTab === 'prompt'}
-                  className={inspectorTab === 'prompt' ? 'seg-item active' : 'seg-item'}
-                  onClick={() => setInspectorTab('prompt')}
-                >
-                  프롬프트 · 린트
-                </button>
-              </div>
-
-              {inspectorTab === 'prompt' ? (
-                <div className="inspector-section">
-                  <h3>컴파일된 프롬프트 · 진단</h3>
-                  {loadingExplain ? (
-                    <p className="tone-muted">슬롯 프롬프트를 컴파일하고 있어요...</p>
-                  ) : explainError ? (
-                    <p className="tone-beni">{explainError}</p>
-                  ) : explainedSlot ? (
-                    <div className="prompt-explain-stack">
-                      <div className="prompt-meta-line num tone-muted">
-                        <span>프로필: {explainedSlot.profile ?? '없음'}</span>
-                        <span>예상 {explainedSlot.estimated_anlas}A</span>
-                      </div>
-
-                      {explainedSlot.lint_warnings && explainedSlot.lint_warnings.length > 0 ? (
-                        <div className="prompt-lint-box">
-                          <div className="prompt-block-label tone-warn">
-                            <AlertTriangle size={13} />
-                            <span>린트 경고 ({explainedSlot.lint_warnings.length}건)</span>
-                          </div>
-                          <ul className="prompt-lint-list">
-                            {explainedSlot.lint_warnings.map((w, idx) => (
-                              <li key={`${w.scope}-${w.tag}-${idx}`}>
-                                <strong>{w.tag}</strong> ({w.code}): {w.message}
-                                {w.suggestions && w.suggestions.length > 0
-                                  ? ` → ${w.suggestions.join(', ')}`
-                                  : ''}
-                              </li>
-                            ))}
-                          </ul>
-                        </div>
-                      ) : (
-                        <p className="tone-ok prompt-clean-note">태그 린트 경고가 없어요.</p>
-                      )}
-
-                      {explainedSlot.compiled?.backend === 'novelai' ? (
-                        <>
-                          <div className="prompt-block">
-                            <span className="prompt-block-label">
-                              Base Caption ({explainedSlot.compiled.effective_model},{' '}
-                              {explainedSlot.compiled.width}×{explainedSlot.compiled.height},{' '}
-                              {explainedSlot.compiled.effective_steps} steps)
-                            </span>
-                            <pre className="prompt-pre">{explainedSlot.compiled.base_caption}</pre>
-                          </div>
-                          {explainedSlot.compiled.characters?.map((ch, idx) => (
-                            <div key={`char-${idx}`} className="prompt-block">
-                              <span className="prompt-block-label">Character #{idx + 1}</span>
-                              <pre className="prompt-pre">{ch.prompt}</pre>
-                              {ch.negative_prompt ? (
-                                <pre className="prompt-pre is-neg">{ch.negative_prompt}</pre>
-                              ) : null}
-                            </div>
-                          ))}
-                          {explainedSlot.compiled.negative_prompt ? (
-                            <div className="prompt-block">
-                              <span className="prompt-block-label">Negative Prompt</span>
-                              <pre className="prompt-pre is-neg">
-                                {explainedSlot.compiled.negative_prompt}
-                              </pre>
-                            </div>
-                          ) : null}
-                        </>
-                      ) : explainedSlot.compiled?.backend === 'comfyui' ? (
-                        <div className="prompt-block">
-                          <span className="prompt-block-label">
-                            ComfyUI ({explainedSlot.compiled.workflow_rel_path})
-                          </span>
-                          <dl className="recipe-list">
-                            {explainedSlot.compiled.bindings.map((b, idx) => (
-                              <div key={`${b.node_id}-${b.field}-${idx}`} className="recipe-row">
-                                <dt>
-                                  {b.node_id}.{b.field} ({b.kind})
-                                </dt>
-                                <dd className="num">
-                                  {typeof b.value === 'string' ? b.value : JSON.stringify(b.value)}
-                                </dd>
-                              </div>
-                            ))}
-                          </dl>
-                        </div>
-                      ) : (
-                        <p className="tone-muted">컴파일된 백엔드 스펙이 없어요.</p>
-                      )}
-                    </div>
-                  ) : (
-                    <p className="tone-muted">프롬프트 진단을 불러올 수 없어요.</p>
-                  )}
-                </div>
-              ) : (
-                <>
-                  <div className="inspector-section">
-                    <div className="inspector-head">
-                      <h3>레시피 · 파라미터 비교</h3>
-                      {otherCandidates.length > 0 ? (
-                        <select
-                          aria-label="비교할 후보 선택"
-                          value={diffCandidateId}
-                          onChange={(e) => setDiffCandidateId(e.target.value)}
-                        >
-                          <option value="">현재 후보만</option>
-                          {otherCandidates.map((c) => (
-                            <option key={c.id} value={c.id}>
-                              vs {c.badge} ({c.seed})
-                            </option>
-                          ))}
-                        </select>
-                      ) : null}
-                    </div>
-
-                    {diffTarget ? (
-                      <label className="switch-row">
-                        <input
-                          type="checkbox"
-                          checked={onlyDiffs}
-                          onChange={(e) => setOnlyDiffs(e.target.checked)}
-                        />
-                        <span>달라진 항목만 보기</span>
-                      </label>
-                    ) : null}
-
-                    {activeCandidate ? (
-                      <dl className="recipe-list">
-                        {recipeRows.map((row) => (
-                          <div
-                            key={row.key}
-                            className={`recipe-row${row.changed ? ' is-changed' : ''}`}
-                          >
-                            <dt>{row.key}</dt>
-                            <dd className="num">
-                              <span>{row.left}</span>
-                              {diffTarget && row.changed ? (
-                                <span className="recipe-diff-other">vs {row.right}</span>
-                              ) : null}
-                            </dd>
-                          </div>
-                        ))}
-                      </dl>
-                    ) : (
-                      <p className="tone-muted">표시할 후보 레시피가 없습니다.</p>
-                    )}
-                  </div>
-
-                  {activeCandidate && !isLocked ? (
-                    <form
-                      className="inspector-section variant-form"
-                      onSubmit={handleSubmitVariantReroll}
-                    >
-                      <h3>시드 고정 · 변형 리롤</h3>
-                      <label className="switch-row">
-                        <input
-                          type="checkbox"
-                          checked={lockSeed}
-                          onChange={(e) => setLockSeed(e.target.checked)}
-                        />
-                        <span className="num">시드 고정 ({activeCandidate.seed})</span>
-                      </label>
-                      <div className="variant-grid">
-                        <label className="field-stack">
-                          <span>{isComfyBackend ? 'CFG (선택)' : 'Scale (선택)'}</span>
-                          <input
-                            type="number"
-                            step="0.1"
-                            min={0}
-                            max={isComfyBackend ? 30 : 10}
-                            placeholder={isComfyBackend ? '예: 5.5' : '예: 5.2'}
-                            value={overridePrimary}
-                            onChange={(e) => setOverridePrimary(e.target.value)}
-                          />
-                        </label>
-                        <label className="field-stack">
-                          <span>{isComfyBackend ? 'Denoise (선택)' : 'Strength (선택)'}</span>
-                          <input
-                            type="number"
-                            step="0.02"
-                            min={0.01}
-                            max={isComfyBackend ? 1 : 0.99}
-                            placeholder={isComfyBackend ? '예: 0.55' : '예: 0.60'}
-                            value={overrideSecondary}
-                            onChange={(e) => setOverrideSecondary(e.target.value)}
-                          />
-                        </label>
-                      </div>
-                      <button type="submit" className="btn-secondary" disabled={busy}>
-                        <RefreshCw size={14} />
-                        <span>이 설정으로 1장 리롤</span>
-                      </button>
-                    </form>
-                  ) : null}
-                </>
-              )}
-            </aside>
-          ) : null}
+          <LightboxInspector
+            slot={slot}
+            activeCandidate={activeCandidate}
+            inspectorOpen={inspectorOpen}
+            onExplainSlot={onExplainSlot}
+            maxAnlas={maxAnlas}
+            busy={busy}
+            onReroll={onReroll}
+          />
         </div>
 
         <footer className="lightbox-footer">
@@ -1225,6 +988,8 @@ export function LightboxModal({
             <div className="rejected-tray" aria-label="폐기된 후보 복원 트레이">
               {loadingRejected ? (
                 <span className="tone-muted">폐기 후보를 불러오는 중...</span>
+              ) : rejectedError ? (
+                <span className="tone-beni">{rejectedError}</span>
               ) : rejectedItems.length === 0 ? (
                 <span className="tone-muted">폐기된 후보가 없습니다.</span>
               ) : (

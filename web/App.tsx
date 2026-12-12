@@ -26,13 +26,24 @@ import {
 import { type StudioClient, createStudioClient } from './client';
 import { type BatchLaunchKind, BatchLaunchPopover } from './components/BatchLaunchPopover';
 import { ExportModal } from './components/ExportModal';
-import { LightboxModal, type LightboxMode } from './components/LightboxModal';
+import { LightboxModal } from './components/LightboxModal';
 import { PreflightModal } from './components/PreflightModal';
 import { QueueDrawer } from './components/QueueDrawer';
+import { ReviewScopeFilter } from './components/ReviewScopeFilter';
 import { type BoardViewMode, SlotBoard } from './components/SlotBoard';
 import { ToastStack } from './components/ToastStack';
 import { useAtelierSession } from './hooks/useAtelierSession';
-import type { MatrixDensity, SlotFilterKind, StudioSlotView } from './types';
+import { useReviewShortcuts } from './hooks/useReviewShortcuts';
+import type { MatrixDensity, ReviewScope, SlotFilterKind, StudioSlotView } from './types';
+
+const BOARD_DIRECTIONS: Record<string, 'up' | 'down' | 'left' | 'right'> = {
+  arrowup: 'up',
+  arrowdown: 'down',
+  arrowleft: 'left',
+  arrowright: 'right',
+};
+const NO_SLOTS: StudioSlotView[] = [];
+const NO_AXES: Record<string, string[]> = {};
 
 function BeniHankoMark() {
   return (
@@ -64,6 +75,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
   const client = useMemo(() => injectedClient ?? createStudioClient(), [injectedClient]);
 
   const [filter, setFilter] = useState<SlotFilterKind>('all');
+  const [scope, setScope] = useState<ReviewScope>('all');
   const [anchorsOnly, setAnchorsOnly] = useState(false);
   const [query, setQuery] = useState('');
   const [viewMode, setViewMode] = useState<BoardViewMode>('matrix');
@@ -85,7 +97,6 @@ export function App({ client: injectedClient }: AppProps = {}) {
   const [selectedSlotIds, setSelectedSlotIds] = useState<Set<string>>(() => new Set());
   const lastSelectedIdRef = useRef<string | null>(null);
   const [lightboxOpen, setLightboxOpen] = useState(false);
-  const [lightboxMode, setLightboxMode] = useState<LightboxMode>('compare');
   const [activeCandidateBySlot, setActiveCandidateBySlot] = useState<Record<string, string>>({});
   const [previewCandidateBySlot, setPreviewCandidateBySlot] = useState<Record<string, string>>({});
 
@@ -100,21 +111,25 @@ export function App({ client: injectedClient }: AppProps = {}) {
   const [initTargetBot, setInitTargetBot] = useState('');
   const [initFromImage, setInitFromImage] = useState('');
 
-  const resetUiForWorkspaceSwitch = useCallback(() => {
+  const resetFilters = useCallback(() => {
     setFilter('all');
+    setScope('all');
     setAnchorsOnly(false);
     setQuery('');
+  }, []);
+
+  const resetUiForWorkspaceSwitch = useCallback(() => {
+    resetFilters();
     setFocusedSlotId(null);
     setSelectedSlotIds(new Set());
     lastSelectedIdRef.current = null;
     setLightboxOpen(false);
-    setLightboxMode('compare');
     setActiveCandidateBySlot({});
     setPreviewCandidateBySlot({});
     setExportOpen(false);
     setPreflightOpen(false);
     setBatchPopoverKind(null);
-  }, []);
+  }, [resetFilters]);
 
   const session = useAtelierSession({
     client,
@@ -136,7 +151,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
     preflightSummary,
     loading,
     busy,
-    setBusy,
+    createWorkspace,
     statusMessage,
     errorMessage,
     setErrorMessage,
@@ -164,7 +179,9 @@ export function App({ client: injectedClient }: AppProps = {}) {
     runExport,
   } = session;
 
-  const axesKey = useMemo(() => Object.keys(snapshot?.axes ?? {}).join('\u0000'), [snapshot?.axes]);
+  const allSlots = snapshot?.slots ?? NO_SLOTS;
+  const axes = snapshot?.axes ?? NO_AXES;
+  const axesKey = useMemo(() => Object.keys(axes).join('\u0000'), [axes]);
   const workspaceKey = snapshot?.workspace_dir ?? '';
 
   useEffect(() => {
@@ -174,21 +191,23 @@ export function App({ client: injectedClient }: AppProps = {}) {
   }, [workspaceKey, axesKey]);
 
   const anyModalOpen = lightboxOpen || exportOpen || preflightOpen;
-  useEffect(() => {
-    if (errorMessage && anyModalOpen) {
-      pushToast(errorMessage, { tone: 'warn' });
-    }
-  }, [errorMessage, anyModalOpen, pushToast]);
+  const modalToasts = errorMessage
+    ? [...toasts.slice(-2), { id: 'save-error', message: errorMessage, tone: 'warn' as const }]
+    : toasts;
+  const dismissModalToast = (id: string) => {
+    if (id === 'save-error') setErrorMessage(null);
+    else dismissToast(id);
+  };
 
   const filteredSlots = useMemo(
-    () => (snapshot ? filterSlots(snapshot.slots, filter, anchorsOnly, query) : []),
-    [snapshot, filter, anchorsOnly, query],
+    () => filterSlots(allSlots, filter, anchorsOnly, query, scope),
+    [allSlots, filter, anchorsOnly, query, scope],
   );
 
   const matrixLayout = useMemo(() => {
-    if (!snapshot || viewMode !== 'matrix') return null;
-    return buildMatrixLayout(filteredSlots, snapshot.slots, snapshot.axes ?? {}, rowAxis, colAxis);
-  }, [snapshot, viewMode, filteredSlots, rowAxis, colAxis]);
+    if (viewMode !== 'matrix') return null;
+    return buildMatrixLayout(filteredSlots, allSlots, axes, rowAxis, colAxis);
+  }, [allSlots, axes, viewMode, filteredSlots, rowAxis, colAxis]);
 
   const activeSlotIndex = useMemo(() => {
     if (!focusedSlotId) return -1;
@@ -199,17 +218,20 @@ export function App({ client: injectedClient }: AppProps = {}) {
     activeSlotIndex >= 0 ? filteredSlots[activeSlotIndex] : null;
 
   const activeSlotGroup = useMemo(() => {
-    if (!snapshot || !activeSlot)
-      return { ids: [] as string[], label: undefined as string | undefined };
+    if (!activeSlot) return { ids: [] as string[], label: undefined as string | undefined };
     const rowVal = rowAxis ? activeSlot.axis_values?.[rowAxis] : undefined;
     if (rowVal && rowAxis) {
-      const ids = snapshot.slots
-        .filter((s) => s.axis_values?.[rowAxis] === rowVal)
-        .map((s) => s.id);
+      const ids = allSlots.filter((s) => s.axis_values?.[rowAxis] === rowVal).map((s) => s.id);
       return { ids, label: `${rowVal} 행` };
     }
     return { ids: [activeSlot.id], label: undefined };
-  }, [snapshot, activeSlot, rowAxis]);
+  }, [allSlots, activeSlot, rowAxis]);
+
+  const activeSlotId = activeSlot?.id;
+  const listRejected = useCallback(
+    () => (activeSlotId ? client.listRejected(workspaceKey, activeSlotId) : Promise.resolve([])),
+    [client, workspaceKey, activeSlotId],
+  );
 
   const resolveActiveCandidateId = useCallback(
     (slot: StudioSlotView | null): string | null => {
@@ -227,34 +249,41 @@ export function App({ client: injectedClient }: AppProps = {}) {
     [activeCandidateBySlot],
   );
 
-  const openSlotLightbox = useCallback((slot: StudioSlotView) => {
-    setFocusedSlotId(slot.id);
-    const chosen = slotSelectionCandidateId(slot) ?? slot.candidates[0]?.id ?? null;
-    if (chosen) {
-      setActiveCandidateBySlot((prev) => ({ ...prev, [slot.id]: chosen }));
-    }
-    setLightboxOpen(true);
-  }, []);
+  const openSlotLightbox = useCallback(
+    (slot: StudioSlotView, inspectId?: string) => {
+      if (!filteredSlots.some((visible) => visible.id === slot.id)) resetFilters();
+      setFocusedSlotId(slot.id);
+      const chosen = inspectId ?? slotSelectionCandidateId(slot) ?? slot.candidates[0]?.id ?? null;
+      if (chosen) {
+        setActiveCandidateBySlot((prev) => ({ ...prev, [slot.id]: chosen }));
+      }
+      setErrorMessage(null);
+      setLightboxOpen(true);
+    },
+    [filteredSlots, resetFilters, setErrorMessage],
+  );
 
   const openSlotById = useCallback(
-    (slotId: string) => {
-      const target = snapshot?.slots.find((s) => s.id === slotId);
-      if (target) {
-        setFilter('all');
-        setAnchorsOnly(false);
-        setQuery('');
-        openSlotLightbox(target);
-      }
+    (slotId: string, candidateId?: string) => {
+      const target = allSlots.find((s) => s.id === slotId);
+      if (target) openSlotLightbox(target, candidateId);
     },
-    [snapshot, openSlotLightbox],
+    [allSlots, openSlotLightbox],
   );
+
+  const previewCandidate = useCallback((slotId: string, candidateId: string) => {
+    setPreviewCandidateBySlot((prev) =>
+      prev[slotId] === candidateId ? prev : { ...prev, [slotId]: candidateId },
+    );
+  }, []);
 
   const handleToggleSelectSlot = useCallback(
     (slotId: string, opts: { shift: boolean }) => {
+      const anchorId = lastSelectedIdRef.current;
       setSelectedSlotIds((prev) => {
         const next = new Set(prev);
-        if (opts.shift && lastSelectedIdRef.current) {
-          const anchorIdx = filteredSlots.findIndex((s) => s.id === lastSelectedIdRef.current);
+        if (opts.shift && anchorId) {
+          const anchorIdx = filteredSlots.findIndex((s) => s.id === anchorId);
           const targetIdx = filteredSlots.findIndex((s) => s.id === slotId);
           if (anchorIdx >= 0 && targetIdx >= 0) {
             const [lo, hi] =
@@ -286,44 +315,20 @@ export function App({ client: injectedClient }: AppProps = {}) {
     }
   }, [client, setWorkspaceDir, refreshWorkspace]);
 
-  const handleCreateWorkspace = useCallback(
-    async (event: React.FormEvent) => {
-      event.preventDefault();
-      if (!initDir.trim() || !initName.trim()) {
-        setErrorMessage('새 공방 폴더 경로와 이름을 모두 입력해 주세요.');
-        return;
-      }
-      setBusy(true);
-      setErrorMessage(null);
-      try {
-        await client.initWorkspace(
-          initDir.trim(),
-          initName.trim(),
-          initTargetBot.trim() || null,
-          initPreset,
-          initFromImage.trim() || null,
-        );
-        await refreshWorkspace(initDir.trim());
-        pushToast(`새 공방 ${initName.trim()} 초기화 완료`, { tone: 'ok' });
-      } catch (err) {
-        setErrorMessage(String(err));
-      } finally {
-        setBusy(false);
-      }
-    },
-    [
-      client,
-      initDir,
-      initName,
-      initTargetBot,
+  async function handleCreateWorkspace(event: React.FormEvent) {
+    event.preventDefault();
+    if (!initDir.trim() || !initName.trim()) {
+      setErrorMessage('새 공방 폴더 경로와 이름을 모두 입력해 주세요.');
+      return;
+    }
+    await createWorkspace(
+      initDir.trim(),
+      initName.trim(),
+      initTargetBot.trim() || null,
       initPreset,
-      initFromImage,
-      setBusy,
-      setErrorMessage,
-      refreshWorkspace,
-      pushToast,
-    ],
-  );
+      initFromImage.trim() || null,
+    );
+  }
 
   const advanceToNextUnconfirmed = useCallback(
     (justLockedSlotId: string) => {
@@ -332,7 +337,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
       for (let step = 1; step < filteredSlots.length; step += 1) {
         const cand = filteredSlots[(startIdx + step) % filteredSlots.length];
         if (cand && cand.selection.state !== 'locked') {
-          setFocusedSlotId(cand.id);
+          setFocusedSlotId((current) => (current === justLockedSlotId ? cand.id : current));
           return;
         }
       }
@@ -354,8 +359,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
 
   const handleLock = useCallback(
     async (slot: StudioSlotView, candidateId: string) => {
-      advanceToNextUnconfirmed(slot.id);
-      await lockSlotCandidate(slot, candidateId);
+      if (await lockSlotCandidate(slot, candidateId)) advanceToNextUnconfirmed(slot.id);
     },
     [advanceToNextUnconfirmed, lockSlotCandidate],
   );
@@ -364,7 +368,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
     if (!snapshot) return;
     setPreflightOpen(true);
     const ok = await runPreflight(true);
-    if (!ok) {
+    if (ok === false) {
       setPreflightOpen(false);
     }
   }, [snapshot, runPreflight]);
@@ -385,8 +389,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
   );
 
   useEffect(() => {
-    if (!snapshot) return;
-    const valid = new Set(snapshot.slots.map((s) => s.id));
+    const valid = new Set(allSlots.map((s) => s.id));
     setSelectedSlotIds((prev) => {
       if (prev.size === 0) return prev;
       let changed = false;
@@ -400,7 +403,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
       }
       return changed ? next : prev;
     });
-  }, [snapshot]);
+  }, [allSlots]);
 
   useEffect(() => {
     if (lightboxOpen && !activeSlot) {
@@ -408,164 +411,35 @@ export function App({ client: injectedClient }: AppProps = {}) {
     }
   }, [lightboxOpen, activeSlot]);
 
-  useEffect(() => {
-    function onKeyDown(event: KeyboardEvent) {
-      if (event.metaKey || event.ctrlKey || event.altKey) return;
-      const target = event.target as HTMLElement | null;
-      const isTyping =
-        target &&
-        (target.tagName === 'INPUT' ||
-          target.tagName === 'TEXTAREA' ||
-          target.tagName === 'SELECT' ||
-          target.isContentEditable);
-
-      if (event.key === 'Escape') {
-        if (batchPopoverKind) {
-          setBatchPopoverKind(null);
-          return;
-        }
-        if (preflightOpen) {
-          setPreflightOpen(false);
-          return;
-        }
-        if (exportOpen) {
-          setExportOpen(false);
-          return;
-        }
-        if (lightboxOpen) {
-          setLightboxOpen(false);
-          return;
-        }
-        if (queueDrawerOpen) {
-          setQueueDrawerOpen(false);
-          return;
-        }
-        if (selectedSlotIds.size > 0) {
-          setSelectedSlotIds(new Set());
-          return;
-        }
-      }
-      if (isTyping || exportOpen || preflightOpen || batchPopoverKind) return;
-      if (lightboxOpen && lightboxMode === 'crop') return;
-
-      const isInteractiveControl = Boolean(
-        target &&
-          (target.tagName === 'BUTTON' ||
-            target.tagName === 'A' ||
-            target.closest('button, a, [role="button"], [role="tab"]')),
-      );
-
-      const current = activeSlot ?? filteredSlots[0] ?? null;
-      if (!current) return;
-
-      if (event.key >= '1' && event.key <= '9') {
-        const idx = Number(event.key) - 1;
-        const cand = current.candidates[idx];
-        if (cand) {
-          event.preventDefault();
-          setFocusedSlotId(current.id);
-          void handleSelectCandidate(current, cand.id);
-        }
-        return;
-      }
-
-      if (event.key === 'Enter') {
-        if (isInteractiveControl) return;
+  useReviewShortcuts(!anyModalOpen && !batchPopoverKind && !loading, (key, event) => {
+    if (key === 'escape') {
+      if (queueDrawerOpen) setQueueDrawerOpen(false);
+      else if (selectedSlotIds.size > 0) setSelectedSlotIds(new Set());
+      return;
+    }
+    const current = activeSlot ?? filteredSlots[0];
+    if (!current) return;
+    if (/^[1-9]$/.test(key)) {
+      const candidate = current.candidates[Number(key) - 1];
+      if (candidate && !busy) {
         event.preventDefault();
-        if (lightboxOpen) {
-          const cid = resolveActiveCandidateId(current);
-          if (cid) {
-            void handleLock(current, cid);
-          }
-        } else {
-          openSlotLightbox(current);
-        }
-        return;
+        setFocusedSlotId(current.id);
+        void handleSelectCandidate(current, candidate.id);
       }
-
-      if ((event.key === 'u' || event.key === 'U') && lightboxOpen) {
-        if (current.selection.state === 'locked') {
-          event.preventDefault();
-          void unlockSlot(current);
-        }
-        return;
-      }
-
-      if (event.key === 'r' || event.key === 'R') {
-        if (lightboxOpen) {
-          event.preventDefault();
-          void rerollSlot(current);
-          return;
-        }
-        if (activeSlot) {
-          event.preventDefault();
-          void rerollSlot(activeSlot);
-          return;
-        }
-        return;
-      }
-
-      if ((event.key === 'x' || event.key === 'X' || event.key === 'Delete') && lightboxOpen) {
-        const cid = resolveActiveCandidateId(current);
-        if (cid) {
-          event.preventDefault();
-          void rejectCandidate(current, cid);
-        }
-        return;
-      }
-
-      if (lightboxOpen) {
-        if (event.key === 'ArrowLeft') {
-          event.preventDefault();
-          navigateFiltered(-1);
-          return;
-        }
-        if (event.key === 'ArrowRight') {
-          event.preventDefault();
-          navigateFiltered(1);
-        }
-        return;
-      }
-
-      const dirMap: Record<string, 'up' | 'down' | 'left' | 'right'> = {
-        ArrowUp: 'up',
-        ArrowDown: 'down',
-        ArrowLeft: 'left',
-        ArrowRight: 'right',
-      };
-      const dir = dirMap[event.key];
-      if (dir) {
+    } else if (key === 'enter') {
+      event.preventDefault();
+      openSlotLightbox(current);
+    } else if (key === 'r' && activeSlot && !busy) {
+      event.preventDefault();
+      void rerollSlot(activeSlot);
+    } else {
+      const direction = BOARD_DIRECTIONS[key];
+      if (direction) {
         event.preventDefault();
-        const nextId = navigateBoardKey(dir, focusedSlotId, filteredSlots, matrixLayout);
-        if (nextId) {
-          setFocusedSlotId(nextId);
-        }
+        setFocusedSlotId(navigateBoardKey(direction, focusedSlotId, filteredSlots, matrixLayout));
       }
     }
-
-    window.addEventListener('keydown', onKeyDown);
-    return () => window.removeEventListener('keydown', onKeyDown);
-  }, [
-    activeSlot,
-    focusedSlotId,
-    filteredSlots,
-    matrixLayout,
-    lightboxOpen,
-    lightboxMode,
-    exportOpen,
-    preflightOpen,
-    queueDrawerOpen,
-    batchPopoverKind,
-    selectedSlotIds.size,
-    resolveActiveCandidateId,
-    openSlotLightbox,
-    handleSelectCandidate,
-    handleLock,
-    unlockSlot,
-    rerollSlot,
-    rejectCandidate,
-    navigateFiltered,
-  ]);
+  });
 
   const queueCounts = snapshot?.queue.counts;
   const activeQueueTotal = queueCounts
@@ -575,14 +449,15 @@ export function App({ client: injectedClient }: AppProps = {}) {
       queueCounts.cancelling +
       queueCounts.waiting_anchor
     : 0;
-  const hasMatrixAxes = Object.keys(snapshot?.axes ?? {}).length >= 2;
-  const hasActiveFilter = filter !== 'all' || anchorsOnly || query.trim().length > 0;
+  const hasMatrixAxes = Object.keys(axes).length >= 2;
+  const hasActiveFilter =
+    filter !== 'all' || scope !== 'all' || anchorsOnly || query.trim().length > 0;
   const selectedIdsArray = useMemo(() => Array.from(selectedSlotIds), [selectedSlotIds]);
   const selectedStagedCount = useMemo(() => {
-    if (!snapshot || selectedSlotIds.size === 0) return 0;
-    return snapshot.slots.filter((s) => selectedSlotIds.has(s.id) && s.selection.state === 'staged')
+    if (selectedSlotIds.size === 0) return 0;
+    return allSlots.filter((s) => selectedSlotIds.has(s.id) && s.selection.state === 'staged')
       .length;
-  }, [snapshot, selectedSlotIds]);
+  }, [allSlots, selectedSlotIds]);
 
   const canOpenEnqueuePopover = Boolean(
     snapshot && (snapshot.empty_slots > 0 || selectedSlotIds.size > 0),
@@ -688,6 +563,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
             className="btn-primary header-export-btn"
             disabled={!snapshot}
             onClick={() => {
+              setErrorMessage(null);
               setExportReport(null);
               setExportOpen(true);
             }}
@@ -772,6 +648,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
               ))}
             </div>
 
+            <ReviewScopeFilter slots={allSlots} scope={scope} onChange={setScope} />
             <label className="anchor-toggle">
               <input
                 type="checkbox"
@@ -875,8 +752,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 className="bar-action"
                 disabled={busy}
                 onClick={() => {
-                  void lockSelectedStaged(selectedIdsArray).then(() => {
-                    setSelectedSlotIds(new Set());
+                  void lockSelectedStaged(selectedIdsArray).then((saved) => {
+                    if (saved) setSelectedSlotIds(new Set());
                   });
                 }}
               >
@@ -916,7 +793,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
         </section>
       ) : null}
 
-      {errorMessage ? (
+      {errorMessage && !anyModalOpen ? (
         <div className="error-banner" role="alert">
           <div className="error-banner-body">
             <AlertTriangle size={16} />
@@ -1038,15 +915,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
           <div className="empty-state">
             <h2>조건에 맞는 슬롯이 없습니다</h2>
             <p>다른 상태 필터를 선택하거나 검색어를 지워 전체 슬롯을 확인해 보세요.</p>
-            <button
-              type="button"
-              className="btn-secondary"
-              onClick={() => {
-                setFilter('all');
-                setAnchorsOnly(false);
-                setQuery('');
-              }}
-            >
+            <button type="button" className="btn-secondary" onClick={resetFilters}>
               필터 초기화
             </button>
           </div>
@@ -1054,7 +923,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
           <SlotBoard
             slots={filteredSlots}
             allSlots={snapshot.slots}
-            axes={snapshot.axes ?? {}}
+            axes={axes}
             matrixLayout={matrixLayout}
             viewMode={viewMode}
             density={density}
@@ -1067,13 +936,11 @@ export function App({ client: injectedClient }: AppProps = {}) {
             liveProgressBySlot={liveProgressBySlot}
             onChangeRowAxis={setRowAxis}
             onChangeColAxis={setColAxis}
-            onPreviewCandidate={(slotId, candidateId) =>
-              setPreviewCandidateBySlot((prev) => ({ ...prev, [slotId]: candidateId }))
-            }
+            onPreviewCandidate={previewCandidate}
             onFocusSlot={setFocusedSlotId}
             onToggleSelectSlot={handleToggleSelectSlot}
             onOpenSlot={openSlotLightbox}
-            onCancelSlotJob={(slotId) => void cancelSlotJob(slotId)}
+            onCancelSlotJob={cancelSlotJob}
           />
         )}
       </main>
@@ -1087,6 +954,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
           open={queueDrawerOpen}
           queue={{
             ...snapshot.queue,
+            live_progress: Object.values(liveProgressBySlot)[0] ?? null,
             live_progress_by_slot: liveProgressBySlot,
           }}
           busy={busy}
@@ -1101,6 +969,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
       {snapshot && lightboxOpen && activeSlot ? (
         <LightboxModal
           slot={activeSlot}
+          allSlots={allSlots}
+          onInspectCandidate={openSlotById}
           slotIndex={activeSlotIndex}
           totalFiltered={filteredSlots.length}
           activeCandidateId={resolveActiveCandidateId(activeSlot)}
@@ -1118,19 +988,15 @@ export function App({ client: injectedClient }: AppProps = {}) {
           onReroll={(opts) => void rerollSlot(activeSlot, opts)}
           onReject={(cid) => void rejectCandidate(activeSlot, cid)}
           onUnreject={(cid) => unrejectCandidate(activeSlot.id, cid)}
-          onListRejected={() => client.listRejected(snapshot.workspace_dir, activeSlot.id)}
+          onListRejected={listRejected}
           onExplainSlot={explainSlot}
           onCancelSlotJob={() => void cancelSlotJob(activeSlot.id)}
           onSaveCrop={(crop) => saveCrop(activeSlot, crop)}
           onSaveCropBatch={(crop) => saveCropBatch(activeSlotGroup.ids, crop)}
           onNavigate={navigateFiltered}
-          onModeChange={setLightboxMode}
-          onClose={() => {
-            setLightboxMode('compare');
-            setLightboxOpen(false);
-          }}
-          toasts={toasts}
-          onDismissToast={dismissToast}
+          onClose={() => setLightboxOpen(false)}
+          toasts={modalToasts}
+          onDismissToast={dismissModalToast}
         />
       ) : null}
 
@@ -1142,10 +1008,11 @@ export function App({ client: injectedClient }: AppProps = {}) {
           stagedSlots={snapshot.staged_slots}
           busy={busy}
           report={exportReport}
+          onClearReport={() => setExportReport(null)}
           onRunExport={runExport}
           onClose={() => setExportOpen(false)}
-          toasts={toasts}
-          onDismissToast={dismissToast}
+          toasts={modalToasts}
+          onDismissToast={dismissModalToast}
         />
       ) : null}
 
@@ -1156,8 +1023,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
           summary={preflightSummary}
           onRerun={() => void handleRunPreflight()}
           onClose={() => setPreflightOpen(false)}
-          toasts={toasts}
-          onDismissToast={dismissToast}
+          toasts={modalToasts}
+          onDismissToast={dismissModalToast}
         />
       ) : null}
     </div>

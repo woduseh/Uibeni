@@ -702,7 +702,16 @@ impl ComfyUiClient {
                 local_path.display()
             ))
         })?;
-        let hash = sha256_hex(&bytes);
+        self.upload_image_bytes_cached(store, local_path, &bytes)
+    }
+
+    pub(crate) fn upload_image_bytes_cached(
+        &self,
+        store: &AtelierStore,
+        local_path: &Path,
+        bytes: &[u8],
+    ) -> Result<String> {
+        let hash = sha256_hex(bytes);
         let cache_key = format!("{}::{}", self.base_url, hash);
 
         if let Some(hit) = store.get_upload_cache(&cache_key)? {
@@ -727,7 +736,7 @@ impl ComfyUiClient {
             }
         }
 
-        let ext = detect_image_ext(&bytes)
+        let ext = detect_image_ext(bytes)
             .or_else(|| {
                 local_path.extension().and_then(|e| e.to_str()).map(|e| {
                     match e.to_ascii_lowercase().as_str() {
@@ -745,7 +754,7 @@ impl ComfyUiClient {
         };
         let remote_filename = format!("uibeni_{}.{ext}", &hash[..16]);
         let boundary = format!("----uibeni{}", uuid::Uuid::new_v4().simple());
-        let multipart = build_multipart_image(&boundary, &remote_filename, mime, &bytes);
+        let multipart = build_multipart_image(&boundary, &remote_filename, mime, bytes);
 
         let url = self.url("upload/image");
         let mut req = self.agent.post(&url).header(
@@ -1081,19 +1090,28 @@ impl ComfyUiClient {
     pub fn is_prompt_in_queue(&self, prompt_id: &str) -> Result<bool> {
         let (status, body) = self.get_bytes("queue", MAX_JSON_BYTES)?;
         if !(200..300).contains(&status) {
-            return Ok(false);
+            return Err(UibeniError::Backend {
+                backend: "comfyui",
+                code: "COMFYUI_HTTP_ERROR".to_string(),
+                message: format!("GET /queue returned HTTP {status}"),
+                uncertain: true,
+            });
         }
-        let Ok(parsed) = serde_json::from_slice::<Value>(&body) else {
-            return Ok(false);
-        };
+        let parsed: Value = serde_json::from_slice(&body)?;
         for key in ["queue_running", "queue_pending"] {
-            if let Some(arr) = parsed.get(key).and_then(Value::as_array) {
-                for entry in arr {
-                    if let Some(tuple) = entry.as_array() {
-                        if tuple.get(1).and_then(Value::as_str) == Some(prompt_id) {
-                            return Ok(true);
-                        }
-                    }
+            let invalid = || UibeniError::Backend {
+                backend: "comfyui",
+                code: "COMFYUI_RESPONSE_INVALID".to_string(),
+                message: format!("GET /queue returned invalid or missing {key}"),
+                uncertain: true,
+            };
+            let entries = parsed
+                .get(key)
+                .and_then(Value::as_array)
+                .ok_or_else(invalid)?;
+            for entry in entries {
+                if entry.get(1).and_then(Value::as_str).ok_or_else(invalid)? == prompt_id {
+                    return Ok(true);
                 }
             }
         }

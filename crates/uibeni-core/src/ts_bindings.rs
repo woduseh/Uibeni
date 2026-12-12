@@ -28,6 +28,7 @@ fn render_generated_ts() -> String {
         LivePreviewEvent::decl(&cfg),
         JobRecord::decl(&cfg),
         StudioCandidateView::decl(&cfg),
+        crate::service::PublishState::decl(&cfg),
         StudioSlotView::decl(&cfg),
         StudioQueueSummary::decl(&cfg),
         StudioSnapshot::decl(&cfg),

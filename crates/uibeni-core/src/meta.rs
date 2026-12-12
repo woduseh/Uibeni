@@ -81,6 +81,10 @@ pub struct ImageMetadataReport {
 }
 
 pub fn inspect_image_metadata_path(path: &Path) -> Result<ImageMetadataReport> {
+    inspect_image_metadata_bytes(&read_image_for_inspection(path)?)
+}
+
+pub(crate) fn read_image_for_inspection(path: &Path) -> Result<Vec<u8>> {
     let meta = fs::metadata(path).map_err(|err| {
         UibeniError::Codec(format!("failed to read image '{}': {err}", path.display()))
     })?;
@@ -91,8 +95,7 @@ pub fn inspect_image_metadata_path(path: &Path) -> Result<ImageMetadataReport> {
             MAX_IMAGE_FILE_BYTES / (1024 * 1024)
         )));
     }
-    let bytes = fs::read(path)?;
-    inspect_image_metadata_bytes(&bytes)
+    Ok(fs::read(path)?)
 }
 
 pub fn inspect_image_metadata_bytes(bytes: &[u8]) -> Result<ImageMetadataReport> {

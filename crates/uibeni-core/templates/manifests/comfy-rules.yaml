@@ -1,0 +1,38 @@
+rules:
+  - name: anchor-defaults
+    role: inline
+    profile: profiles/comfy-anchor.yaml
+    id_template: "Char_{{outfit.id}}_default"
+    matrix:
+      outfit: all
+    vars:
+      outfit_tags: "{{outfit.tags}}"
+      outfit_natural: "{{outfit.natural}}"
+      emotion_tags: "calm neutral expression, gentle gaze"
+      emotion_natural: "a calm neutral expression looking gently toward the viewer"
+
+  - name: derived-emotions
+    role: inline
+    profile: profiles/comfy-emotion.yaml
+    id_template: "Char_{{outfit.id}}_{{emotion.id}}"
+    matrix:
+      outfit: all
+      emotion:
+        exclude: [default]
+    vars:
+      outfit_tags: "{{outfit.tags}}"
+      outfit_natural: "{{outfit.natural}}"
+      emotion_tags: "{{emotion.tags}}"
+      emotion_natural: "{{emotion.natural}}"
+      anchor: "@winner(Char_{{outfit.id}}_default)"
+
+  - name: main-icon
+    role: icon
+    profile: profiles/comfy-emotion.yaml
+    id_template: "Char_Main_Icon"
+    vars:
+      outfit_tags: "navy blazer school uniform, upper body portrait"
+      outfit_natural: "close-up head-and-shoulders portrait in a navy blazer school uniform"
+      emotion_tags: "gentle smile, looking at viewer"
+      emotion_natural: "a warm gentle smile looking straight at the viewer"
+      anchor: "@winner(Char_School_default)"

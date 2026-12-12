@@ -19,13 +19,7 @@ use std::{
 pub const UIBENI_RUNTIME_DIR: &str = ".uibeni";
 pub const QUEUE_DB_FILENAME: &str = "queue.db";
 pub const DEFAULT_LEASE_TTL_MS: i64 = 15_000;
-pub const SCHEMA_VERSION: i32 = 5;
-
-pub(super) const JOB_SELECT_COLS: &str =
-    "id, batch_id, slot_id, profile_path, backend, sample_index, seed,
-    status, depends_on_json, estimated_anlas, remote_job_id, candidate_id,
-    error_code, error_message, diagnostic_json, created_at, updated_at,
-    batch_size, stage, parent_candidate_id, params_override_json, auto_stage";
+pub const SCHEMA_VERSION: i32 = 6;
 
 pub(super) const CANDIDATE_SELECT_COLS: &str =
     "id, slot_id, job_id, backend, profile_path, file_rel_path,
@@ -203,6 +197,8 @@ pub struct JobRecord {
     pub status: JobStatus,
     pub depends_on: Vec<String>,
     pub estimated_anlas: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_hash: Option<String>,
     #[serde(default = "default_job_batch_size")]
     pub batch_size: u32,
     #[serde(default = "default_job_stage")]
@@ -236,6 +232,7 @@ pub struct NewJobInput {
     pub seed: u64,
     pub depends_on: Vec<String>,
     pub estimated_anlas: u32,
+    pub input_hash: Option<String>,
     pub batch_size: u32,
     pub stage: String,
     pub parent_candidate_id: Option<String>,
@@ -349,6 +346,8 @@ pub struct ExportLedgerEntry {
     pub slot_id: String,
     pub candidate_id: String,
     pub input_hash: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_sha256: Option<String>,
     pub format: String,
     pub width: u32,
     pub height: u32,
@@ -417,28 +416,15 @@ pub fn queue_db_path(workspace_dir: &Path) -> PathBuf {
 impl AtelierStore {
     pub fn open(workspace_dir: &Path) -> Result<Self> {
         let rt = runtime_dir(workspace_dir);
-        let cands_dir = rt.join("candidates");
-        let sheets_dir = rt.join("sheets");
-        let thumbs_dir = rt.join("thumbs");
-        if !cands_dir.is_dir() {
-            fs::create_dir_all(&cands_dir)?;
+        fs::create_dir_all(&rt)?;
+        let store = Self::open_rw(
+            workspace_dir,
+            Connection::open(queue_db_path(workspace_dir))?,
+        )?;
+        for name in ["candidates", "sheets", "thumbs"] {
+            fs::create_dir_all(rt.join(name))?;
         }
-        if !sheets_dir.is_dir() {
-            fs::create_dir_all(&sheets_dir)?;
-        }
-        if !thumbs_dir.is_dir() {
-            fs::create_dir_all(&thumbs_dir)?;
-        }
-
-        let db_path = queue_db_path(workspace_dir);
-        let conn = Connection::open(&db_path)?;
-        configure_rw_connection(&conn)?;
-        ensure_schema_current(&conn)?;
-
-        Ok(Self {
-            workspace_dir: workspace_dir.to_path_buf(),
-            conn,
-        })
+        Ok(store)
     }
 
     pub fn open_if_exists(workspace_dir: &Path) -> Result<Option<Self>> {
@@ -446,13 +432,30 @@ impl AtelierStore {
         if !db_path.is_file() {
             return Ok(None);
         }
-        let conn = Connection::open(&db_path)?;
-        configure_rw_connection(&conn)?;
-        ensure_schema_current(&conn)?;
-        Ok(Some(Self {
+        let conn = Connection::open_with_flags(&db_path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        Self::open_rw(workspace_dir, conn).map(Some)
+    }
+
+    fn open_rw(workspace_dir: &Path, conn: Connection) -> Result<Self> {
+        conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+        let version = check_write_version(&conn)?;
+        conn.execute_batch(
+            "PRAGMA journal_mode = WAL;
+             PRAGMA synchronous = NORMAL;
+             PRAGMA foreign_keys = ON;",
+        )?;
+        let mut store = Self {
             workspace_dir: workspace_dir.to_path_buf(),
             conn,
-        }))
+        };
+        if version < SCHEMA_VERSION {
+            let tx = store.write_tx()?;
+            if check_write_version(&tx)? < SCHEMA_VERSION {
+                init_and_migrate_schema(&tx)?;
+            }
+            tx.commit()?;
+        }
+        Ok(store)
     }
 
     pub fn open_read_only(workspace_dir: &Path) -> Result<Option<Self>> {
@@ -463,17 +466,6 @@ impl AtelierStore {
         let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
         let conn = Connection::open_with_flags(&db_path, flags)?;
         configure_ro_connection(&conn)?;
-        let ver = read_user_version(&conn)?;
-        if ver < SCHEMA_VERSION {
-            drop(conn);
-            let _ = Self::open_if_exists(workspace_dir)?;
-            let upgraded = Connection::open_with_flags(&db_path, flags)?;
-            configure_ro_connection(&upgraded)?;
-            return Ok(Some(Self {
-                workspace_dir: workspace_dir.to_path_buf(),
-                conn: upgraded,
-            }));
-        }
         Ok(Some(Self {
             workspace_dir: workspace_dir.to_path_buf(),
             conn,
@@ -490,6 +482,18 @@ impl AtelierStore {
 
     pub fn runtime_dir(&self) -> PathBuf {
         runtime_dir(&self.workspace_dir)
+    }
+
+    pub fn quick_check(&self) -> Result<()> {
+        let result: String = self
+            .conn
+            .query_row("PRAGMA quick_check(1)", [], |row| row.get(0))?;
+        if result != "ok" {
+            return Err(UibeniError::Database(format!(
+                "queue.db quick_check: {result}"
+            )));
+        }
+        Ok(())
     }
 
     #[expect(clippy::disallowed_methods)]
@@ -569,16 +573,6 @@ impl AtelierStore {
     }
 }
 
-fn configure_rw_connection(conn: &Connection) -> Result<()> {
-    conn.execute_batch(
-        "PRAGMA busy_timeout = 5000;
-         PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;
-         PRAGMA foreign_keys = ON;",
-    )?;
-    Ok(())
-}
-
 fn configure_ro_connection(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "PRAGMA busy_timeout = 5000;
@@ -592,21 +586,22 @@ fn read_user_version(conn: &Connection) -> Result<i32> {
     Ok(ver)
 }
 
-fn ensure_schema_current(conn: &Connection) -> Result<()> {
-    if read_user_version(conn)? >= SCHEMA_VERSION {
-        return Ok(());
+fn check_write_version(conn: &Connection) -> Result<i32> {
+    let version = read_user_version(conn)?;
+    if version > SCHEMA_VERSION {
+        return Err(UibeniError::Database(format!(
+            "queue.db schema {version} is newer than supported schema {SCHEMA_VERSION}; update Uibeni before writing"
+        )));
     }
-    init_and_migrate_schema(conn)
+    Ok(version)
 }
 
-fn init_and_migrate_schema(conn: &Connection) -> Result<()> {
+fn init_and_migrate_schema(conn: &rusqlite::Transaction<'_>) -> Result<()> {
     conn.execute_batch(
-        "BEGIN IMMEDIATE;
-         CREATE TABLE IF NOT EXISTS schema_meta (
+        "CREATE TABLE IF NOT EXISTS schema_meta (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
          );
-         INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('schema_version', '5');
          INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('queue_paused', '0');
          INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('studio_rev', '1');
 
@@ -632,7 +627,8 @@ fn init_and_migrate_schema(conn: &Connection) -> Result<()> {
             stage TEXT NOT NULL DEFAULT 'final',
             parent_candidate_id TEXT,
             params_override_json TEXT,
-            auto_stage INTEGER NOT NULL DEFAULT 0
+            auto_stage INTEGER NOT NULL DEFAULT 0,
+            input_hash TEXT
          );
 
          CREATE TABLE IF NOT EXISTS candidates (
@@ -677,20 +673,6 @@ fn init_and_migrate_schema(conn: &Connection) -> Result<()> {
             event_token TEXT
          );
 
-         CREATE TABLE IF NOT EXISTS export_ledger (
-            target_bot_dir TEXT NOT NULL,
-            output_rel_path TEXT NOT NULL,
-            slot_id TEXT NOT NULL,
-            candidate_id TEXT NOT NULL,
-            input_hash TEXT NOT NULL,
-            format TEXT NOT NULL,
-            width INTEGER NOT NULL,
-            height INTEGER NOT NULL,
-            bytes INTEGER NOT NULL,
-            updated_at INTEGER NOT NULL,
-            PRIMARY KEY (target_bot_dir, output_rel_path)
-         );
-
          CREATE TABLE IF NOT EXISTS upload_cache (
             cache_key TEXT PRIMARY KEY,
             name TEXT NOT NULL,
@@ -699,93 +681,89 @@ fn init_and_migrate_schema(conn: &Connection) -> Result<()> {
          );",
     )?;
 
-    let migrate_res = (|| -> Result<()> {
-        ensure_table_columns(
-            conn,
-            "jobs",
-            &[
-                ("batch_size", "INTEGER NOT NULL DEFAULT 1"),
-                ("stage", "TEXT NOT NULL DEFAULT 'final'"),
-                ("parent_candidate_id", "TEXT"),
-                ("params_override_json", "TEXT"),
-                ("auto_stage", "INTEGER NOT NULL DEFAULT 0"),
-            ],
-        )?;
-        ensure_table_columns(
-            conn,
-            "candidates",
-            &[
-                ("dhash", "INTEGER"),
-                ("sharpness", "REAL"),
-                ("stage", "TEXT NOT NULL DEFAULT 'final'"),
-                ("parent_candidate_id", "TEXT"),
-                ("generation_hop", "INTEGER NOT NULL DEFAULT 0"),
-                ("recipe_json", "TEXT"),
-            ],
-        )?;
-        ensure_table_columns(
-            conn,
-            "worker_lease",
-            &[("event_port", "INTEGER"), ("event_token", "TEXT")],
-        )?;
-        migrate_export_ledger_v5(conn)?;
+    ensure_table_columns(
+        conn,
+        "jobs",
+        &[
+            ("batch_size", "INTEGER NOT NULL DEFAULT 1"),
+            ("stage", "TEXT NOT NULL DEFAULT 'final'"),
+            ("parent_candidate_id", "TEXT"),
+            ("params_override_json", "TEXT"),
+            ("auto_stage", "INTEGER NOT NULL DEFAULT 0"),
+            ("input_hash", "TEXT"),
+        ],
+    )?;
+    ensure_table_columns(
+        conn,
+        "candidates",
+        &[
+            ("dhash", "INTEGER"),
+            ("sharpness", "REAL"),
+            ("stage", "TEXT NOT NULL DEFAULT 'final'"),
+            ("parent_candidate_id", "TEXT"),
+            ("generation_hop", "INTEGER NOT NULL DEFAULT 0"),
+            ("recipe_json", "TEXT"),
+        ],
+    )?;
+    ensure_table_columns(
+        conn,
+        "worker_lease",
+        &[("event_port", "INTEGER"), ("event_token", "TEXT")],
+    )?;
+    migrate_export_ledger(conn)?;
 
-        conn.execute_batch(
-            "CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs (status, created_at);
-             CREATE INDEX IF NOT EXISTS idx_jobs_status_backend_created ON jobs (status, backend, created_at);
-             CREATE INDEX IF NOT EXISTS idx_jobs_batch ON jobs (batch_id, created_at);
-             CREATE INDEX IF NOT EXISTS idx_jobs_slot ON jobs (slot_id, created_at);
-             CREATE INDEX IF NOT EXISTS idx_jobs_updated ON jobs (updated_at DESC);
-             CREATE INDEX IF NOT EXISTS idx_candidates_slot ON candidates (slot_id, created_at);
-             CREATE INDEX IF NOT EXISTS idx_candidates_slot_rejected ON candidates (slot_id, rejected, created_at);
-             CREATE INDEX IF NOT EXISTS idx_candidates_sha256 ON candidates (sha256);
-             CREATE INDEX IF NOT EXISTS idx_candidates_job ON candidates (job_id);
-             INSERT INTO schema_meta (key, value) VALUES ('schema_version', '5')
-               ON CONFLICT(key) DO UPDATE SET value = '5';
-             PRAGMA user_version = 5;",
-        )?;
-        Ok(())
-    })();
-
-    match migrate_res {
-        Ok(()) => {
-            conn.execute_batch("COMMIT;")?;
-            Ok(())
-        }
-        Err(err) => {
-            let _ = conn.execute_batch("ROLLBACK;");
-            Err(err)
-        }
-    }
+    conn.execute_batch(
+        "CREATE INDEX IF NOT EXISTS idx_jobs_status_created ON jobs (status, created_at);
+         CREATE INDEX IF NOT EXISTS idx_jobs_status_backend_created ON jobs (status, backend, created_at);
+         CREATE INDEX IF NOT EXISTS idx_jobs_batch ON jobs (batch_id, created_at);
+         CREATE INDEX IF NOT EXISTS idx_jobs_slot ON jobs (slot_id, created_at);
+         CREATE INDEX IF NOT EXISTS idx_jobs_updated ON jobs (updated_at DESC);
+         CREATE INDEX IF NOT EXISTS idx_candidates_slot ON candidates (slot_id, created_at);
+         CREATE INDEX IF NOT EXISTS idx_candidates_slot_rejected ON candidates (slot_id, rejected, created_at);
+         CREATE INDEX IF NOT EXISTS idx_candidates_sha256 ON candidates (sha256);
+         CREATE INDEX IF NOT EXISTS idx_candidates_job ON candidates (job_id);",
+    )?;
+    conn.execute(
+        "INSERT INTO schema_meta (key, value) VALUES ('schema_version', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+        [SCHEMA_VERSION.to_string()],
+    )?;
+    conn.pragma_update(None, "user_version", SCHEMA_VERSION)?;
+    Ok(())
 }
 
-fn migrate_export_ledger_v5(conn: &Connection) -> Result<()> {
-    let mut has_target_dir = false;
-    {
-        let mut stmt = conn.prepare("PRAGMA table_info(export_ledger)")?;
-        let rows = stmt.query_map([], |row| row.get::<_, String>(1))?;
-        for row in rows {
-            if row? == "target_bot_dir" {
-                has_target_dir = true;
-            }
-        }
+fn migrate_export_ledger(conn: &rusqlite::Transaction<'_>) -> Result<()> {
+    let unscoped = conn.table_exists(None, "export_ledger")?
+        && !conn.column_exists(None, "export_ledger", "target_bot_dir")?;
+    if unscoped {
+        conn.execute_batch("ALTER TABLE export_ledger RENAME TO export_ledger_unscoped;")?;
     }
-    if !has_target_dir {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS export_ledger (
+            target_bot_dir TEXT NOT NULL,
+            output_rel_path TEXT NOT NULL,
+            slot_id TEXT NOT NULL,
+            candidate_id TEXT NOT NULL,
+            input_hash TEXT NOT NULL,
+            output_sha256 TEXT,
+            format TEXT NOT NULL,
+            width INTEGER NOT NULL,
+            height INTEGER NOT NULL,
+            bytes INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            PRIMARY KEY (target_bot_dir, output_rel_path)
+         );",
+    )?;
+    ensure_table_columns(conn, "export_ledger", &[("output_sha256", "TEXT")])?;
+    if unscoped {
+        // v4 never recorded the target. Its history must not authorize overwrites or pruning.
         conn.execute_batch(
-            "DROP TABLE IF EXISTS export_ledger;
-             CREATE TABLE export_ledger (
-                target_bot_dir TEXT NOT NULL,
-                output_rel_path TEXT NOT NULL,
-                slot_id TEXT NOT NULL,
-                candidate_id TEXT NOT NULL,
-                input_hash TEXT NOT NULL,
-                format TEXT NOT NULL,
-                width INTEGER NOT NULL,
-                height INTEGER NOT NULL,
-                bytes INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL,
-                PRIMARY KEY (target_bot_dir, output_rel_path)
-             );",
+            "INSERT INTO export_ledger (
+                target_bot_dir, output_rel_path, slot_id, candidate_id, input_hash,
+                format, width, height, bytes, updated_at
+             ) SELECT '', output_rel_path, slot_id, candidate_id, input_hash,
+                format, width, height, bytes, updated_at FROM export_ledger_unscoped;
+             DROP TABLE export_ledger_unscoped;",
         )?;
     }
     Ok(())
@@ -947,43 +925,50 @@ pub(super) fn load_selected_slot_set(tx: &rusqlite::Transaction<'_>) -> Result<B
 }
 
 pub(super) fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRecord> {
-    let status_raw: String = row.get(7)?;
+    let status_col = row.as_ref().column_index("status")?;
+    let status_raw: String = row.get(status_col)?;
     let status = JobStatus::parse(&status_raw).map_err(|err| {
-        rusqlite::Error::FromSqlConversionFailure(7, rusqlite::types::Type::Text, Box::new(err))
+        rusqlite::Error::FromSqlConversionFailure(
+            status_col,
+            rusqlite::types::Type::Text,
+            Box::new(err),
+        )
     })?;
-    let deps_raw: String = row.get(8)?;
-    let depends_on: Vec<String> = serde_json::from_str(&deps_raw).unwrap_or_default();
-    let diag_raw: Option<String> = row.get(14)?;
+    let deps_raw: String = row.get("depends_on_json")?;
+    let depends_on = serde_json::from_str(&deps_raw).unwrap_or_default();
+    let diag_raw: Option<String> = row.get("diagnostic_json")?;
     let diagnostic = diag_raw.and_then(|s| serde_json::from_str(&s).ok());
-    let override_raw: Option<String> = row.get(20)?;
+    let override_raw: Option<String> = row.get("params_override_json")?;
     let params_override = override_raw.and_then(|s| serde_json::from_str(&s).ok());
-    let auto_stage = row.get::<_, i64>(21).unwrap_or(0) != 0;
+    let input_hash = match row.get("input_hash") {
+        Err(rusqlite::Error::InvalidColumnName(_)) => None,
+        result => result?,
+    };
 
     Ok(JobRecord {
-        id: row.get(0)?,
-        batch_id: row.get(1)?,
-        slot_id: row.get(2)?,
-        profile_path: row.get(3)?,
-        backend: row.get(4)?,
-        sample_index: row.get::<_, i64>(5)? as u32,
-        seed: row.get::<_, i64>(6)? as u64,
+        id: row.get("id")?,
+        batch_id: row.get("batch_id")?,
+        slot_id: row.get("slot_id")?,
+        profile_path: row.get("profile_path")?,
+        backend: row.get("backend")?,
+        sample_index: row.get("sample_index")?,
+        seed: row.get::<_, i64>("seed")? as u64,
         status,
         depends_on,
-        estimated_anlas: row.get::<_, i64>(9)? as u32,
-        remote_job_id: row.get(10)?,
-        candidate_id: row.get(11)?,
-        error_code: row.get(12)?,
-        error_message: row.get(13)?,
+        estimated_anlas: row.get("estimated_anlas")?,
+        input_hash,
+        remote_job_id: row.get("remote_job_id")?,
+        candidate_id: row.get("candidate_id")?,
+        error_code: row.get("error_code")?,
+        error_message: row.get("error_message")?,
         diagnostic,
-        created_at: row.get(15)?,
-        updated_at: row.get(16)?,
-        batch_size: row.get::<_, i64>(17).unwrap_or(1).max(1) as u32,
-        stage: row
-            .get::<_, String>(18)
-            .unwrap_or_else(|_| "final".to_string()),
-        parent_candidate_id: row.get(19)?,
+        created_at: row.get("created_at")?,
+        updated_at: row.get("updated_at")?,
+        batch_size: row.get::<_, u32>("batch_size")?.max(1),
+        stage: row.get("stage")?,
+        parent_candidate_id: row.get("parent_candidate_id")?,
         params_override,
-        auto_stage,
+        auto_stage: row.get("auto_stage")?,
     })
 }
 
@@ -1105,12 +1090,247 @@ mod tests {
             seed: 100,
             depends_on: deps.into_iter().map(String::from).collect(),
             estimated_anlas: 0,
+            input_hash: None,
             batch_size: 1,
             stage: "final".to_string(),
             parent_candidate_id: None,
             params_override: None,
             auto_stage: false,
         }
+    }
+
+    fn legacy_workspace(dir: &Path, version: i32) {
+        crate::init_workspace_with_options(
+            dir,
+            "legacy",
+            Some("bot"),
+            crate::InitPreset::default(),
+        )
+        .unwrap();
+        let mut store = AtelierStore::open(dir).unwrap();
+        let mut job = sample_job("old", "Hero", "novelai", vec![]);
+        job.auto_stage = true;
+        store.enqueue_batch(&[job]).unwrap();
+        store
+            .insert_candidate_standalone(&sample_candidate("c", "Hero"))
+            .unwrap();
+        store.lock_pick("Hero", "c").unwrap();
+        store
+            .conn
+            .execute_batch("ALTER TABLE jobs DROP COLUMN input_hash;")
+            .unwrap();
+        if version == 4 {
+            store.conn.execute_batch(
+                "DROP TABLE export_ledger;
+                 CREATE TABLE export_ledger (
+                     output_rel_path TEXT PRIMARY KEY,
+                     slot_id TEXT NOT NULL, candidate_id TEXT NOT NULL, input_hash TEXT NOT NULL,
+                     format TEXT NOT NULL, width INTEGER NOT NULL, height INTEGER NOT NULL,
+                     bytes INTEGER NOT NULL, updated_at INTEGER NOT NULL
+                 );
+                 INSERT INTO export_ledger VALUES ('assets/hero.webp', 'Hero', 'c', 'source', 'webp', 10, 20, 30, 40);"
+            ).unwrap();
+        } else {
+            store.conn.execute_batch(
+                "ALTER TABLE export_ledger DROP COLUMN output_sha256;
+                 INSERT INTO export_ledger VALUES ('bot', 'assets/hero.webp', 'Hero', 'c', 'source', 'webp', 10, 20, 30, 40);"
+            ).unwrap();
+        }
+        store
+            .conn
+            .execute(
+                "UPDATE schema_meta SET value = ?1 WHERE key = 'schema_version'",
+                [version.to_string()],
+            )
+            .unwrap();
+        store
+            .conn
+            .pragma_update(None, "user_version", version)
+            .unwrap();
+    }
+
+    #[test]
+    fn legacy_reads_never_migrate_and_writes_preserve_ledger_ownership() {
+        for version in [4, 5] {
+            let temp = tempdir().unwrap();
+            let dir = temp.path();
+            legacy_workspace(dir, version);
+            let before = fs::read(queue_db_path(dir)).unwrap();
+            crate::service::review_summary(&crate::service::ReviewRequest {
+                workspace_dir: dir.to_string_lossy().into_owned(),
+                action: crate::service::ReviewAction::Summary,
+                ..Default::default()
+            })
+            .unwrap();
+            crate::export::export_workspace(
+                dir,
+                &crate::export::ExportOptions {
+                    dry_run: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            let ro = AtelierStore::open_read_only(dir).unwrap().unwrap();
+            assert_eq!(read_user_version(&ro.conn).unwrap(), version);
+            ro.quick_check().unwrap();
+            assert_eq!(
+                ro.unscoped_export_count().unwrap(),
+                usize::from(version == 4)
+            );
+            let snapshot = ro.read_snapshot_bundle().unwrap();
+            assert_eq!(snapshot.recent_jobs[0].input_hash, None);
+            assert!(snapshot.recent_jobs[0].auto_stage);
+            let before_ledger = ro.load_export_ledger("bot").unwrap();
+            if version == 4 {
+                assert!(before_ledger.is_empty());
+            } else {
+                assert_eq!(before_ledger["assets/hero.webp"].output_sha256, None);
+            }
+            drop(ro);
+            assert_eq!(fs::read(queue_db_path(dir)).unwrap(), before);
+
+            let mut upgraded = AtelierStore::open_if_exists(dir).unwrap().unwrap();
+            assert_eq!(read_user_version(&upgraded.conn).unwrap(), SCHEMA_VERSION);
+            upgraded.quick_check().unwrap();
+            assert_eq!(
+                upgraded.unscoped_export_count().unwrap(),
+                usize::from(version == 4)
+            );
+            assert_eq!(upgraded.load_export_ledger("bot").unwrap(), before_ledger);
+            assert!(upgraded.load_export_ledger("other-bot").unwrap().is_empty());
+            assert_eq!(
+                upgraded.get_selection("Hero").unwrap().state.candidate_id(),
+                Some("c")
+            );
+            assert_eq!(upgraded.get_job("old").unwrap().unwrap().input_hash, None);
+            let owner = if version == 4 { "" } else { "bot" };
+            let preserved: i64 = upgraded.conn.query_row(
+                "SELECT count(*) FROM export_ledger WHERE target_bot_dir = ?1 AND output_rel_path = 'assets/hero.webp'
+                 AND slot_id = 'Hero' AND candidate_id = 'c' AND input_hash = 'source' AND format = 'webp'
+                 AND width = 10 AND height = 20 AND bytes = 30 AND updated_at = 40 AND output_sha256 IS NULL",
+                [owner], |row| row.get(0)
+            ).unwrap();
+            assert_eq!(preserved, 1);
+            let mut new_job = sample_job("new", "Other", "novelai", vec![]);
+            new_job.input_hash = Some("new-input".into());
+            upgraded.enqueue_batch(&[new_job]).unwrap();
+            drop(upgraded);
+            let reopened = AtelierStore::open(dir).unwrap();
+            assert_eq!(
+                reopened
+                    .get_job("new")
+                    .unwrap()
+                    .unwrap()
+                    .input_hash
+                    .as_deref(),
+                Some("new-input")
+            );
+        }
+    }
+
+    #[test]
+    fn queue_diagnostics_do_not_initialize_an_empty_database() {
+        let temp = tempdir().unwrap();
+        fs::create_dir_all(runtime_dir(temp.path())).unwrap();
+        let path = queue_db_path(temp.path());
+        fs::write(&path, []).unwrap();
+        let store = AtelierStore::open_read_only(temp.path()).unwrap().unwrap();
+        store.quick_check().unwrap();
+        assert_eq!(store.unscoped_export_count().unwrap(), 0);
+        drop(store);
+        assert_eq!(fs::metadata(path).unwrap().len(), 0);
+    }
+
+    #[test]
+    fn failed_legacy_upgrade_rolls_back_and_future_schemas_are_never_written() {
+        let temp = tempdir().unwrap();
+        let dir = temp.path();
+        legacy_workspace(dir, 4);
+        let db_path = queue_db_path(dir);
+        let conn = Connection::open(&db_path).unwrap();
+        conn.execute_batch("ALTER TABLE export_ledger RENAME COLUMN format TO unknown_format;")
+            .unwrap();
+        assert!(AtelierStore::open(dir).is_err());
+        assert_eq!(read_user_version(&conn).unwrap(), 4);
+        let preserved: String = conn
+            .query_row("SELECT unknown_format FROM export_ledger", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(preserved, "webp");
+        assert!(conn.prepare("SELECT input_hash FROM jobs").is_err());
+        conn.pragma_update(None, "user_version", SCHEMA_VERSION + 1)
+            .unwrap();
+        drop(conn);
+        let before = fs::read(&db_path).unwrap();
+        assert!(AtelierStore::open(dir).is_err());
+        assert!(AtelierStore::open_if_exists(dir).is_err());
+        assert_eq!(fs::read(&db_path).unwrap(), before);
+    }
+
+    #[test]
+    fn ledger_hashes_and_obsolete_paths_commit_together_per_target() {
+        let dir = tempdir().unwrap();
+        let mut store = AtelierStore::open(dir.path()).unwrap();
+        let mut entry = ExportLedgerEntry {
+            target_bot_dir: "bot".into(),
+            output_rel_path: "assets/hero.webp".into(),
+            slot_id: "Hero".into(),
+            candidate_id: "c".into(),
+            input_hash: "input".into(),
+            output_sha256: Some("hash-1".into()),
+            format: "webp".into(),
+            width: 10,
+            height: 20,
+            bytes: 30,
+            updated_at: 40,
+        };
+        let rev = store.studio_rev().unwrap();
+        store
+            .apply_export_ledger_changes(
+                "bot",
+                std::slice::from_ref(&entry),
+                &[],
+                Some("profile-1"),
+            )
+            .unwrap();
+        assert_eq!(store.studio_rev().unwrap(), rev + 1);
+        assert_eq!(
+            store.load_export_ledger("bot").unwrap()[&entry.output_rel_path],
+            entry
+        );
+        assert_eq!(store.export_profile_sha256("other-bot").unwrap(), None);
+        store.conn.execute_batch(
+            "CREATE TRIGGER fail_profile BEFORE INSERT ON schema_meta WHEN NEW.value = 'profile-2'
+             BEGIN SELECT RAISE(ABORT, 'simulated profile write failure'); END;"
+        ).unwrap();
+        let obsolete = [entry.output_rel_path.clone()];
+        entry.output_rel_path = "assets/Hero.webp".into();
+        entry.output_sha256 = Some("hash-2".into());
+        assert!(store
+            .apply_export_ledger_changes(
+                "bot",
+                std::slice::from_ref(&entry),
+                &obsolete,
+                Some("profile-2")
+            )
+            .is_err());
+        assert_eq!(store.studio_rev().unwrap(), rev + 1);
+        let ledger = store.load_export_ledger("bot").unwrap();
+        assert_eq!(ledger.len(), 1);
+        assert_eq!(
+            ledger[&obsolete[0]].output_sha256.as_deref(),
+            Some("hash-1")
+        );
+        store
+            .apply_export_ledger_changes("bot", std::slice::from_ref(&entry), &obsolete, None)
+            .unwrap();
+        assert_eq!(store.studio_rev().unwrap(), rev + 2);
+        let ledger = store.load_export_ledger("bot").unwrap();
+        assert_eq!(ledger.len(), 1);
+        assert_eq!(ledger[&entry.output_rel_path], entry);
+        assert_eq!(
+            store.export_profile_sha256("bot").unwrap().as_deref(),
+            Some("profile-1")
+        );
     }
 
     #[test]
@@ -1247,11 +1467,11 @@ mod tests {
         );
         assert_eq!(sel.crop, Some(crop));
 
-        store.lock_pick("Hero", "c-ref").unwrap();
         let mut job2 = sample_job("j-after-lock", "Hero", "comfyui", vec![]);
         job2.auto_stage = true;
         store.enqueue_batch(&[job2]).unwrap();
         store.mark_job_submitting("j-after-lock", None).unwrap();
+        store.lock_pick("Hero", "c-ref").unwrap();
         let c3 = sample_candidate("c-after", "Hero");
         store
             .complete_job_with_candidate("j-after-lock", &c3)
@@ -1574,6 +1794,42 @@ mod tests {
         assert_eq!(
             store.get_job("j-fence-1").unwrap().unwrap().status,
             JobStatus::Running
+        );
+    }
+
+    #[test]
+    fn gc_keeps_ancestors_of_retained_edits_and_releases_a_discarded_chain() {
+        let dir = tempdir().unwrap();
+        let mut store = AtelierStore::open(dir.path()).unwrap();
+        for (id, parent) in [
+            ("original", None),
+            ("edit", Some("original")),
+            ("cutout", Some("edit")),
+        ] {
+            let mut item = sample_candidate(id, "Hero");
+            item.parent_candidate_id = parent.map(String::from);
+            store.insert_candidate_standalone(&item).unwrap();
+        }
+        store
+            .reject_candidates("Hero", &["original".into(), "edit".into()], false)
+            .unwrap();
+        assert!(store
+            .list_unreferenced_rejected_candidates()
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .claim_and_delete_unreferenced_rejected_candidates()
+            .unwrap()
+            .is_empty());
+        store
+            .reject_candidates("Hero", &["cutout".into()], false)
+            .unwrap();
+        assert_eq!(
+            store
+                .claim_and_delete_unreferenced_rejected_candidates()
+                .unwrap()
+                .len(),
+            3
         );
     }
 

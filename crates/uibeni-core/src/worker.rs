@@ -1,29 +1,31 @@
+mod inputs;
+mod output;
+
+use inputs::{ImageInput, JobInputs};
+pub(crate) use output::save_comfy_outputs_and_complete;
+use output::save_novelai_output;
+
 use crate::{
-    cache::{file_stamp, FileStamp, WorkspaceCacheEntry},
-    comfyui::{sha256_hex, ComfyImageOutput, ComfyUiClient, ComfyWaitAbort, ComfyWsStream},
+    cache::WorkspaceCacheEntry,
+    comfyui::{ComfyUiClient, ComfyWaitAbort, ComfyWsStream},
     config::RuntimeConfig,
     error::{Result, UibeniError},
-    imgops::{ensure_thumbnail_and_metrics_from_image, ensure_thumbnail_from_bytes},
     live_stream::{LiveEventServer, LivePreviewEvent},
     novelai::{
         build_novelai_request, encode_image_as_png,
         normalize_nai_reference_canvas_for_model_with_crop, NovelAiClient,
     },
-    planner::{ResolvedSlot, SlotPlanSummary},
     profile::{
-        novelai_is_v5_precise_reference_model, resolve_comfyui_spec_with_workflow,
-        resolve_novelai_spec, ImageBindingRef, RenderProfile, ResolvedComfyUiSpec,
+        compile_slot, novelai_is_v5_precise_reference_model, NativeSpec, ResolvedComfyUiSpec,
         ResolvedComfyValue, NOVELAI_DEFAULT_JITTER_MIN_MS,
     },
     store::{
-        now_epoch_ms, runtime_dir, AtelierStore, CandidateRecord, CropRect, JobParamsOverride,
-        JobRecord, JobStatus, DEFAULT_LEASE_TTL_MS,
+        now_epoch_ms, runtime_dir, AtelierStore, CropRect, JobParamsOverride, JobRecord, JobStatus,
+        DEFAULT_LEASE_TTL_MS,
     },
     write_atomic,
 };
 use base64::{engine::general_purpose::STANDARD as B64, Engine};
-use image::DynamicImage;
-use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
@@ -244,7 +246,7 @@ impl Drop for LeaseHeartbeatGuard {
 
 pub fn ensure_worker_spawned(workspace_dir: &Path) -> Result<bool> {
     let store = AtelierStore::open(workspace_dir)?;
-    if store.has_active_lease()? {
+    if store.is_paused()? || store.has_active_lease()? {
         return Ok(false);
     }
     let bin = resolve_uibeni_cli_bin()?;
@@ -320,93 +322,72 @@ fn resolve_uibeni_cli_bin_from(
     )))
 }
 
-type NaiRefCacheKey = (PathBuf, Option<FileStamp>, bool, Option<[u64; 4]>);
+type NaiRefCacheKey = (String, bool, Option<[u64; 4]>);
 
 #[derive(Default)]
 struct WorkerSessionCache {
     ws_cache: WorkspaceCacheEntry,
-    comfy_uploads: HashMap<(String, PathBuf, Option<FileStamp>), String>,
     nai_ref_canvases: HashMap<NaiRefCacheKey, Arc<Vec<u8>>>,
-    nai_img2img_pngs: HashMap<(PathBuf, Option<FileStamp>), Arc<Vec<u8>>>,
+    nai_img2img_pngs: HashMap<String, Arc<Vec<u8>>>,
 }
 
 impl WorkerSessionCache {
-    fn get_or_load_plan(&mut self, workspace_dir: &Path) -> Result<&SlotPlanSummary> {
-        self.ws_cache.get_or_load_plan(workspace_dir)
-    }
-
-    fn get_or_load_profile(
-        &mut self,
-        workspace_dir: &Path,
-        profile_path: &str,
-    ) -> Result<RenderProfile> {
-        self.ws_cache
-            .get_or_load_profile(workspace_dir, profile_path)
-    }
-
-    fn get_or_load_comfy_workflow(
-        &mut self,
-        workspace_dir: &Path,
-        workflow_path: &str,
-    ) -> Result<BTreeMap<String, Value>> {
-        self.ws_cache
-            .get_or_load_comfy_workflow(workspace_dir, workflow_path)
-    }
-
-    fn get_or_upload_comfy_image(
-        &mut self,
-        client: &ComfyUiClient,
-        store: &AtelierStore,
-        local_path: &Path,
-    ) -> Result<String> {
-        let stamp = file_stamp(local_path);
-        let key = (
-            client.base_url().to_string(),
-            local_path.to_path_buf(),
-            stamp,
-        );
-        if let Some(remote_name) = self.comfy_uploads.get(&key) {
-            return Ok(remote_name.clone());
+    fn compile_job(&mut self, ws: &Path, job: &JobRecord) -> Result<NativeSpec> {
+        let mut slot = self
+            .ws_cache
+            .get_or_load_plan(ws)?
+            .slots
+            .iter()
+            .find(|s| s.id == job.slot_id)
+            .cloned()
+            .ok_or_else(|| {
+                UibeniError::NotFound(format!("slot '{}' not found in manifest", job.slot_id))
+            })?;
+        let profile = self.ws_cache.get_or_load_profile(ws, &job.profile_path)?;
+        let spec = compile_slot(ws, &mut self.ws_cache, &profile, &mut slot)?;
+        if job.remote_job_id.is_none()
+            && job.input_hash.is_some()
+            && job.depends_on != slot.depends_on
+        {
+            return Err(UibeniError::Backend {
+                backend: "worker",
+                code: "JOB_INPUT_CHANGED".into(),
+                message: "anchor dependencies changed since enqueue; review and enqueue again"
+                    .into(),
+                uncertain: false,
+            });
         }
-        let remote_name = client.upload_image_cached_with_store(store, local_path)?;
-        self.comfy_uploads.insert(key, remote_name.clone());
-        Ok(remote_name)
-    }
-
-    fn invalidate_comfy_uploads_for(&mut self, base_url: &str) {
-        self.comfy_uploads.retain(|(url, _, _), _| url != base_url);
+        Ok(spec)
     }
 
     fn get_or_normalize_nai_ref(
         &mut self,
         model: &str,
-        path: &Path,
+        image: &ImageInput,
         crop: Option<&CropRect>,
     ) -> Result<Arc<Vec<u8>>> {
-        let stamp = file_stamp(path);
         let is_v5 = novelai_is_v5_precise_reference_model(model);
         let crop_bits = crop.map(|c| [c.x.to_bits(), c.y.to_bits(), c.w.to_bits(), c.h.to_bits()]);
-        let key = (path.to_path_buf(), stamp, is_v5, crop_bits);
+        let key = (image.sha256.clone(), is_v5, crop_bits);
         if let Some(cached) = self.nai_ref_canvases.get(&key) {
             return Ok(Arc::clone(cached));
         }
-        let raw_bytes = fs::read(path)?;
         let canvas_png = Arc::new(normalize_nai_reference_canvas_for_model_with_crop(
-            model, &raw_bytes, crop,
+            model,
+            &image.bytes,
+            crop,
         )?);
         self.nai_ref_canvases.insert(key, Arc::clone(&canvas_png));
         Ok(canvas_png)
     }
 
-    fn get_or_encode_nai_img2img(&mut self, path: &Path) -> Result<Arc<Vec<u8>>> {
-        let stamp = file_stamp(path);
-        let key = (path.to_path_buf(), stamp);
-        if let Some(cached) = self.nai_img2img_pngs.get(&key) {
+    fn get_or_encode_nai_img2img(&mut self, image: &ImageInput) -> Result<Arc<Vec<u8>>> {
+        if let Some(cached) = self.nai_img2img_pngs.get(&image.sha256) {
             return Ok(Arc::clone(cached));
         }
-        let raw_bytes = fs::read(path)?;
-        let encoded = Arc::new(encode_image_as_png(&raw_bytes)?);
-        self.nai_img2img_pngs.insert(key, Arc::clone(&encoded));
+        let encoded = Arc::new(encode_image_as_png(&image.bytes)?);
+        self.nai_img2img_pngs
+            .insert(image.sha256.clone(), Arc::clone(&encoded));
         Ok(encoded)
     }
 }
@@ -490,17 +471,17 @@ pub fn run_worker_until_idle(
         (nai_out, comfy_out)
     });
 
-    for stats in [nai_res, comfy_res].into_iter().flatten() {
+    if let Some(srv) = live_server.as_ref() {
+        srv.publish_event("clear_progress", &json!({}));
+    }
+    clear_live_progress(workspace_dir);
+    for stats in [nai_res?, comfy_res?] {
         report.processed += stats.processed;
         report.completed += stats.completed;
         report.failed += stats.failed;
         report.uncertain += stats.uncertain;
     }
 
-    if let Some(srv) = live_server.as_ref() {
-        srv.publish_event("clear_progress", &json!({}));
-    }
-    clear_live_progress(workspace_dir);
     Ok(report)
 }
 
@@ -510,13 +491,13 @@ fn try_coordinate_idle(
     coord: &Arc<(Mutex<LaneCoordinator>, Condvar)>,
     release_lock: &Mutex<AtelierStore>,
     worker_id: &str,
-) -> bool {
+) -> Result<bool> {
     let (lock, cvar) = &**coord;
     let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
     if guard.shutdown || heartbeat.is_lease_lost() {
         guard.shutdown = true;
         cvar.notify_all();
-        return true;
+        return Ok(true);
     }
     if is_nai {
         guard.nai_idle = true;
@@ -527,13 +508,13 @@ fn try_coordinate_idle(
     if guard.nai_idle && guard.comfy_idle {
         let released = {
             let mut st = release_lock.lock().unwrap_or_else(|e| e.into_inner());
-            st.release_lease_if_idle(worker_id).unwrap_or(false)
+            st.release_lease_if_idle(worker_id)?
         };
         if released {
             heartbeat.mark_released();
             guard.shutdown = true;
             cvar.notify_all();
-            return true;
+            return Ok(true);
         }
         let sibling_exited = if is_nai {
             guard.comfy_exited
@@ -543,12 +524,12 @@ fn try_coordinate_idle(
         if sibling_exited {
             guard.shutdown = true;
             cvar.notify_all();
-            return true;
+            return Ok(true);
         }
         guard.nai_idle = false;
         guard.comfy_idle = false;
         cvar.notify_all();
-        return false;
+        return Ok(false);
     }
 
     // The sibling lane is still active; wait briefly so newly enqueued or promoted jobs
@@ -560,14 +541,14 @@ fn try_coordinate_idle(
     if done {
         next_guard.shutdown = true;
         cvar.notify_all();
-        return true;
+        return Ok(true);
     }
     if is_nai {
         next_guard.nai_idle = false;
     } else {
         next_guard.comfy_idle = false;
     }
-    false
+    Ok(false)
 }
 
 fn wake_sibling_lane(is_nai: bool, coord: &Arc<(Mutex<LaneCoordinator>, Condvar)>) {
@@ -602,7 +583,7 @@ fn run_novelai_lane_persistent(
     let mut stats = LaneStats::default();
     let mut last_nai_finished: Option<Instant> = None;
     let mut cache = WorkerSessionCache::default();
-    let mut shared_client: Option<NovelAiClient> = runtime
+    let shared_client: Option<NovelAiClient> = runtime
         .novelai_token
         .as_ref()
         .map(|tok| NovelAiClient::new(runtime.novelai_url.clone(), tok.clone(), 120_000));
@@ -629,23 +610,22 @@ fn run_novelai_lane_persistent(
                         }),
                     );
                 }
-                let res = execute_novelai_job_dispatch(
+                let res = execute_novelai_job(
                     workspace_dir,
                     &mut store,
-                    runtime,
                     options,
                     heartbeat,
                     worker_id,
                     &job,
                     &mut last_nai_finished,
                     &mut cache,
-                    &mut shared_client,
+                    shared_client.as_ref(),
                 );
-                record_job_outcome(&mut store, heartbeat, &job, res, &mut stats, live_server);
+                record_job_outcome(&mut store, heartbeat, &job, res, &mut stats, live_server)?;
                 wake_sibling_lane(true, coord);
             }
             Ok(None) => {
-                if try_coordinate_idle(true, heartbeat, coord, release_lock, worker_id) {
+                if try_coordinate_idle(true, heartbeat, coord, release_lock, worker_id)? {
                     break;
                 }
             }
@@ -653,12 +633,7 @@ fn run_novelai_lane_persistent(
                 heartbeat.mark_lease_lost();
                 break;
             }
-            Err(_) => {
-                thread::sleep(Duration::from_millis(200));
-                if try_coordinate_idle(true, heartbeat, coord, release_lock, worker_id) {
-                    break;
-                }
-            }
+            Err(err) => return Err(err),
         }
     }
 
@@ -716,34 +691,30 @@ fn run_comfyui_lane_persistent(
             &mut ws_attempted,
             &mut stats,
             live_server,
-        );
+        )?;
 
         if in_flight.is_none() {
-            if try_coordinate_idle(false, heartbeat, coord, release_lock, worker_id) {
+            if try_coordinate_idle(false, heartbeat, coord, release_lock, worker_id)? {
                 break;
             }
             continue;
         }
 
         wake_sibling_lane(false, coord);
-        let mut prefetched: Option<InFlightComfyJob> = None;
-
         while let Some(current) = in_flight {
-            if prefetched.is_none() && !heartbeat.is_lease_lost() {
-                prefetched = submit_next_comfy_job(
-                    workspace_dir,
-                    &mut store,
-                    &shared_client,
-                    heartbeat,
-                    worker_id,
-                    &mut cache,
-                    &client_id,
-                    &mut ws,
-                    &mut ws_attempted,
-                    &mut stats,
-                    live_server,
-                );
-            }
+            let prefetched = submit_next_comfy_job(
+                workspace_dir,
+                &mut store,
+                &shared_client,
+                heartbeat,
+                worker_id,
+                &mut cache,
+                &client_id,
+                &mut ws,
+                &mut ws_attempted,
+                &mut stats,
+                live_server,
+            );
 
             let res = await_and_save_comfy_job(
                 workspace_dir,
@@ -761,27 +732,14 @@ fn run_comfyui_lane_persistent(
                 res,
                 &mut stats,
                 live_server,
-            );
+            )?;
             wake_sibling_lane(false, coord);
 
             if heartbeat.is_lease_lost() {
                 break;
             }
-            in_flight = prefetched.take().or_else(|| {
-                submit_next_comfy_job(
-                    workspace_dir,
-                    &mut store,
-                    &shared_client,
-                    heartbeat,
-                    worker_id,
-                    &mut cache,
-                    &client_id,
-                    &mut ws,
-                    &mut ws_attempted,
-                    &mut stats,
-                    live_server,
-                )
-            });
+            // Finish the current remote prompt even when the next claim failed.
+            in_flight = prefetched?;
         }
     }
 
@@ -801,19 +759,19 @@ fn submit_next_comfy_job(
     ws_attempted: &mut bool,
     stats: &mut LaneStats,
     live_server: Option<&LiveEventServer>,
-) -> Option<InFlightComfyJob> {
+) -> Result<Option<InFlightComfyJob>> {
     loop {
         if heartbeat.is_lease_lost() {
-            return None;
+            return Ok(None);
         }
         let job = match store.claim_next_queued_job(Some("comfyui"), Some(worker_id)) {
             Ok(Some(j)) => j,
-            Ok(None) => return None,
+            Ok(None) => return Ok(None),
             Err(UibeniError::Backend { ref code, .. }) if code == "WORKER_LEASE_LOST" => {
                 heartbeat.mark_lease_lost();
-                return None;
+                return Ok(None);
             }
-            Err(_) => return None,
+            Err(err) => return Err(err),
         };
         stats.processed += 1;
         match prepare_and_submit_comfy_job(
@@ -827,11 +785,11 @@ fn submit_next_comfy_job(
             ws,
             ws_attempted,
         ) {
-            Ok(submitted) => return Some(submitted),
+            Ok(submitted) => return Ok(Some(submitted)),
             Err(err) => {
-                record_job_outcome(store, heartbeat, &job, Err(err), stats, live_server);
+                record_job_outcome(store, heartbeat, &job, Err(err), stats, live_server)?;
                 if heartbeat.is_lease_lost() {
-                    return None;
+                    return Ok(None);
                 }
             }
         }
@@ -880,28 +838,18 @@ fn prepare_and_submit_comfy_job(
     ws: &mut Option<ComfyWsStream>,
     ws_attempted: &mut bool,
 ) -> Result<InFlightComfyJob> {
-    let slot = cache
-        .get_or_load_plan(workspace_dir)?
-        .slots
-        .iter()
-        .find(|s| s.id == job.slot_id)
-        .cloned()
-        .ok_or_else(|| {
-            UibeniError::NotFound(format!("slot '{}' not found in manifest", job.slot_id))
-        })?;
-    let profile = cache.get_or_load_profile(workspace_dir, &job.profile_path)?;
-    let RenderProfile::Comfyui(comfy_profile) = profile else {
+    let NativeSpec::Comfyui(spec) = cache.compile_job(workspace_dir, job)? else {
         return Err(UibeniError::Profile(format!(
-            "job '{}' routed to comfyui lane but profile '{}' is {}",
-            job.id,
-            job.profile_path,
-            profile.backend_name()
+            "job '{}' no longer has a ComfyUI profile",
+            job.id
         )));
     };
-
-    let workflow_template =
-        cache.get_or_load_comfy_workflow(workspace_dir, &comfy_profile.workflow)?;
-    let spec = resolve_comfyui_spec_with_workflow(&comfy_profile, &slot, workflow_template)?;
+    let mut inputs = JobInputs::new(store, job);
+    if job.remote_job_id.is_none() {
+        inputs.verify(0, |inputs| {
+            spec.input_hash_with(|path| inputs.static_sha256(path))
+        })?;
+    }
 
     if !*ws_attempted {
         *ws_attempted = true;
@@ -941,8 +889,9 @@ fn prepare_and_submit_comfy_job(
                 Value::from(effective)
             }
             ResolvedComfyValue::Image(img_ref) => {
-                let local_path = resolve_image_binding_path(workspace_dir, store, img_ref, job)?;
-                let remote_name = cache.get_or_upload_comfy_image(client, store, &local_path)?;
+                let image = inputs.image(img_ref)?;
+                let remote_name =
+                    client.upload_image_bytes_cached(store, &image.path, &image.bytes)?;
                 had_image_upload = true;
                 Value::String(remote_name)
             }
@@ -984,6 +933,7 @@ fn prepare_and_submit_comfy_job(
         "parent_candidate_id": job.parent_candidate_id,
         "params_override": job.params_override,
         "bindings": Value::Object(resolved_bindings_summary),
+        "anchor_inputs": inputs.into_anchors(),
     });
 
     let prompt_id = match client.submit_prompt_with_client_id(&workflow, client_id, || {
@@ -995,7 +945,6 @@ fn prepare_and_submit_comfy_job(
                 let msg = err.to_string().to_ascii_lowercase();
                 if msg.contains("loadimage") || msg.contains("invalid image file") {
                     let _ = client.invalidate_upload_cache_with_store(store);
-                    cache.invalidate_comfy_uploads_for(client.base_url());
                 }
             }
             return Err(err);
@@ -1125,9 +1074,9 @@ fn record_job_outcome(
     result: Result<()>,
     stats: &mut LaneStats,
     live_server: Option<&LiveEventServer>,
-) {
+) -> Result<()> {
     if heartbeat.is_lease_lost() {
-        return;
+        return Ok(());
     }
     let status_label = match result {
         Ok(()) => {
@@ -1136,13 +1085,14 @@ fn record_job_outcome(
         }
         Err(UibeniError::Backend { code, .. }) if code == "WORKER_LEASE_LOST" => {
             heartbeat.mark_lease_lost();
-            return;
+            return Ok(());
         }
+        Err(UibeniError::Backend { code, .. }) if code == "QUEUE_PAUSED" => "queued",
         Err(UibeniError::Backend { code, .. }) if code == "ANCHOR_NOT_READY" => {
-            if matches!(store.demote_queued_job_to_waiting(&job.id), Ok(true)) {
+            if store.demote_queued_job_to_waiting(&job.id)? {
                 "waiting_anchor"
             } else {
-                return;
+                return Ok(());
             }
         }
         Err(UibeniError::Backend {
@@ -1151,44 +1101,43 @@ fn record_job_outcome(
             uncertain,
             ..
         }) => {
-            let current_status = store.get_job(&job.id).ok().flatten().map(|j| j.status);
+            let current_status = store.get_job(&job.id)?.map(|j| j.status);
             if matches!(current_status, Some(JobStatus::Cancelled)) {
                 "cancelled"
             } else if matches!(current_status, Some(JobStatus::Uncertain)) {
-                return;
+                return Ok(());
             } else if uncertain {
-                let _ = store.mark_job_uncertain(&job.id, &code, &message, None);
+                store.mark_job_uncertain(&job.id, &code, &message, None)?;
                 stats.uncertain += 1;
                 "uncertain"
             } else if matches!(current_status, Some(JobStatus::Cancelling))
                 || code == "COMFYUI_CANCELLED"
                 || code == "NOVELAI_CANCELLED"
             {
-                let _ = store.mark_job_cancelled(&job.id);
+                store.mark_job_cancelled(&job.id)?;
                 "cancelled"
-            } else if matches!(
-                store.fail_active_job(&job.id, &code, &message, None),
-                Ok(true)
-            ) {
+            } else if store.fail_active_job(&job.id, &code, &message, None)? {
                 stats.failed += 1;
                 "failed"
             } else {
-                return;
+                return Ok(());
             }
         }
         Err(err) => {
-            let current_status = store.get_job(&job.id).ok().flatten().map(|j| j.status);
+            let current_status = store.get_job(&job.id)?.map(|j| j.status);
             if matches!(current_status, Some(JobStatus::Cancelling)) {
-                let _ = store.mark_job_cancelled(&job.id);
+                store.mark_job_cancelled(&job.id)?;
                 "cancelled"
-            } else if matches!(
-                store.fail_active_job(&job.id, "JOB_EXECUTION_ERROR", &err.to_string(), None),
-                Ok(true)
-            ) {
+            } else if store.fail_active_job(
+                &job.id,
+                "JOB_EXECUTION_ERROR",
+                &err.to_string(),
+                None,
+            )? {
                 stats.failed += 1;
                 "failed"
             } else {
-                return;
+                return Ok(());
             }
         }
     };
@@ -1213,85 +1162,37 @@ fn record_job_outcome(
             }),
         );
     }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn execute_novelai_job_dispatch(
-    workspace_dir: &Path,
-    store: &mut AtelierStore,
-    runtime: &RuntimeConfig,
-    options: &WorkerOptions,
-    heartbeat: &LeaseHeartbeatGuard,
-    worker_id: &str,
-    job: &JobRecord,
-    last_nai_finished: &mut Option<Instant>,
-    cache: &mut WorkerSessionCache,
-    shared_client: &mut Option<NovelAiClient>,
-) -> Result<()> {
-    let slot = cache
-        .get_or_load_plan(workspace_dir)?
-        .slots
-        .iter()
-        .find(|s| s.id == job.slot_id)
-        .cloned()
-        .ok_or_else(|| {
-            UibeniError::NotFound(format!("slot '{}' not found in manifest", job.slot_id))
-        })?;
-    let profile = cache.get_or_load_profile(workspace_dir, &job.profile_path)?;
-    let RenderProfile::Novelai(nai_profile) = profile else {
-        return Err(UibeniError::Profile(format!(
-            "job '{}' routed to novelai lane but profile '{}' is {}",
-            job.id,
-            job.profile_path,
-            profile.backend_name()
-        )));
-    };
-    execute_novelai_job(
-        workspace_dir,
-        store,
-        runtime,
-        options,
-        heartbeat,
-        worker_id,
-        job,
-        &slot,
-        &nai_profile,
-        last_nai_finished,
-        cache,
-        shared_client,
-    )
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
 fn execute_novelai_job(
     workspace_dir: &Path,
     store: &mut AtelierStore,
-    runtime: &RuntimeConfig,
     options: &WorkerOptions,
     heartbeat: &LeaseHeartbeatGuard,
     worker_id: &str,
     job: &JobRecord,
-    slot: &ResolvedSlot,
-    profile: &crate::profile::NovelAiProfile,
     last_nai_finished: &mut Option<Instant>,
     cache: &mut WorkerSessionCache,
-    shared_client: &mut Option<NovelAiClient>,
+    client: Option<&NovelAiClient>,
 ) -> Result<()> {
-    if shared_client.is_none() {
-        let token = runtime.novelai_token.clone().ok_or_else(|| UibeniError::Backend {
-            backend: "novelai",
-            code: "NOVELAI_TOKEN_MISSING".to_string(),
-            message: "NovelAI API token is not configured (set NOVELAI_API_TOKEN or run `uibeni auth set-novelai-token`)".to_string(),
-            uncertain: false,
-        })?;
-        *shared_client = Some(NovelAiClient::new(
-            runtime.novelai_url.clone(),
-            token,
-            profile.timeout_ms,
-        ));
-    }
-
-    let mut spec = resolve_novelai_spec(profile, slot)?;
+    let NativeSpec::Novelai(mut spec) = cache.compile_job(workspace_dir, job)? else {
+        return Err(UibeniError::Profile(format!(
+            "job '{}' no longer has a NovelAI profile",
+            job.id
+        )));
+    };
+    let client = client.ok_or_else(|| UibeniError::Backend {
+        backend: "novelai",
+        code: "NOVELAI_TOKEN_MISSING".to_string(),
+        message: "NovelAI API token is not configured (set NOVELAI_API_TOKEN or run 'uibeni auth set-novelai-token')".to_string(),
+        uncertain: false,
+    })?;
+    let mut inputs = JobInputs::new(store, job);
+    inputs.verify(spec.estimated_anlas, |inputs| {
+        spec.input_hash_with(|path| inputs.static_sha256(path))
+    })?;
     if let Some(ref ov) = job.params_override {
         if let Some(scale) = ov.scale.or(ov.cfg) {
             spec.scale = scale.clamp(0.0, 10.0);
@@ -1316,21 +1217,20 @@ fn execute_novelai_job(
 
     let mut normalized_refs = Vec::with_capacity(spec.references.len());
     for r in &spec.references {
-        let path = resolve_image_binding_path(workspace_dir, store, &r.source, job)?;
         normalized_refs.push(cache.get_or_normalize_nai_ref(
             &spec.model,
-            &path,
+            inputs.image(&r.source)?,
             r.crop.as_ref(),
         )?);
     }
 
     let img2img_png = if let Some(ref i2i) = spec.img2img {
-        let path = resolve_image_binding_path(workspace_dir, store, &i2i.source, job)?;
-        Some(cache.get_or_encode_nai_img2img(&path)?)
+        Some(cache.get_or_encode_nai_img2img(inputs.image(&i2i.source)?)?)
     } else {
         None
     };
 
+    let anchor_inputs = inputs.into_anchors();
     let ref_slices: Vec<&[u8]> = normalized_refs.iter().map(|b| b.as_slice()).collect();
     let payload = build_novelai_request(
         &spec,
@@ -1345,7 +1245,6 @@ fn execute_novelai_job(
     } else {
         [2_500, 5_000, 9_000]
     };
-    let client = shared_client.as_ref().expect("initialized above");
     let mut busy_attempt = 0usize;
     let output = loop {
         let res = client.generate_image_with_timeout(&payload, spec.timeout_ms, || {
@@ -1428,6 +1327,7 @@ fn execute_novelai_job(
         })).collect::<Vec<_>>(),
         "references": spec.references.len(),
         "img2img_strength": spec.img2img.as_ref().map(|i| i.strength),
+        "anchor_inputs": anchor_inputs,
     });
 
     let meta = json!({
@@ -1445,255 +1345,7 @@ fn execute_novelai_job(
         "references": spec.references.len(),
         "img2img": spec.img2img.is_some(),
     });
-    save_candidate_and_complete(
-        store,
-        job,
-        &output.bytes,
-        &output.ext,
-        output.width,
-        output.height,
-        Some(&output.decoded),
-        meta,
-        Some(recipe),
-    )
-}
-
-pub(crate) fn save_comfy_outputs_and_complete(
-    store: &mut AtelierStore,
-    job: &JobRecord,
-    images: &[ComfyImageOutput],
-    workflow_rel_path: Option<&str>,
-    prompt_id: &str,
-    recipe: Option<&Value>,
-    from_uncertain: bool,
-) -> Result<()> {
-    let rt_dir = store.runtime_dir();
-    let base_ts = now_epoch_ms();
-
-    struct PreparedOutput {
-        full_path: PathBuf,
-        record: CandidateRecord,
-    }
-
-    let process_one = |(idx, img): (usize, &ComfyImageOutput)| -> Result<PreparedOutput> {
-        let candidate_id = format!("cand_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-        let file_rel_path = format!("candidates/{}/{candidate_id}.{}", job.slot_id, img.ext);
-        let full_path = rt_dir.join(&file_rel_path);
-        write_atomic(&full_path, &img.bytes)?;
-
-        let sha = sha256_hex(&img.bytes);
-        let (dhash, sharpness) = if let Some(ref decoded) = img.decoded {
-            match ensure_thumbnail_and_metrics_from_image(&rt_dir, &sha, decoded) {
-                Ok((_, dh, sh)) => (Some(dh), Some(sh)),
-                Err(_) => (None, None),
-            }
-        } else {
-            let _ = ensure_thumbnail_from_bytes(&rt_dir, &sha, &img.bytes);
-            (None, None)
-        };
-
-        let effective_seed = job.seed.saturating_add(idx as u64);
-        let mut meta = json!({
-            "backend": "comfyui",
-            "prompt_id": prompt_id,
-            "remote_filename": img.filename,
-            "seed": effective_seed,
-            "batch_index": idx,
-            "batch_size": images.len(),
-            "stage": job.stage,
-            "parent_candidate_id": job.parent_candidate_id,
-        });
-        if let Some(wf) = workflow_rel_path {
-            meta["workflow"] = Value::String(wf.to_string());
-        }
-        if from_uncertain {
-            meta["recovered"] = Value::Bool(true);
-        }
-
-        let item_recipe = recipe.map(|r| {
-            let mut cloned = r.clone();
-            if let Some(obj) = cloned.as_object_mut() {
-                obj.insert("seed".to_string(), json!(effective_seed));
-                obj.insert("batch_index".to_string(), json!(idx));
-            }
-            cloned
-        });
-
-        Ok(PreparedOutput {
-            full_path,
-            record: CandidateRecord {
-                id: candidate_id,
-                slot_id: job.slot_id.clone(),
-                job_id: Some(job.id.clone()),
-                backend: job.backend.clone(),
-                profile_path: job.profile_path.clone(),
-                file_rel_path,
-                sha256: sha,
-                width: img.width,
-                height: img.height,
-                seed: effective_seed,
-                rejected: false,
-                meta,
-                created_at: base_ts + idx as i64,
-                dhash,
-                sharpness,
-                stage: job.stage.clone(),
-                parent_candidate_id: job.parent_candidate_id.clone(),
-                generation_hop: 0,
-                recipe: item_recipe,
-            },
-        })
-    };
-
-    let prepared_results: Vec<Result<PreparedOutput>> = if images.len() > 1 {
-        images.par_iter().enumerate().map(process_one).collect()
-    } else {
-        images.iter().enumerate().map(process_one).collect()
-    };
-
-    let mut written_paths = Vec::with_capacity(images.len());
-    let mut records = Vec::with_capacity(images.len());
-    let mut first_err = None;
-    for res in prepared_results {
-        match res {
-            Ok(item) => {
-                written_paths.push(item.full_path);
-                records.push(item.record);
-            }
-            Err(err) => {
-                if first_err.is_none() {
-                    first_err = Some(err);
-                }
-            }
-        }
-    }
-    if let Some(err) = first_err {
-        for p in &written_paths {
-            let _ = fs::remove_file(p);
-        }
-        return Err(err);
-    }
-
-    let res = if from_uncertain {
-        store.recover_job_with_candidates(&job.id, &records)
-    } else {
-        store.complete_job_with_candidates(&job.id, &records)
-    };
-    if let Err(err) = res {
-        for p in &written_paths {
-            let _ = fs::remove_file(p);
-        }
-        return Err(err);
-    }
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn save_candidate_and_complete(
-    store: &mut AtelierStore,
-    job: &JobRecord,
-    bytes: &[u8],
-    ext: &str,
-    width: u32,
-    height: u32,
-    decoded: Option<&DynamicImage>,
-    meta: Value,
-    recipe: Option<Value>,
-) -> Result<()> {
-    let candidate_id = format!("cand_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-    let file_rel_path = format!("candidates/{}/{candidate_id}.{ext}", job.slot_id);
-    let rt_dir = store.runtime_dir();
-    let full_path = rt_dir.join(&file_rel_path);
-    write_atomic(&full_path, bytes)?;
-    let sha = sha256_hex(bytes);
-    let (dhash, sharpness) = if let Some(img) = decoded {
-        match ensure_thumbnail_and_metrics_from_image(&rt_dir, &sha, img) {
-            Ok((_, dh, sh)) => (Some(dh), Some(sh)),
-            Err(_) => (None, None),
-        }
-    } else {
-        let _ = ensure_thumbnail_from_bytes(&rt_dir, &sha, bytes);
-        (None, None)
-    };
-
-    let record = CandidateRecord {
-        id: candidate_id,
-        slot_id: job.slot_id.clone(),
-        job_id: Some(job.id.clone()),
-        backend: job.backend.clone(),
-        profile_path: job.profile_path.clone(),
-        file_rel_path,
-        sha256: sha,
-        width,
-        height,
-        seed: job.seed,
-        rejected: false,
-        meta,
-        created_at: now_epoch_ms(),
-        dhash,
-        sharpness,
-        stage: job.stage.clone(),
-        parent_candidate_id: job.parent_candidate_id.clone(),
-        generation_hop: 0,
-        recipe,
-    };
-    if let Err(err) = store.complete_job_with_candidate(&job.id, &record) {
-        let _ = fs::remove_file(&full_path);
-        return Err(err);
-    }
-    Ok(())
-}
-
-fn resolve_image_binding_path(
-    workspace_dir: &Path,
-    store: &AtelierStore,
-    binding: &ImageBindingRef,
-    job: &JobRecord,
-) -> Result<PathBuf> {
-    match binding {
-        ImageBindingRef::ImageFile(rel) => {
-            let full = workspace_dir.join(rel);
-            if !full.is_file() {
-                return Err(UibeniError::NotFound(format!(
-                    "reference image '{}' not found at {}",
-                    rel,
-                    full.display()
-                )));
-            }
-            Ok(full)
-        }
-        ImageBindingRef::WinnerSlot(target_slot) => store
-            .resolve_winner_file(target_slot)?
-            .map(|(_, path)| path)
-            .ok_or_else(|| UibeniError::Backend {
-                backend: "worker",
-                code: "ANCHOR_NOT_READY".to_string(),
-                message: format!("anchor slot '{target_slot}' has no selected winner yet"),
-                uncertain: false,
-            }),
-        ImageBindingRef::ParentCandidate => {
-            let parent_id = job.parent_candidate_id.as_deref().ok_or_else(|| {
-                UibeniError::Binding(format!(
-                    "job '{}' uses @candidate binding but has no parent_candidate_id",
-                    job.id
-                ))
-            })?;
-            let cand = store.get_candidate(parent_id)?.ok_or_else(|| {
-                UibeniError::NotFound(format!(
-                    "parent candidate '{parent_id}' not found for job '{}'",
-                    job.id
-                ))
-            })?;
-            let full = store.runtime_dir().join(&cand.file_rel_path);
-            if !full.is_file() {
-                return Err(UibeniError::NotFound(format!(
-                    "parent candidate image '{}' missing on disk",
-                    full.display()
-                )));
-            }
-            Ok(full)
-        }
-    }
+    save_novelai_output(store, job, &output, meta, recipe)
 }
 
 pub fn random_seed_u64() -> u64 {

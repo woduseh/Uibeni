@@ -2,8 +2,8 @@ use super::{
     bump_studio_rev_in_tx, jobs::reconcile_waiting_and_queued_in_tx, now_epoch_ms, AtelierStore,
     ExportLedgerEntry, UploadCacheRecord, WorkerLeaseInfo, WorkerStreamEndpoint,
 };
-use crate::error::Result;
-use rusqlite::{params, OptionalExtension};
+use crate::error::{Result, UibeniError};
+use rusqlite::{params, OptionalExtension, Transaction};
 use std::collections::BTreeMap;
 
 impl AtelierStore {
@@ -250,15 +250,36 @@ impl AtelierStore {
         Ok(true)
     }
 
+    pub fn unscoped_export_count(&self) -> Result<usize> {
+        let sql = if super::read_user_version(&self.conn)? < 5 {
+            if !self.conn.table_exists(None, "export_ledger")? {
+                return Ok(0);
+            }
+            "SELECT count(*) FROM export_ledger"
+        } else {
+            "SELECT count(*) FROM export_ledger WHERE target_bot_dir = ''"
+        };
+        Ok(self.conn.query_row(sql, [], |row| row.get::<_, i64>(0))? as usize)
+    }
+
     pub fn load_export_ledger(
         &self,
         target_bot_dir: &str,
     ) -> Result<BTreeMap<String, ExportLedgerEntry>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT target_bot_dir, output_rel_path, slot_id, candidate_id, input_hash, format, width, height, bytes, updated_at
+        let version = super::read_user_version(&self.conn)?;
+        if version < 5 || target_bot_dir.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let output_sha256 = if version >= 6 {
+            "output_sha256"
+        } else {
+            "NULL"
+        };
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT target_bot_dir, output_rel_path, slot_id, candidate_id, input_hash, format, width, height, bytes, updated_at, {output_sha256}
              FROM export_ledger
-             WHERE target_bot_dir = ?1",
-        )?;
+             WHERE target_bot_dir = ?1"
+        ))?;
         let rows = stmt.query_map(params![target_bot_dir], |row| {
             Ok(ExportLedgerEntry {
                 target_bot_dir: row.get(0)?,
@@ -271,6 +292,7 @@ impl AtelierStore {
                 height: row.get::<_, i64>(7)? as u32,
                 bytes: row.get::<_, i64>(8)? as usize,
                 updated_at: row.get(9)?,
+                output_sha256: row.get(10)?,
             })
         })?;
         let mut map = BTreeMap::new();
@@ -281,40 +303,103 @@ impl AtelierStore {
         Ok(map)
     }
 
+    pub(crate) fn export_profile_sha256(&self, target_bot_dir: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT value FROM schema_meta WHERE key = ?1",
+                [format!("export_profile_sha256:{target_bot_dir}")],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn apply_export_ledger_changes(
+        &mut self,
+        target_bot_dir: &str,
+        entries: &[ExportLedgerEntry],
+        obsolete_paths: &[String],
+        profile_sha256: Option<&str>,
+    ) -> Result<()> {
+        if entries.is_empty() && obsolete_paths.is_empty() && profile_sha256.is_none() {
+            return Ok(());
+        }
+        if target_bot_dir.is_empty()
+            || entries
+                .iter()
+                .any(|entry| entry.target_bot_dir != target_bot_dir)
+        {
+            return Err(UibeniError::Export(
+                "invalid or inconsistent export target".into(),
+            ));
+        }
+        let tx = self.write_tx()?;
+        let deleted = Self::delete_ledger_paths_in_tx(&tx, target_bot_dir, obsolete_paths)?;
+        Self::upsert_ledger_entries_in_tx(&tx, entries)?;
+        if let Some(hash) = profile_sha256 {
+            tx.execute(
+                "INSERT INTO schema_meta (key, value) VALUES (?1, ?2)
+                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+                params![format!("export_profile_sha256:{target_bot_dir}"), hash],
+            )?;
+        }
+        if deleted > 0 || !entries.is_empty() {
+            bump_studio_rev_in_tx(&tx)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn upsert_export_ledger_entries(&mut self, entries: &[ExportLedgerEntry]) -> Result<()> {
         if entries.is_empty() {
             return Ok(());
         }
         let tx = self.write_tx()?;
-        for e in entries {
-            tx.execute(
-                "INSERT INTO export_ledger (
-                    target_bot_dir, output_rel_path, slot_id, candidate_id, input_hash, format, width, height, bytes, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                 ON CONFLICT(target_bot_dir, output_rel_path) DO UPDATE SET
-                   slot_id = excluded.slot_id,
-                   candidate_id = excluded.candidate_id,
-                   input_hash = excluded.input_hash,
-                   format = excluded.format,
-                   width = excluded.width,
-                   height = excluded.height,
-                   bytes = excluded.bytes,
-                   updated_at = excluded.updated_at",
-                params![
-                    e.target_bot_dir,
-                    e.output_rel_path,
-                    e.slot_id,
-                    e.candidate_id,
-                    e.input_hash,
-                    e.format,
-                    e.width as i64,
-                    e.height as i64,
-                    e.bytes as i64,
-                    e.updated_at,
-                ],
-            )?;
-        }
+        Self::upsert_ledger_entries_in_tx(&tx, entries)?;
+        bump_studio_rev_in_tx(&tx)?;
         tx.commit()?;
+        Ok(())
+    }
+
+    fn upsert_ledger_entries_in_tx(
+        tx: &Transaction<'_>,
+        entries: &[ExportLedgerEntry],
+    ) -> Result<()> {
+        let mut stmt = tx.prepare(
+            "INSERT INTO export_ledger (
+                target_bot_dir, output_rel_path, slot_id, candidate_id, input_hash, format, width, height, bytes, updated_at, output_sha256
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
+             ON CONFLICT(target_bot_dir, output_rel_path) DO UPDATE SET
+               slot_id = excluded.slot_id,
+               candidate_id = excluded.candidate_id,
+               input_hash = excluded.input_hash,
+               format = excluded.format,
+               width = excluded.width,
+               height = excluded.height,
+               bytes = excluded.bytes,
+               updated_at = excluded.updated_at,
+               output_sha256 = excluded.output_sha256",
+        )?;
+        for e in entries {
+            if e.target_bot_dir.is_empty() {
+                return Err(UibeniError::Export(
+                    "export target must not be empty".into(),
+                ));
+            }
+            stmt.execute(params![
+                e.target_bot_dir,
+                e.output_rel_path,
+                e.slot_id,
+                e.candidate_id,
+                e.input_hash,
+                e.format,
+                e.width as i64,
+                e.height as i64,
+                e.bytes as i64,
+                e.updated_at,
+                e.output_sha256,
+            ])?;
+        }
         Ok(())
     }
 
@@ -327,14 +412,31 @@ impl AtelierStore {
             return Ok(0);
         }
         let tx = self.write_tx()?;
-        let mut deleted = 0usize;
-        for p in paths {
-            deleted += tx.execute(
-                "DELETE FROM export_ledger WHERE target_bot_dir = ?1 AND output_rel_path = ?2",
-                params![target_bot_dir, p],
-            )?;
+        let deleted = Self::delete_ledger_paths_in_tx(&tx, target_bot_dir, paths)?;
+        if deleted > 0 {
+            bump_studio_rev_in_tx(&tx)?;
         }
         tx.commit()?;
+        Ok(deleted)
+    }
+
+    fn delete_ledger_paths_in_tx(
+        tx: &Transaction<'_>,
+        target_bot_dir: &str,
+        paths: &[String],
+    ) -> Result<usize> {
+        if target_bot_dir.is_empty() {
+            return Err(UibeniError::Export(
+                "export target must not be empty".into(),
+            ));
+        }
+        let mut stmt = tx.prepare(
+            "DELETE FROM export_ledger WHERE target_bot_dir = ?1 AND output_rel_path = ?2",
+        )?;
+        let mut deleted = 0usize;
+        for p in paths {
+            deleted += stmt.execute(params![target_bot_dir, p])?;
+        }
         Ok(deleted)
     }
 
