@@ -137,6 +137,8 @@ fn handle_tool_call(
         .cloned()
         .unwrap_or_else(|| json!({}));
     let action = args.get("action").and_then(Value::as_str);
+    let compact =
+        name == "uibeni_review" && args.get("compact").and_then(Value::as_bool) == Some(true);
     let want_inline_image = name == "uibeni_review"
         && matches!(action, Some("contact_sheet" | "lookbook" | "stage_preview"))
         && args
@@ -156,7 +158,7 @@ fn handle_tool_call(
         Ok(payload) => {
             let mut content = vec![json!({
                 "type": "text",
-                "text": serde_json::to_string_pretty(&payload).unwrap_or_default()
+                "text": if compact { payload.to_string() } else { serde_json::to_string_pretty(&payload).unwrap_or_default() }
             })];
             if want_inline_image {
                 let mut paths = Vec::new();
@@ -270,6 +272,10 @@ fn dispatch_tool_with_cache(
         }
         "uibeni_review" => {
             let cmd: ReviewCommand = serde_json::from_value(args).map_err(|e| e.to_string())?;
+            if matches!(&cmd, ReviewCommand::Summary { .. }) {
+                return uibeni_core::service::review_summary(&cmd.into())
+                    .map_err(|e| e.to_string());
+            }
             let runtime = load_runtime()?;
             dispatch_review_command(cmd, &runtime, launcher).map_err(|e| e.to_string())
         }
@@ -428,6 +434,11 @@ pub fn tool_definitions() -> Value {
                     "max_slots_per_sheet": { "type": "integer", "minimum": 1, "maximum": 16, "description": "메가 시트 1장당 최대 슬롯 행 수 (기본 8)" },
                     "candidate_id": { "type": "string", "description": "후보 ID 또는 시트 배지(#1, #2...; unreject는 X1/#X1/#n 지원)" },
                     "candidate_ids": { "type": "array", "items": { "type": "string" }, "description": "reject·unreject 전용: 폐기하거나 복원할 후보 ID 또는 배지 목록" },
+                    "compact": {"type":"boolean", "description":"summary에서 후보 배열·경로를 생략하고 선정, 개수, 최근 후보 ID, 오류, 배포 및 앵커 상태만 반환. 대형 공방은 true와 limit:50 권장"},
+                    "changed_only": {"type":"boolean","description":"summary에서 마지막 배포 이후 입력이 바뀐 슬롯, 미배포 선정본 및 실제 앵커 변경만 조회"},
+                    "affected_by": {"type":"string","description":"summary에서 지정한 앵커 슬롯에 직간접으로 의존하는 슬롯만 조회"},
+                    "offset":{"type":"integer","minimum":0,"description":"summary의 필터 적용 후 시작 위치 (기본 0)"},
+                    "limit":{"type":"integer","minimum":1,"description":"summary의 페이지당 슬롯 수. 이어서 읽으려면 next_offset 지정"},
                     "include_rejected": { "type": "boolean", "description": "summary·contact_sheet에 폐기된 후보 포함 여부 (기본 false)" },
                     "samples_per_slot": { "type": "integer", "minimum": 1, "description": "reroll·decide(reroll_slots) 시 슬롯당 재생성 샘플 수 (기본 1)" },
                     "max_anlas": { "type": "integer", "minimum": 0, "description": "reroll·decide(reroll_slots) 시 최대 유료 Anlas 상한 (기본 0)" },
@@ -588,7 +599,7 @@ pub fn tool_definitions() -> Value {
                     "include_staged": { "type": "boolean", "description": "true 시 가승인(staged) 슬롯도 함께 배포 (기본 false: locked만 배포)" },
                     "dry_run": { "type": "boolean", "description": "true 시 파일을 쓰지 않고 배포 대상과 카탈로그만 미리 확인" },
                     "slot_ids": { "type": "array", "items": { "type": "string" }, "description": "일부 슬롯만 선택 배포할 때 지정" },
-                    "force": { "type": "boolean", "description": "true 시 증분 캐시를 무시하고 전체 재인코딩" },
+                    "force": { "type": "boolean", "description": "true 시 증분 캐시를 무시하고 전체 재인코딩 (외부 수정 파일은 보호)" },
                     "prune_orphans": { "type": "boolean", "description": "true 시 매니페스트에서 제거된 이전 배포 고아 파일 정리" },
                     "write_lockfile": { "type": "boolean", "description": "공방 루트 uibeni.lock.yaml에 배포된 후보 시드·크롭·레시피 자동 기록 여부 (기본 true, dry_run=true 시 미기록)" }
                 },
@@ -1307,7 +1318,7 @@ mod tests {
         });
 
         enum_field_extractor!(review_fields, ReviewCommand, {
-            Summary("summary") { workspace_dir, slot_id, slot_ids, slot_filter, include_rejected },
+            Summary("summary") { workspace_dir, slot_id, slot_ids, slot_filter, include_rejected, compact, changed_only, affected_by, offset, limit },
             ContactSheet("contact_sheet") {
                 workspace_dir, slot_id, slot_ids, slot_filter, max_slots_per_sheet,
                 include_rejected, inspect_roi, inline_image

@@ -23,8 +23,8 @@ interface CropEditorProps {
   saving: boolean;
   groupSlotCount?: number;
   groupLabel?: string;
-  onSave: (crop: CropRect | null) => Promise<void>;
-  onSaveBatch?: (crop: CropRect | null) => Promise<void>;
+  onSave: (crop: CropRect | null) => Promise<boolean>;
+  onSaveBatch?: (crop: CropRect | null) => Promise<boolean>;
 }
 
 type DragHandle = 'move' | 'nw' | 'ne' | 'sw' | 'se';
@@ -185,6 +185,21 @@ export function CropEditor({
   }
 
   const payload = isFullFrameCrop(rect) ? null : rect;
+  const draft = useRef(rect);
+  draft.current = rect;
+
+  async function save(action: CropEditorProps['onSave'], reset = false) {
+    const identity = prevIdentityRef.current;
+    const crop = reset ? null : payload;
+    const saved = await action(crop);
+    if (!saved || prevIdentityRef.current !== identity || draft.current !== rect) return;
+    if (reset) {
+      setRect(DEFAULT_CROP);
+      setAspectPreset('free');
+    }
+    lastAppliedInitialRef.current = crop;
+    setDirty(false);
+  }
 
   return (
     <div className="crop-workspace">
@@ -331,13 +346,7 @@ export function CropEditor({
             type="button"
             className="btn-secondary"
             disabled={saving}
-            onClick={() => {
-              setRect(DEFAULT_CROP);
-              setAspectPreset('free');
-              setDirty(false);
-              lastAppliedInitialRef.current = null;
-              void onSave(null);
-            }}
+            onClick={() => void save(onSave, true)}
           >
             <RotateCcw size={15} />
             초기화
@@ -347,12 +356,7 @@ export function CropEditor({
               type="button"
               className="btn-secondary"
               disabled={saving}
-              onClick={() => {
-                void onSaveBatch(payload).then(() => {
-                  lastAppliedInitialRef.current = payload;
-                  setDirty(false);
-                });
-              }}
+              onClick={() => void save(onSaveBatch)}
             >
               <Layers size={15} />
               {groupLabel
@@ -364,12 +368,7 @@ export function CropEditor({
             type="button"
             className="btn-primary"
             disabled={saving}
-            onClick={() => {
-              void onSave(payload).then(() => {
-                lastAppliedInitialRef.current = payload;
-                setDirty(false);
-              });
-            }}
+            onClick={() => void save(onSave)}
           >
             <Save size={15} />
             {saving ? '저장 중...' : dirty ? '프레이밍 저장 *' : '프레이밍 저장'}

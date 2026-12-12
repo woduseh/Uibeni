@@ -170,7 +170,7 @@ reference_images:
 
     let env_status = handle_env(
         &EnvRequest {
-            action: "status".into(),
+            action: uibeni_core::service::EnvAction::Status,
             target: None,
             comfyui_url: None,
             node_classes: None,
@@ -184,7 +184,7 @@ reference_images:
     let blocked = handle_batch(
         &BatchRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            action: "enqueue".into(),
+            action: uibeni_core::service::BatchAction::Enqueue,
             slot_ids: Some(vec!["Hina_smile".into()]),
             samples_per_slot: Some(1),
             ..Default::default()
@@ -206,7 +206,7 @@ reference_images:
     let batch_res = handle_batch(
         &BatchRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            action: "enqueue".into(),
+            action: uibeni_core::service::BatchAction::Enqueue,
             slot_ids: Some(vec!["Hina_default".into(), "Hina_smile".into()]),
             samples_per_slot: Some(1),
             max_anlas: Some(5),
@@ -223,7 +223,7 @@ reference_images:
     let sheet = handle_review(
         &ReviewRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            action: "contact_sheet".into(),
+            action: uibeni_core::service::ReviewAction::ContactSheet,
             slot_id: Some("Hina_default".into()),
             ..Default::default()
         },
@@ -237,7 +237,7 @@ reference_images:
     let staged = handle_review(
         &ReviewRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            action: "decide".into(),
+            action: uibeni_core::service::ReviewAction::Decide,
             picks: Some(std::collections::BTreeMap::from([(
                 "Hina_default".into(),
                 "#1".into(),
@@ -265,7 +265,7 @@ reference_images:
     let mega = handle_review(
         &ReviewRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            action: "contact_sheet".into(),
+            action: uibeni_core::service::ReviewAction::ContactSheet,
             max_slots_per_sheet: Some(4),
             ..Default::default()
         },
@@ -297,7 +297,7 @@ reference_images:
     let uncertain_res = handle_batch(
         &BatchRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            action: "enqueue".into(),
+            action: uibeni_core::service::BatchAction::Enqueue,
             slot_ids: Some(vec!["Hina_default".into()]),
             samples_per_slot: Some(1),
             max_anlas: Some(0),
@@ -313,7 +313,7 @@ reference_images:
     let rec_preview = handle_batch(
         &BatchRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            action: "recover".into(),
+            action: uibeni_core::service::BatchAction::Recover,
             acknowledge_discard: Some(false),
             ..Default::default()
         },
@@ -327,7 +327,7 @@ reference_images:
     let rec_discard = handle_batch(
         &BatchRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            action: "recover".into(),
+            action: uibeni_core::service::BatchAction::Recover,
             acknowledge_discard: Some(true),
             ..Default::default()
         },
@@ -341,7 +341,7 @@ reference_images:
     let smile_staged = handle_review(
         &ReviewRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            action: "stage_pick".into(),
+            action: uibeni_core::service::ReviewAction::StagePick,
             slot_id: Some("Hina_smile".into()),
             candidate_id: Some("#1".into()),
             ..Default::default()
@@ -358,7 +358,7 @@ reference_images:
     let reroll_blocked = handle_review(
         &ReviewRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            action: "reroll".into(),
+            action: uibeni_core::service::ReviewAction::Reroll,
             slot_id: Some("Hina_smile".into()),
             max_anlas: Some(0),
             ..Default::default()
@@ -625,7 +625,7 @@ rules:
     let draft_batch = handle_batch(
         &BatchRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            action: "enqueue".into(),
+            action: uibeni_core::service::BatchAction::Enqueue,
             slot_ids: Some(vec!["Hero_default".into()]),
             samples_per_slot: Some(3),
             max_anlas: Some(0),
@@ -664,7 +664,7 @@ rules:
     handle_review(
         &ReviewRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            action: "stage_pick".into(),
+            action: uibeni_core::service::ReviewAction::StagePick,
             slot_id: Some("Hero_default".into()),
             candidate_id: Some("#2".into()),
             ..Default::default()
@@ -677,7 +677,7 @@ rules:
     let refine_batch = handle_batch(
         &BatchRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            action: "refine".into(),
+            action: uibeni_core::service::BatchAction::Refine,
             samples_per_slot: Some(1),
             max_anlas: Some(0),
             ..Default::default()
@@ -840,7 +840,7 @@ rules:
     let res = handle_batch(
         &BatchRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            action: "enqueue".into(),
+            action: uibeni_core::service::BatchAction::Enqueue,
             slot_ids: Some(vec!["Slot_NAI".into(), "Slot_Comfy".into()]),
             samples_per_slot: Some(1),
             max_anlas: Some(0),
@@ -1017,7 +1017,7 @@ rules:
 
     let inspected = handle_env(
         &EnvRequest {
-            action: "inspect_comfyui".into(),
+            action: uibeni_core::service::EnvAction::InspectComfyui,
             target: None,
             comfyui_url: None,
             node_classes: Some(vec!["KSampler".into(), "MissingNode".into()]),
@@ -1048,7 +1048,7 @@ rules:
     let batch = handle_batch(
         &BatchRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            action: "enqueue".into(),
+            action: uibeni_core::service::BatchAction::Enqueue,
             slot_ids: Some(vec!["Char_default".into()]),
             samples_per_slot: Some(2),
             max_anlas: Some(0),
@@ -1072,6 +1072,7 @@ rules:
     store
         .enqueue_batch(&[
             NewJobInput {
+                input_hash: None,
                 id: "job-recover".into(),
                 batch_id: "b-rec".into(),
                 slot_id: "Char_default".into(),
@@ -1088,6 +1089,7 @@ rules:
                 auto_stage: false,
             },
             NewJobInput {
+                input_hash: None,
                 id: "job-cancel".into(),
                 batch_id: "b-can".into(),
                 slot_id: "Char_default".into(),
@@ -1122,7 +1124,7 @@ rules:
     let recovered = handle_batch(
         &BatchRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            action: "recover".into(),
+            action: uibeni_core::service::BatchAction::Recover,
             batch_id: Some("b-rec".into()),
             ..Default::default()
         },
@@ -1136,7 +1138,7 @@ rules:
     let cancelled = handle_batch(
         &BatchRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            action: "cancel".into(),
+            action: uibeni_core::service::BatchAction::Cancel,
             batch_id: Some("b-can".into()),
             ..Default::default()
         },
@@ -1261,7 +1263,7 @@ fn dual_lane_worker_wakes_idle_comfyui_lane_while_novelai_is_running() {
     handle_batch(
         &BatchRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            action: "enqueue".into(),
+            action: uibeni_core::service::BatchAction::Enqueue,
             slot_ids: Some(vec!["Slot_NAI".into()]),
             samples_per_slot: Some(1),
             max_anlas: Some(0),
@@ -1299,7 +1301,7 @@ fn dual_lane_worker_wakes_idle_comfyui_lane_while_novelai_is_running() {
     handle_batch(
         &BatchRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            action: "enqueue".into(),
+            action: uibeni_core::service::BatchAction::Enqueue,
             slot_ids: Some(vec!["Slot_Comfy".into()]),
             samples_per_slot: Some(1),
             max_anlas: Some(0),
@@ -1430,7 +1432,7 @@ fn seed_params_override_provenance_unreject_and_per_class_preflight() {
     handle_batch(
         &BatchRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            action: "enqueue".into(),
+            action: uibeni_core::service::BatchAction::Enqueue,
             slot_ids: Some(vec!["Hero_default".into()]),
             samples_per_slot: Some(1),
             max_anlas: Some(0),
@@ -1469,7 +1471,7 @@ fn seed_params_override_provenance_unreject_and_per_class_preflight() {
     handle_review(
         &ReviewRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            action: "reject".into(),
+            action: uibeni_core::service::ReviewAction::Reject,
             slot_id: Some("Hero_default".into()),
             candidate_id: Some(cid.clone()),
             ..Default::default()
@@ -1488,7 +1490,7 @@ fn seed_params_override_provenance_unreject_and_per_class_preflight() {
     let restored = handle_review(
         &ReviewRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            action: "unreject".into(),
+            action: uibeni_core::service::ReviewAction::Unreject,
             slot_id: Some("Hero_default".into()),
             candidate_id: Some(cid),
             ..Default::default()
@@ -1586,7 +1588,7 @@ rules:
     let res = handle_batch(
         &BatchRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            action: "enqueue".into(),
+            action: uibeni_core::service::BatchAction::Enqueue,
             slot_ids: Some(vec!["Hero_default".into()]),
             samples_per_slot: Some(1),
             max_anlas: Some(5),
@@ -1753,7 +1755,7 @@ base_caption: "1girl, solo"
     let res = handle_batch(
         &BatchRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            action: "enqueue".into(),
+            action: uibeni_core::service::BatchAction::Enqueue,
             slot_ids: Some(vec!["Hero_default".into()]),
             samples_per_slot: Some(1),
             ..Default::default()
@@ -1833,7 +1835,7 @@ fn novelai_in_flight_cancel_drains_and_preserves_paid_candidate_without_auto_sta
     handle_batch(
         &BatchRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            action: "enqueue".into(),
+            action: uibeni_core::service::BatchAction::Enqueue,
             slot_ids: Some(vec!["Hero_default".into()]),
             samples_per_slot: Some(1),
             auto_stage: Some(true),
@@ -1872,7 +1874,7 @@ fn novelai_in_flight_cancel_drains_and_preserves_paid_candidate_without_auto_sta
     let cancel_res = handle_batch(
         &BatchRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            action: "cancel".into(),
+            action: uibeni_core::service::BatchAction::Cancel,
             ..Default::default()
         },
         &runtime,
@@ -1986,6 +1988,7 @@ fn comfyui_batch_recover_reattaches_pending_prompt_without_resubmitting() {
     let mut store = AtelierStore::open(ws).unwrap();
     store
         .enqueue_batch(&[NewJobInput {
+            input_hash: None,
             id: "job-reattach".into(),
             batch_id: "b-reattach".into(),
             slot_id: "Hero_default".into(),
@@ -2015,7 +2018,7 @@ fn comfyui_batch_recover_reattaches_pending_prompt_without_resubmitting() {
     let rec = handle_batch(
         &BatchRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            action: "recover".into(),
+            action: uibeni_core::service::BatchAction::Recover,
             batch_id: Some("b-reattach".into()),
             ..Default::default()
         },

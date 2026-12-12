@@ -1,3 +1,4 @@
+use super::ReviewAction;
 use super::{
     batch::{finish_enqueued_batch, launch_worker, prepare_batch_jobs, BatchRequest},
     WorkerLauncher, DEFAULT_MAX_IMAGES,
@@ -29,7 +30,7 @@ use std::{
 #[serde(deny_unknown_fields)]
 pub struct ReviewRequest {
     pub workspace_dir: String,
-    pub action: String,
+    pub action: ReviewAction,
     #[serde(default)]
     pub slot_id: Option<String>,
     #[serde(default)]
@@ -44,6 +45,11 @@ pub struct ReviewRequest {
     pub candidate_ids: Option<Vec<String>>,
     #[serde(default)]
     pub include_rejected: Option<bool>,
+    pub compact: Option<bool>,
+    pub changed_only: Option<bool>,
+    pub affected_by: Option<String>,
+    pub offset: Option<usize>,
+    pub limit: Option<usize>,
     #[serde(default)]
     pub samples_per_slot: Option<usize>,
     #[serde(default)]
@@ -114,126 +120,183 @@ pub struct ReviewRequest {
     pub dialogue_bar: Option<bool>,
 }
 
+fn affected_slots(
+    slots: &[crate::planner::ResolvedSlot],
+    anchor: &str,
+) -> Result<BTreeSet<String>> {
+    if !slots.iter().any(|s| s.id == anchor) {
+        return Err(UibeniError::NotFound(format!(
+            "anchor slot '{anchor}' not found"
+        )));
+    }
+    let mut by_depth: Vec<_> = slots.iter().collect();
+    by_depth.sort_unstable_by_key(|s| s.depth);
+    let mut affected = BTreeSet::from([anchor.to_owned()]);
+    for slot in by_depth {
+        if slot.depends_on.iter().any(|id| affected.contains(id)) {
+            affected.insert(slot.id.clone());
+        }
+    }
+    affected.remove(anchor);
+    Ok(affected)
+}
+
 pub fn review_summary(req: &ReviewRequest) -> Result<Value> {
+    use super::changes::{load_ledger, ChangeIndex, PublishState};
     let ws = Path::new(&req.workspace_dir);
     let manifest = load_manifest(ws)?;
-    let plan = resolve_slot_plan(&manifest)?;
-    let ws_display = clean_display_path(ws);
-    let rt_clean_path = PathBuf::from(&ws_display).join(UIBENI_RUNTIME_DIR);
-    let store_opt = AtelierStore::open_read_only(ws)?;
-    let selections = match &store_opt {
-        Some(s) => s.list_selections()?,
-        None => BTreeMap::new(),
-    };
-    let counts = match &store_opt {
-        Some(s) => s.queue_counts(None)?,
-        None => QueueCounts::default(),
-    };
-    let last_errors = match &store_opt {
-        Some(s) => s.latest_error_jobs_by_slot(req.slot_id.as_deref())?,
-        None => BTreeMap::new(),
-    };
-    let include_rejected = req.include_rejected.unwrap_or(false);
-    let mut all_cands = if req.slot_id.is_none() {
-        match &store_opt {
-            Some(s) => Some(s.list_all_candidates(include_rejected)?),
-            None => Some(BTreeMap::new()),
-        }
+    let mut plan = resolve_slot_plan(&manifest)?;
+    let compact = req.compact.unwrap_or(false);
+    let changed_only = req.changed_only.unwrap_or(false);
+    let offset = req.offset.unwrap_or(0);
+    if req.limit == Some(0) {
+        return Err(UibeniError::Manifest(
+            "summary limit must be positive".into(),
+        ));
+    }
+    let impact = if let Some(id) = req.affected_by.as_deref() {
+        crate::profile::resolve_profile_graph(ws, &manifest, &mut plan, &mut Default::default())?;
+        Some(affected_slots(&plan.slots, id)?)
     } else {
         None
     };
-    let slot_ids_filter: Option<BTreeSet<&str>> = req
-        .slot_ids
-        .as_ref()
-        .filter(|ids| !ids.is_empty())
-        .map(|ids| ids.iter().map(String::as_str).collect());
-    let slot_needle = req
+    let requested: BTreeSet<_> = req.slot_ids.iter().flatten().collect();
+    let needle = req
         .slot_filter
         .as_deref()
-        .map(|s| s.trim().to_ascii_lowercase())
-        .filter(|s| !s.is_empty());
-
-    let mut slots_json = Vec::new();
-    for slot in &plan.slots {
-        if let Some(ref target_id) = req.slot_id {
-            if &slot.id != target_id {
-                continue;
-            }
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let slots: Vec<_> = plan
+        .slots
+        .iter()
+        .filter(|slot| {
+            let matches = if let Some(id) = &req.slot_id {
+                &slot.id == id
+            } else {
+                (requested.is_empty() || requested.contains(&slot.id))
+                    && (needle.is_empty() || slot.id.to_ascii_lowercase().contains(&needle))
+            };
+            matches && impact.as_ref().is_none_or(|ids| ids.contains(&slot.id))
+        })
+        .collect();
+    let rt_clean_path = PathBuf::from(clean_display_path(ws)).join(UIBENI_RUNTIME_DIR);
+    let store = AtelierStore::open_read_only(ws)?;
+    let ledger = load_ledger(ws, manifest.target.as_ref(), store.as_ref())?;
+    let (selections, counts, last_errors, candidates) = if let Some(store) = &store {
+        let include_rejected = req.include_rejected.unwrap_or(false);
+        let candidates = if slots.len() == plan.slots.len() || changed_only {
+            store.list_all_candidates(include_rejected)?
         } else {
-            if let Some(ref set) = slot_ids_filter {
-                if !set.contains(slot.id.as_str()) {
-                    continue;
-                }
-            }
-            if let Some(ref needle) = slot_needle {
-                if !slot.id.to_ascii_lowercase().contains(needle) {
-                    continue;
-                }
-            }
-        }
-        let sel = selections
-            .get(&slot.id)
-            .map(|s| s.state.clone())
-            .unwrap_or_default();
-        let cands = if let Some(ref mut map) = all_cands {
-            map.remove(&slot.id).unwrap_or_default()
-        } else {
-            match &store_opt {
-                Some(s) => s.list_candidates(&slot.id, include_rejected)?,
-                None => Vec::new(),
-            }
-        };
-        let selected_image_path = match sel.candidate_id() {
-            Some(cid) => cands
-                .iter()
-                .find(|c| c.id == cid)
-                .map(|c| c.file_rel_path.clone())
-                .or_else(|| {
-                    store_opt
+            let ids: Vec<_> = slots.iter().map(|s| s.id.clone()).collect();
+            let filtered = store.list_candidates_for_slots(&ids, include_rejected)?;
+            if filtered.values().flatten().any(|c| {
+                c.parent_candidate_id.is_some()
+                    || c.recipe
                         .as_ref()
-                        .and_then(|s| s.get_candidate(cid).ok().flatten())
-                        .map(|c| c.file_rel_path)
-                })
-                .map(|rel| Value::String(join_clean_path(&rt_clean_path, &rel)))
-                .unwrap_or(Value::Null),
-            None => Value::Null,
+                        .and_then(|r| r.get("anchor_inputs"))
+                        .and_then(|v| v.as_array())
+                        .is_some_and(|refs| !refs.is_empty())
+            }) {
+                store.list_all_candidates(include_rejected)?
+            } else {
+                filtered
+            }
         };
-        let latest_cand = cands
+        (
+            store.list_selections()?,
+            store.queue_counts(None)?,
+            store.latest_error_jobs_by_slot(req.slot_id.as_deref())?,
+            candidates,
+        )
+    } else {
+        (
+            BTreeMap::new(),
+            QueueCounts::default(),
+            BTreeMap::new(),
+            BTreeMap::new(),
+        )
+    };
+    let changes = ChangeIndex::new(manifest.target.as_ref(), &ledger, &selections, &candidates);
+    let mut rows = Vec::new();
+    let mut total = 0;
+    for slot in slots {
+        let selection = selections
+            .get(&slot.id)
+            .map(|s| &s.state)
+            .unwrap_or(&SelectionState::Empty);
+        let publish = changes.publish_state(slot)?;
+        let anchor_changed = changes.anchor_changed(&slot.id);
+        if changed_only
+            && publish != PublishState::Changed
+            && !(publish == PublishState::Unpublished && selection.candidate_id().is_some())
+            && anchor_changed != Some(true)
+        {
+            continue;
+        }
+        total += 1;
+        if total <= offset || req.limit.is_some_and(|n| rows.len() >= n) {
+            continue;
+        }
+        let cands = candidates
+            .get(&slot.id)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let latest = cands
             .iter()
             .rev()
             .find(|c| !c.rejected)
             .or_else(|| cands.last());
-        let latest_candidate_id = latest_cand
-            .map(|c| Value::String(c.id.clone()))
-            .unwrap_or(Value::Null);
-        let latest_candidate_path = latest_cand
-            .map(|c| Value::String(join_clean_path(&rt_clean_path, &c.file_rel_path)))
-            .unwrap_or(Value::Null);
-        let last_error = last_errors
-            .get(&slot.id)
-            .map(serde_json::to_value)
-            .transpose()?
-            .unwrap_or(Value::Null);
-        slots_json.push(json!({
-            "slot_id": slot.id,
-            "role": slot.role,
-            "depth": slot.depth,
-            "is_anchor": slot.is_anchor,
-            "depends_on": slot.depends_on,
-            "selection": sel,
-            "selected_image_path": selected_image_path,
-            "latest_candidate_id": latest_candidate_id,
-            "latest_candidate_path": latest_candidate_path,
-            "last_error": last_error,
-            "candidate_count": cands.len(),
-            "candidates": cands,
-        }));
+        let mut row = json!({
+            "slot_id":slot.id,
+            "selection":selection,
+            "candidate_count":cands.len(),
+            "latest_candidate_id":latest.map(|c|&c.id),
+            "last_error":last_errors.get(&slot.id),
+            "publish_state":publish,
+            "anchor_changed":anchor_changed,
+        });
+        if !compact {
+            let selected = selection
+                .candidate_id()
+                .and_then(|cid| cands.iter().find(|c| c.id == cid));
+            row["role"] = json!(slot.role);
+            row["depth"] = json!(slot.depth);
+            row["is_anchor"] = json!(slot.is_anchor);
+            row["depends_on"] = json!(slot.depends_on);
+            row["selected_image_path"] =
+                json!(selected.map(|c| join_clean_path(&rt_clean_path, &c.file_rel_path)));
+            row["latest_candidate_path"] =
+                json!(latest.map(|c| join_clean_path(&rt_clean_path, &c.file_rel_path)));
+            row["candidates"] = serde_json::to_value(cands)?;
+        }
+        rows.push(row);
     }
+    let end = offset.saturating_add(rows.len());
     Ok(json!({
-        "workspace_name": manifest.name,
-        "queue_counts": counts,
-        "slots": slots_json,
+        "workspace_name":manifest.name,
+        "queue_counts":counts,
+        "matched_slots":total,
+        "next_offset":(end<total).then_some(end),
+        "slots":rows,
     }))
+}
+
+fn reroll_request(req: &ReviewRequest, slot_ids: Vec<String>) -> BatchRequest {
+    BatchRequest {
+        workspace_dir: req.workspace_dir.clone(),
+        action: super::BatchAction::Enqueue,
+        profile: req.profile.clone(),
+        slot_ids: Some(slot_ids),
+        samples_per_slot: req.samples_per_slot,
+        max_anlas: req.max_anlas,
+        max_images: Some(DEFAULT_MAX_IMAGES),
+        wait_ms: req.wait_ms,
+        seed: req.seed,
+        slot_seeds: req.slot_seeds.clone(),
+        params_override: req.params_override.clone(),
+        ..Default::default()
+    }
 }
 
 pub fn handle_review(
@@ -242,9 +305,9 @@ pub fn handle_review(
     launcher: &WorkerLauncher,
 ) -> Result<Value> {
     let ws = Path::new(&req.workspace_dir);
-    match req.action.as_str() {
-        "summary" => review_summary(req),
-        "contact_sheet" => {
+    match req.action {
+        ReviewAction::Summary => review_summary(req),
+        ReviewAction::ContactSheet => {
             let include_rejected = req.include_rejected.unwrap_or(false);
             let sheet_opts = ContactSheetOptions {
                 include_rejected,
@@ -315,12 +378,16 @@ pub fn handle_review(
             };
 
             let max_per_sheet = req.max_slots_per_sheet.unwrap_or(8);
-            let report =
-                build_mega_contact_sheets_with_options(ws, &target_ids, max_per_sheet, &sheet_opts)?;
+            let report = build_mega_contact_sheets_with_options(
+                ws,
+                &target_ids,
+                max_per_sheet,
+                &sheet_opts,
+            )?;
             Ok(serde_json::to_value(report)?)
         }
-        "decide" => handle_review_decide(ws, req, runtime, launcher),
-        "prepare_edit" => {
+        ReviewAction::Decide => handle_review_decide(ws, req, runtime, launcher),
+        ReviewAction::PrepareEdit => {
             let prep = prepare_edit(
                 ws,
                 &PrepareEditRequest {
@@ -332,7 +399,7 @@ pub fn handle_review(
             )?;
             Ok(serde_json::to_value(prep)?)
         }
-        "ingest" => {
+        ReviewAction::Ingest => {
             let items = if let Some(ref list) = req.ingests {
                 list.clone()
             } else {
@@ -365,7 +432,7 @@ pub fn handle_review(
             }
             Ok(serde_json::to_value(report)?)
         }
-        "stage_pick" => {
+        ReviewAction::StagePick => {
             let slot_id = req.slot_id.as_deref().ok_or_else(|| {
                 UibeniError::Manifest("stage_pick requires 'slot_id'".to_string())
             })?;
@@ -386,7 +453,7 @@ pub fn handle_review(
                 "worker_started": worker_started,
             }))
         }
-        "reject" => {
+        ReviewAction::Reject => {
             let slot_id = req
                 .slot_id
                 .as_deref()
@@ -419,7 +486,7 @@ pub fn handle_review(
                 "studio_rev": studio_rev,
             }))
         }
-        "unreject" => {
+        ReviewAction::Unreject => {
             let slot_id = req
                 .slot_id
                 .as_deref()
@@ -448,28 +515,12 @@ pub fn handle_review(
                 "selection": store.get_selection(slot_id)?,
             }))
         }
-        "reroll" => {
+        ReviewAction::Reroll => {
             let slot_id = req
                 .slot_id
                 .as_deref()
                 .ok_or_else(|| UibeniError::Manifest("reroll requires 'slot_id'".to_string()))?;
-            let batch_req = BatchRequest {
-                workspace_dir: req.workspace_dir.clone(),
-                action: "enqueue".to_string(),
-                profile: req.profile.clone(),
-                slot_ids: Some(vec![slot_id.to_string()]),
-                samples_per_slot: Some(req.samples_per_slot.unwrap_or(1).max(1)),
-                max_anlas: Some(req.max_anlas.unwrap_or(0)),
-                max_images: Some(DEFAULT_MAX_IMAGES),
-                wait_ms: req.wait_ms,
-                batch_id: None,
-                acknowledge_discard: None,
-                stage: None,
-                seed: req.seed,
-                slot_seeds: req.slot_seeds.clone(),
-                params_override: req.params_override.clone(),
-                auto_stage: None,
-            };
+            let batch_req = reroll_request(req, vec![slot_id.to_owned()]);
             let mut store = AtelierStore::open(ws)?;
             let selections = store.list_selections()?;
             let Some(prepared) = prepare_batch_jobs(ws, &batch_req, &selections)? else {
@@ -495,7 +546,7 @@ pub fn handle_review(
                 launcher,
             )
         }
-        "lookbook" => {
+        ReviewAction::Lookbook => {
             let effective_slot_ids = req.slot_ids.clone().or_else(|| {
                 req.slot_id
                     .as_deref()
@@ -516,7 +567,7 @@ pub fn handle_review(
             )?;
             Ok(serde_json::to_value(report)?)
         }
-        "stage_preview" => {
+        ReviewAction::StagePreview => {
             let bg_path = req
                 .bg_path
                 .as_deref()
@@ -549,9 +600,6 @@ pub fn handle_review(
             )?;
             Ok(serde_json::to_value(report)?)
         }
-        other => Err(UibeniError::Manifest(format!(
-            "unsupported uibeni_review action '{other}' (expected summary|contact_sheet|lookbook|stage_preview|stage_pick|reject|unreject|reroll|decide|prepare_edit|ingest)"
-        ))),
     }
 }
 
@@ -573,23 +621,7 @@ fn handle_review_decide(
 
     let prepared_reroll = if !reroll_list.is_empty() {
         let current_selections = store.list_selections()?;
-        let batch_req = BatchRequest {
-            workspace_dir: req.workspace_dir.clone(),
-            action: "enqueue".to_string(),
-            profile: req.profile.clone(),
-            slot_ids: Some(reroll_list.clone()),
-            samples_per_slot: Some(req.samples_per_slot.unwrap_or(1).max(1)),
-            max_anlas: Some(req.max_anlas.unwrap_or(0)),
-            max_images: Some(DEFAULT_MAX_IMAGES),
-            wait_ms: req.wait_ms,
-            batch_id: None,
-            acknowledge_discard: None,
-            stage: None,
-            seed: req.seed,
-            slot_seeds: req.slot_seeds.clone(),
-            params_override: req.params_override.clone(),
-            auto_stage: None,
-        };
+        let batch_req = reroll_request(req, reroll_list.clone());
         prepare_batch_jobs(ws, &batch_req, &current_selections)?
     } else {
         None

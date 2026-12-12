@@ -23,6 +23,12 @@ export type {
 } from './generated/types';
 
 export type SlotFilterKind = 'all' | 'empty' | 'staged' | 'locked' | 'uncertain';
+export type ReviewScope =
+  | 'all'
+  | import('./generated/types').PublishState
+  | 'anchor_changed'
+  | 'anchor_unknown'
+  | `anchor:${string}`;
 export type MatrixDensity = 's' | 'm' | 'l';
 
 export interface RerollOptions {

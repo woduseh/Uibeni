@@ -1,0 +1,28 @@
+backend: novelai
+model: nai-diffusion-5-full
+width: 768
+height: 1152
+steps: 28
+scale: 5.3
+sampler: k_euler_ancestral
+noise_schedule: karras
+cfg_rescale: 0.3
+quality_toggle: true
+uc_preset: 0
+variety_plus: true
+jitter_min_ms: 1500
+jitter_max_ms: 3000
+base_caption: "{{cast_tags | 1girl, solo}}, {{framing_tags}}, high complexity, year 2025, 0.6::artist:fkey ::, 0.5::artist:ningen mame ::, taut colored lineart, soft subsurface blush, warm intimate rim lighting, satin fabric sheen. {{scene_prose}}"
+negative_prompt: "lowres, artistic error, worst quality, bad quality, very displeasing, jpeg artifacts, blurry, bad anatomy, bad hands, extra digits, fewer digits, extra arms, watermark, signature, text, logo, username, speech bubble, multiple views, comic panels, chromatic aberration, dithering, halftone, screentone, mismatched pupils, realistic, photorealistic, 3d, western comic, harsh plastic skin, flat lighting, {{scene_neg}}"
+characters:
+  - prompt: "{{char_subject | girl}}, {{char_tags}}. {{char_prose}}"
+    negative_prompt: "realistic, photorealistic, 3d, bad hands, extra fingers, extra arms, asymmetrical eyes, {{char_neg}}, {{emotion_neg}}"
+    position:
+      x: 0.5
+      y: 0.53
+  - prompt: "{{char2_prompt}}"
+    negative_prompt: "bad anatomy, bad hands, extra fingers, {{char2_neg}}"
+    optional: true
+    position:
+      x: 0.68
+      y: 0.55

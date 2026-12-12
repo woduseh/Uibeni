@@ -372,6 +372,28 @@ select {
   gap: 10px;
 }
 
+.review-scope,
+.comparison-source select {
+  max-width: 100%;
+  min-width: 0;
+  height: 34px;
+  padding: 0 8px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  background: var(--bg-sheet);
+  color: var(--ink-primary);
+  font-size: var(--text-sm);
+  text-overflow: ellipsis;
+}
+
+.review-scope {
+  width: 9rem;
+}
+
+.review-scope.is-active {
+  border-color: var(--anchor-gold);
+}
+
 .anchor-toggle {
   display: inline-flex;
   align-items: center;
@@ -952,10 +974,18 @@ input[type="range"]:focus-visible,
 }
 
 .tile-count {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   font-size: var(--text-sm);
   color: var(--ink-muted);
   white-space: nowrap;
   flex-shrink: 0;
+}
+
+.tile-alert {
+  display: inline-flex;
+  color: var(--warn-amber);
 }
 
 .tile-sub {
@@ -1161,6 +1191,7 @@ input[type="range"]:focus-visible,
   flex-direction: column;
   gap: 2px;
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .lightbox-title-group h2 {
@@ -1179,6 +1210,33 @@ input[type="range"]:focus-visible,
   flex-wrap: wrap;
   align-items: center;
   gap: 8px;
+  min-width: 0;
+}
+
+.comparison-source,
+.comparison-source label {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.comparison-source {
+  flex-wrap: wrap;
+  padding: 6px 16px;
+  border-bottom: 1px solid var(--hairline);
+  background: var(--bg-page);
+  font-size: var(--text-sm);
+  color: var(--ink-muted);
+}
+
+.comparison-source label span {
+  white-space: nowrap;
+}
+
+.comparison-source select {
+  max-width: min(50vw, 32rem);
+  height: 28px;
 }
 
 .nav-pair {
@@ -1237,6 +1295,7 @@ input[type="range"]:focus-visible,
 
 .pane-title-anchor {
   color: var(--anchor-gold);
+  overflow-wrap: anywhere;
 }
 
 .pane-sub {
@@ -1801,6 +1860,16 @@ input[type="range"]:focus-visible,
   color: var(--warn-amber);
 }
 
+.export-warnings {
+  margin: 0;
+  padding: 10px 12px 10px 28px;
+  border-radius: var(--radius-sm);
+  font-size: var(--text-sm);
+  color: var(--warn-amber);
+  background: var(--warn-amber-tint);
+  overflow-wrap: anywhere;
+}
+
 .export-actions {
   display: flex;
   flex-wrap: wrap;
@@ -2191,6 +2260,10 @@ input[type="range"]:focus-visible,
   pointer-events: none;
 }
 
+.lightbox-shell + .toast-stack {
+  bottom: min(32dvh, 180px);
+}
+
 .toast-stack.is-lifted {
   bottom: calc(52dvh + 12px);
 }
@@ -2219,6 +2292,7 @@ input[type="range"]:focus-visible,
 }
 
 .toast-message {
+  overflow-wrap: anywhere;
   flex: 1;
   min-width: 0;
 }
@@ -2389,6 +2463,11 @@ input[type="range"]:focus-visible,
 
   .lightbox-shell {
     height: calc(100dvh - 16px);
+    overflow-y: auto;
+  }
+
+  .lightbox-workspace {
+    min-height: 300px;
   }
 
   .search-box input {

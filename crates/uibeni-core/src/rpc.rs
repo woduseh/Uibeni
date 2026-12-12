@@ -534,7 +534,7 @@ mod tests {
         .unwrap();
         dispatch_rpc(RpcRequest::Review(Box::new(ReviewRequest {
             workspace_dir: ws_str.clone(),
-            action: "reject".into(),
+            action: crate::service::ReviewAction::Reject,
             slot_id: Some("Char_Home_default".into()),
             candidate_id: Some("cand_a".into()),
             ..Default::default()
@@ -638,7 +638,7 @@ mod tests {
         // Agent review reject must remain blocked on locked slots even for non-winners.
         let agent_err = dispatch_rpc(RpcRequest::Review(Box::new(ReviewRequest {
             workspace_dir: ws_str.clone(),
-            action: "reject".into(),
+            action: crate::service::ReviewAction::Reject,
             slot_id: Some("Hero_Default".into()),
             candidate_id: Some("cand_alt".into()),
             ..Default::default()

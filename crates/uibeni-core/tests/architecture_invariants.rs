@@ -440,7 +440,7 @@ fn read_only_service_commands_create_no_runtime_dir() {
     handle_batch(
         &BatchRequest {
             workspace_dir: ws.clone(),
-            action: "status".into(),
+            action: uibeni_core::service::BatchAction::Status,
             ..Default::default()
         },
         &rt,
@@ -451,7 +451,7 @@ fn read_only_service_commands_create_no_runtime_dir() {
     handle_review(
         &ReviewRequest {
             workspace_dir: ws.clone(),
-            action: "summary".into(),
+            action: uibeni_core::service::ReviewAction::Summary,
             ..Default::default()
         },
         &rt,
@@ -462,7 +462,7 @@ fn read_only_service_commands_create_no_runtime_dir() {
     let _ = handle_review(
         &ReviewRequest {
             workspace_dir: ws,
-            action: "prepare_edit".into(),
+            action: uibeni_core::service::ReviewAction::PrepareEdit,
             slot_id: Some("Char_Home_Default".into()),
             ..Default::default()
         },
@@ -513,7 +513,7 @@ fn safety_guardrails_defaults_and_batch_limits() {
     let batch_err = handle_batch(
         &BatchRequest {
             workspace_dir: ws.clone(),
-            action: "enqueue".into(),
+            action: uibeni_core::service::BatchAction::Enqueue,
             slot_ids: Some(vec!["Char_Home_Default".into()]),
             samples_per_slot: Some(DEFAULT_MAX_IMAGES + 1),
             ..Default::default()
@@ -542,7 +542,7 @@ fn safety_guardrails_defaults_and_batch_limits() {
     let budget_err = handle_batch(
         &BatchRequest {
             workspace_dir: ws.clone(),
-            action: "enqueue".into(),
+            action: uibeni_core::service::BatchAction::Enqueue,
             profile: Some("profiles/paid.yaml".into()),
             slot_ids: Some(vec!["Char_Home_Default".into()]),
             samples_per_slot: Some(1),
@@ -578,7 +578,7 @@ fn safety_guardrails_defaults_and_batch_limits() {
     let refine_limit_err = handle_batch(
         &BatchRequest {
             workspace_dir: ws.clone(),
-            action: "refine".into(),
+            action: uibeni_core::service::BatchAction::Refine,
             profile: Some("profiles/nai_v5.yaml".into()),
             slot_ids: Some(vec!["Char_Home_Default".into()]),
             samples_per_slot: Some(DEFAULT_MAX_IMAGES + 1),
@@ -599,7 +599,7 @@ fn safety_guardrails_defaults_and_batch_limits() {
     let refine_budget_err = handle_batch(
         &BatchRequest {
             workspace_dir: ws,
-            action: "refine".into(),
+            action: uibeni_core::service::BatchAction::Refine,
             profile: Some("profiles/paid.yaml".into()),
             slot_ids: Some(vec!["Char_Home_Default".into()]),
             samples_per_slot: Some(1),

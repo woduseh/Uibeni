@@ -212,11 +212,6 @@ impl AtelierStore {
         }
 
         let reroll_inserted = if !input.reroll_jobs.is_empty() {
-            tx.execute(
-                "INSERT INTO schema_meta (key, value) VALUES ('queue_paused', '0')
-                 ON CONFLICT(key) DO UPDATE SET value = '0'",
-                [],
-            )?;
             enqueue_batch_in_tx(&tx, &input.reroll_jobs, now)?
         } else {
             Vec::new()
@@ -891,52 +886,14 @@ impl AtelierStore {
     }
 
     pub fn list_unreferenced_rejected_candidates(&self) -> Result<Vec<CandidateRecord>> {
-        let mut stmt = self.conn.prepare(
-            "SELECT c.id, c.slot_id, c.job_id, c.backend, c.profile_path, c.file_rel_path,
-                    c.sha256, c.width, c.height, c.seed, c.rejected, c.meta_json, c.created_at,
-                    c.dhash, c.sharpness, c.stage, c.parent_candidate_id, c.generation_hop, c.recipe_json
-             FROM candidates c
-             WHERE c.rejected = 1
-               AND NOT EXISTS (SELECT 1 FROM selections s WHERE s.candidate_id = c.id)
-               AND NOT EXISTS (
-                   SELECT 1 FROM jobs j
-                   WHERE j.parent_candidate_id = c.id
-                     AND j.status IN ('queued', 'waiting_anchor', 'submitting', 'running', 'cancelling', 'uncertain')
-               )",
-        )?;
-        let rows = stmt.query_map([], row_to_candidate)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
+        gc_candidates(&self.conn)
     }
 
     pub fn claim_and_delete_unreferenced_rejected_candidates(
         &mut self,
     ) -> Result<Vec<CandidateRecord>> {
         let tx = self.write_tx()?;
-        let victims: Vec<CandidateRecord> = {
-            let mut stmt = tx.prepare(
-                "SELECT c.id, c.slot_id, c.job_id, c.backend, c.profile_path, c.file_rel_path,
-                        c.sha256, c.width, c.height, c.seed, c.rejected, c.meta_json, c.created_at,
-                        c.dhash, c.sharpness, c.stage, c.parent_candidate_id, c.generation_hop, c.recipe_json
-                 FROM candidates c
-                 WHERE c.rejected = 1
-                   AND NOT EXISTS (SELECT 1 FROM selections s WHERE s.candidate_id = c.id)
-                   AND NOT EXISTS (
-                       SELECT 1 FROM jobs j
-                       WHERE j.parent_candidate_id = c.id
-                         AND j.status IN ('queued', 'waiting_anchor', 'submitting', 'running', 'cancelling', 'uncertain')
-                   )",
-            )?;
-            let rows = stmt.query_map([], row_to_candidate)?;
-            let mut out = Vec::new();
-            for row in rows {
-                out.push(row?);
-            }
-            out
-        };
+        let victims = gc_candidates(&tx)?;
         if !victims.is_empty() {
             for cand in &victims {
                 tx.execute("DELETE FROM candidates WHERE id = ?1", params![cand.id])?;
@@ -946,4 +903,23 @@ impl AtelierStore {
         tx.commit()?;
         Ok(victims)
     }
+}
+
+// Keep ancestors of every retained image, including previously exported edits.
+fn gc_candidates(conn: &rusqlite::Connection) -> Result<Vec<CandidateRecord>> {
+    let mut stmt=conn.prepare(&format!(
+        "WITH RECURSIVE retained(id) AS (
+             SELECT id FROM candidates WHERE rejected = 0
+             UNION SELECT candidate_id FROM selections WHERE candidate_id IS NOT NULL
+             UNION SELECT candidate_id FROM export_ledger
+             UNION SELECT parent_candidate_id FROM jobs WHERE parent_candidate_id IS NOT NULL
+                  AND status IN ('queued','waiting_anchor','submitting','running','cancelling','uncertain')
+             UNION SELECT c.parent_candidate_id FROM candidates c JOIN retained r ON r.id = c.id
+                  WHERE c.parent_candidate_id IS NOT NULL
+         )
+         SELECT {CANDIDATE_SELECT_COLS} FROM candidates
+         WHERE rejected = 1 AND id NOT IN (SELECT id FROM retained)"
+    ))?;
+    let rows = stmt.query_map([], row_to_candidate)?;
+    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }

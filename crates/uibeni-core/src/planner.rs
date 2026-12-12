@@ -239,66 +239,8 @@ pub fn resolve_slot_plan(manifest: &StudioManifest) -> Result<SlotPlanSummary> {
         output_paths_ci.insert(norm_out, slot_id.clone());
     }
 
-    let mut dependents: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    let mut in_degree: BTreeMap<String, usize> = BTreeMap::new();
-    let mut referenced_anchors: BTreeSet<String> = BTreeSet::new();
-
-    for (slot_id, slot) in &slots_by_id {
-        in_degree.insert(slot_id.clone(), slot.depends_on.len());
-        for target in &slot.depends_on {
-            if !slots_by_id.contains_key(target) {
-                return Err(UibeniError::UnknownDependency {
-                    slot: slot_id.clone(),
-                    target: target.clone(),
-                });
-            }
-            referenced_anchors.insert(target.clone());
-            dependents
-                .entry(target.clone())
-                .or_default()
-                .push(slot_id.clone());
-        }
-    }
-
-    let mut queue: VecDeque<String> = in_degree
-        .iter()
-        .filter(|&(_, &deg)| deg == 0)
-        .map(|(id, _)| id.clone())
-        .collect();
-    let mut visited = 0usize;
-
-    while let Some(current_id) = queue.pop_front() {
-        visited += 1;
-        let current_depth = slots_by_id[&current_id].depth;
-        if let Some(children) = dependents.get(&current_id) {
-            for child_id in children {
-                if let Some(child) = slots_by_id.get_mut(child_id) {
-                    child.depth = child.depth.max(current_depth + 1);
-                }
-                if let Some(deg) = in_degree.get_mut(child_id) {
-                    *deg -= 1;
-                    if *deg == 0 {
-                        queue.push_back(child_id.clone());
-                    }
-                }
-            }
-        }
-    }
-
-    if visited != slots_by_id.len() {
-        let cycle_nodes: Vec<String> = in_degree
-            .into_iter()
-            .filter(|&(_, deg)| deg > 0)
-            .map(|(id, _)| id)
-            .collect();
-        return Err(UibeniError::DependencyCycle(cycle_nodes.join(", ")));
-    }
-
-    for slot in slots_by_id.values_mut() {
-        slot.is_anchor = referenced_anchors.contains(&slot.id);
-    }
-
     let mut slots: Vec<ResolvedSlot> = slots_by_id.into_values().collect();
+    refresh_slot_graph(&mut slots)?;
     slots.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.id.cmp(&b.id)));
 
     let anchor_slots = slots.iter().filter(|slot| slot.is_anchor).count();
@@ -319,6 +261,92 @@ pub fn resolve_slot_plan(manifest: &StudioManifest) -> Result<SlotPlanSummary> {
         lint_warnings: Vec::new(),
         slots,
     })
+}
+
+pub(crate) fn refresh_slot_graph(slots: &mut [ResolvedSlot]) -> Result<()> {
+    let by_id: BTreeMap<&str, usize> = slots
+        .iter()
+        .enumerate()
+        .map(|(idx, slot)| (slot.id.as_str(), idx))
+        .collect();
+    let mut children = vec![Vec::new(); slots.len()];
+    let mut pending = vec![0; slots.len()];
+    let mut queue = VecDeque::new();
+    for (idx, slot) in slots.iter().enumerate() {
+        pending[idx] = slot.depends_on.len();
+        if pending[idx] == 0 {
+            queue.push_back(idx);
+        }
+        for target in &slot.depends_on {
+            let parent =
+                by_id
+                    .get(target.as_str())
+                    .ok_or_else(|| UibeniError::UnknownDependency {
+                        slot: slot.id.clone(),
+                        target: target.clone(),
+                    })?;
+            children[*parent].push(idx);
+        }
+    }
+    let mut depth = vec![0; slots.len()];
+    while let Some(idx) = queue.pop_front() {
+        for &child in &children[idx] {
+            depth[child] = depth[child].max(depth[idx] + 1);
+            pending[child] -= 1;
+            if pending[child] == 0 {
+                queue.push_back(child);
+            }
+        }
+    }
+    let unresolved: Vec<_> = slots
+        .iter()
+        .enumerate()
+        .filter(|(idx, _)| pending[*idx] != 0)
+        .map(|(_, slot)| slot.id.as_str())
+        .collect();
+    if !unresolved.is_empty() {
+        return Err(UibeniError::DependencyCycle(unresolved.join(", ")));
+    }
+    for (idx, slot) in slots.iter_mut().enumerate() {
+        slot.depth = depth[idx];
+        slot.is_anchor = !children[idx].is_empty();
+    }
+    Ok(())
+}
+
+pub(crate) fn selected_slot_indices(
+    slots: &[ResolvedSlot],
+    ids: Option<&[String]>,
+    filter: Option<&str>,
+) -> Result<Vec<usize>> {
+    if let Some(ids) = ids {
+        if ids.is_empty() {
+            return Err(UibeniError::Manifest(
+                "slot_ids must not be empty when specified".to_string(),
+            ));
+        }
+        let by_id: BTreeMap<&str, usize> = slots
+            .iter()
+            .enumerate()
+            .map(|(idx, slot)| (slot.id.as_str(), idx))
+            .collect();
+        let mut seen = BTreeSet::new();
+        ids.iter()
+            .filter(|id| seen.insert(id.as_str()))
+            .map(|id| {
+                by_id.get(id.as_str()).copied().ok_or_else(|| {
+                    UibeniError::NotFound(format!("slot '{id}' not found in manifest"))
+                })
+            })
+            .collect()
+    } else {
+        let needle = filter.unwrap_or_default().trim().to_ascii_lowercase();
+        Ok((0..slots.len())
+            .filter(|idx| {
+                needle.is_empty() || slots[*idx].id.to_ascii_lowercase().contains(&needle)
+            })
+            .collect())
+    }
 }
 
 fn validate_rule_conditions(manifest: &StudioManifest, rule: &SlotRule) -> Result<()> {

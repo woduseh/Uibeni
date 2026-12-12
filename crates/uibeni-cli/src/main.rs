@@ -99,7 +99,16 @@ enum Command {
         /// 폐기된 후보도 요약에 포함
         #[arg(long)]
         include_rejected: bool,
+        /// JSON 요약에서 원본 경로와 상세 후보 배열 생략
+        #[arg(long)]
+        compact: bool,
         /// JSON 형식으로 출력
+        #[arg(long)]
+        json: bool,
+    },
+    /// 원본·선정·배포 기록과 실제 파일을 변경 없이 대조합니다.
+    Doctor {
+        dir: PathBuf,
         #[arg(long)]
         json: bool,
     },
@@ -126,7 +135,7 @@ enum Command {
         /// 파일 쓰기 없이 배포 리포트만 확인
         #[arg(long)]
         dry_run: bool,
-        /// 변경 감지를 무시하고 전체 재인코딩
+        /// 전체 재인코딩 (외부에서 수정한 파일은 보호)
         #[arg(long)]
         force: bool,
         /// 매니페스트에서 제거된 과거 배포 에셋 정리
@@ -512,19 +521,50 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             Ok(())
         }
+        Command::Doctor { dir, json } => {
+            let report = uibeni_core::doctor::inspect_workspace(&dir).map_err(|e| e.to_string())?;
+            if json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?
+                );
+            } else {
+                println!("슬롯 {} · 후보 {} · 선정 {} · 배포 해시 확인 {} · 이전 출력 해시 미확인 {} · 대상 미확정 기록 {}",
+                    report.slots,report.candidates,report.selections,report.verified_outputs,report.unverified_outputs,report.unscoped_ledger_entries);
+                for warning in &report.warnings {
+                    println!("주의 · {warning}");
+                }
+                for error in &report.errors {
+                    println!("오류 · {error}");
+                }
+                for file in &report.unregistered_originals {
+                    println!("미등록 원본 · .uibeni/{file} · 파일 확인 후 ingest로 편입하세요");
+                }
+            }
+            if !report.errors.is_empty() || !report.unregistered_originals.is_empty() {
+                return Err(format!(
+                    "오류 {}건 · 미등록 원본 {}개",
+                    report.errors.len(),
+                    report.unregistered_originals.len()
+                ));
+            }
+            Ok(())
+        }
         Command::Status {
             dir,
             filter,
             slot_ids,
             include_rejected,
+            compact,
             json,
         } => {
             let summary = review_summary(&ReviewRequest {
                 workspace_dir: dir.to_string_lossy().to_string(),
-                action: "summary".to_string(),
+                action: uibeni_core::service::ReviewAction::Summary,
                 slot_ids: (!slot_ids.is_empty()).then_some(slot_ids),
                 slot_filter: filter,
                 include_rejected: Some(include_rejected),
+                compact: Some(compact || !json),
                 ..Default::default()
             })
             .map_err(|e| e.to_string())?;

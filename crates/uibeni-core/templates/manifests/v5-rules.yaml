@@ -1,0 +1,24 @@
+rules:
+  - name: main-emotions
+    role: inline
+    profile: profiles/nai_v5.yaml
+    id_template: "Char_{{outfit.id}}_{{emotion.id}}"
+    when_to_use_template: "{{outfit.label}} — {{emotion.when_to_use}}"
+    matrix:
+      outfit: all
+      emotion: all
+    vars:
+      cast_tags: "1girl, solo"
+      framing_tags: "{{emotion.framing}}"
+      scene_prose: "{{outfit.scene}}"
+      char_tags: "{{char.heroine.appearance}}, @visible_outfit(outfit, {{emotion.framing}}), {{emotion.tags}}"
+      char_prose: "{{emotion.pose_hint}}"
+      emotion_neg: "{{emotion.neg}}"
+
+slots:
+  - id: Icon_Main
+    role: icon
+    profile: profiles/nai_v5_icon.yaml
+    vars:
+      framing_tags: "no humans, centered composition, emblem still life, depth of field"
+      scene_prose: "A ribbon-tied school notebook and a warm teacup resting on a sunlit wooden desk by the window, soft bokeh, delicate specular highlights."

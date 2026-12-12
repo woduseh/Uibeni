@@ -1,0 +1,25 @@
+backend: novelai
+model: nai-diffusion-4-5-full
+width: 832
+height: 1216
+steps: 28
+scale: 5.0
+sampler: k_euler_ancestral
+noise_schedule: karras
+jitter_min_ms: 1500
+jitter_max_ms: 3500
+base_caption: "best quality, very aesthetic, absurdres, upper body, {{outfit_tags}}, {{emotion_tags}}, crisp anime illustration"
+negative_prompt: "lowres, bad anatomy, bad hands, extra digits, fewer digits, text, error, missing fingers, cropped, worst quality, low quality, blurry, watermark, signature, multiple views"
+characters:
+  - prompt: "1girl, solo, {{outfit_tags}}, {{emotion_tags}}"
+    negative_prompt: "bad hands, deformed fingers, distorted face"
+    position:
+      x: 0.5
+      y: 0.5
+reference_images:
+  - source: "{{anchor}}"
+    strength: 0.6
+    secondary_strength: 0.0
+    information_extracted: 1.0
+    description: "character&style"
+    optional: true

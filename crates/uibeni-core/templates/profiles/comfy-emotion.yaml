@@ -1,0 +1,11 @@
+backend: comfyui
+workflow: workflows/anima_ilxl_emotion.json
+output_node: "@title(IL로 다듬은 이미지 저장)"
+timeout_ms: 300000
+poll_interval_ms: 800
+bindings:
+  "@title(앵커 이미지 로드).inputs.image": "{{anchor}}"
+  "@title(아니마 긍정 프롬프트).inputs.text": "newest, year 2024, masterpiece, best quality, score_7, highres, absurdres, 1girl, solo, {{outfit_tags}}, {{emotion_tags}}. A refined high-resolution anime character illustration, {{outfit_natural}}, {{emotion_natural}}."
+  "@title(IL 긍정 프롬프트).inputs.text": "masterpiece, best quality, amazing quality, very aesthetic, absurdres, newest, general, 1girl, solo, {{outfit_tags}}, {{emotion_tags}}, crisp eyes, detailed hair"
+  "@title(Anima KSampler).inputs.seed": "@seed"
+  "@title(ILXL KSampler).inputs.seed": "@seed+1"

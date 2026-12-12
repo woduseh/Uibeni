@@ -1,5 +1,5 @@
-import { Anchor, Check, Lock, Sparkles, Square } from 'lucide-react';
-import { useEffect, useMemo, useRef } from 'react';
+import { Anchor, Check, FileDiff, GitBranch, Lock, Sparkles, Square } from 'lucide-react';
+import { memo, useEffect, useMemo, useRef } from 'react';
 import { resolveImageSrc, resolveThumbSrc } from '../api';
 import { type MatrixLayout, buildMatrixLayout, slotSelectionCandidateId } from '../boardLogic';
 import { computeCroppedAspectRatio } from '../cropMath';
@@ -66,9 +66,8 @@ function candidateCueLabel(
   if (firstHint) {
     return { text: firstHint, warn: true };
   }
-  if (cand.stage === 'ingest' || cand.backend.toLowerCase() === 'nanobanana') {
-    return { text: 'NB', warn: false };
-  }
+  if (cand.backend.toLowerCase() === 'nanobanana') return { text: 'NB', warn: false };
+  if (cand.stage === 'ingest') return { text: '편집본', warn: false };
   if (cand.stage === 'refine') {
     return { text: 'refine', warn: false };
   }
@@ -92,7 +91,7 @@ interface SlotCardProps {
   onCancelSlotJob?: (slotId: string) => void;
 }
 
-function SlotCard({
+const SlotCard = memo(function SlotCard({
   slot,
   compact = false,
   compactTitle,
@@ -279,7 +278,24 @@ function SlotCard({
               {displayTitle}
             </button>
           </h3>
-          <span className="tile-count num">{slot.candidates.length}</span>
+          <span className="tile-count num">
+            {slot.anchor_changed ? (
+              <span className="tile-alert" title="선정본 생성에 사용한 앵커가 변경됐어요">
+                <GitBranch size={13} aria-hidden="true" />
+                <span className="sr-only">앵커 변경</span>
+              </span>
+            ) : null}
+            {slot.publish_state === 'changed' ? (
+              <span
+                className="tile-alert"
+                title="마지막 배포 이후 선정·크롭 또는 출력 설정이 달라졌어요"
+              >
+                <FileDiff size={13} aria-hidden="true" />
+                <span className="sr-only">배포 후 변경</span>
+              </span>
+            ) : null}
+            {slot.candidates.length}
+          </span>
         </div>
 
         <div className="tile-status-row">
@@ -302,7 +318,7 @@ function SlotCard({
       </div>
     </article>
   );
-}
+});
 
 const MATRIX_COL_TRACK: Record<MatrixDensity, string> = {
   s: 'minmax(128px, 168px)',
@@ -357,27 +373,31 @@ export function SlotBoard({
   const matrixLayout = computedMatrixLayout;
   const hasAnySelection = (selectedSlotIds?.size ?? 0) > 0;
 
+  function renderSlot(slot: StudioSlotView, compactTitle?: string) {
+    return (
+      <SlotCard
+        key={slot.id}
+        slot={slot}
+        compact={compactTitle !== undefined}
+        compactTitle={compactTitle}
+        isFocused={focusedSlotId === slot.id}
+        isSelected={selectedSlotIds?.has(slot.id) ?? false}
+        hasAnySelection={hasAnySelection}
+        previewCandidateId={previewCandidateBySlot[slot.id]}
+        livePreview={livePreviewBySlot[slot.id]}
+        slotProgress={liveProgressBySlot[slot.id] ?? null}
+        onPreviewCandidate={onPreviewCandidate}
+        onFocusSlot={onFocusSlot}
+        onToggleSelectSlot={onToggleSelectSlot}
+        onOpenSlot={onOpenSlot}
+        onCancelSlotJob={onCancelSlotJob}
+      />
+    );
+  }
+
   if (!matrixLayout) {
     return (
-      <div className={`slot-grid density-${density}`}>
-        {slots.map((slot) => (
-          <SlotCard
-            key={slot.id}
-            slot={slot}
-            isFocused={focusedSlotId === slot.id}
-            isSelected={selectedSlotIds?.has(slot.id) ?? false}
-            hasAnySelection={hasAnySelection}
-            previewCandidateId={previewCandidateBySlot[slot.id]}
-            livePreview={livePreviewBySlot[slot.id]}
-            slotProgress={liveProgressBySlot[slot.id] ?? null}
-            onPreviewCandidate={onPreviewCandidate}
-            onFocusSlot={onFocusSlot}
-            onToggleSelectSlot={onToggleSelectSlot}
-            onOpenSlot={onOpenSlot}
-            onCancelSlotJob={onCancelSlotJob}
-          />
-        ))}
-      </div>
+      <div className={`slot-grid density-${density}`}>{slots.map((slot) => renderSlot(slot))}</div>
     );
   }
 
@@ -496,25 +516,7 @@ export function SlotBoard({
                             extraAxes.length > 0
                               ? `${slot.axis_values?.[colAxis] ?? colVal} · ${extraAxes.join(' / ')}`
                               : (slot.axis_values?.[colAxis] ?? colVal);
-                          return (
-                            <SlotCard
-                              key={slot.id}
-                              slot={slot}
-                              compact
-                              compactTitle={cellTitle}
-                              isFocused={focusedSlotId === slot.id}
-                              isSelected={selectedSlotIds?.has(slot.id) ?? false}
-                              hasAnySelection={hasAnySelection}
-                              previewCandidateId={previewCandidateBySlot[slot.id]}
-                              livePreview={livePreviewBySlot[slot.id]}
-                              slotProgress={liveProgressBySlot[slot.id] ?? null}
-                              onPreviewCandidate={onPreviewCandidate}
-                              onFocusSlot={onFocusSlot}
-                              onToggleSelectSlot={onToggleSelectSlot}
-                              onOpenSlot={onOpenSlot}
-                              onCancelSlotJob={onCancelSlotJob}
-                            />
-                          );
+                          return renderSlot(slot, cellTitle);
                         })
                       )}
                     </div>
@@ -530,23 +532,7 @@ export function SlotBoard({
         <section className="standalone-section" aria-label="단독 및 아이콘 슬롯">
           <h2 className="section-heading">단독 · 아이콘 슬롯</h2>
           <div className={`slot-grid density-${density}`}>
-            {matrixLayout.standalone.map((slot) => (
-              <SlotCard
-                key={slot.id}
-                slot={slot}
-                isFocused={focusedSlotId === slot.id}
-                isSelected={selectedSlotIds?.has(slot.id) ?? false}
-                hasAnySelection={hasAnySelection}
-                previewCandidateId={previewCandidateBySlot[slot.id]}
-                livePreview={livePreviewBySlot[slot.id]}
-                slotProgress={liveProgressBySlot[slot.id] ?? null}
-                onPreviewCandidate={onPreviewCandidate}
-                onFocusSlot={onFocusSlot}
-                onToggleSelectSlot={onToggleSelectSlot}
-                onOpenSlot={onOpenSlot}
-                onCancelSlotJob={onCancelSlotJob}
-              />
-            ))}
+            {matrixLayout.standalone.map((slot) => renderSlot(slot))}
           </div>
         </section>
       ) : null}

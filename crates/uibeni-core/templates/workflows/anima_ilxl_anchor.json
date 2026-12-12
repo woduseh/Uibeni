@@ -1,0 +1,295 @@
+{
+  "last_node_id": 130,
+  "last_link_id": 180,
+  "version": 0.4,
+  "nodes": [
+    {
+      "id": 46,
+      "type": "UNETLoader",
+      "mode": 0,
+      "inputs": [
+        { "name": "unet_name", "type": "COMBO", "widget": { "name": "unet_name" }, "link": null },
+        { "name": "weight_dtype", "type": "COMBO", "widget": { "name": "weight_dtype" }, "link": null }
+      ],
+      "outputs": [{ "name": "MODEL", "type": "MODEL", "links": [169] }],
+      "widgets_values": ["anima_aestheticV11.safetensors", "default"]
+    },
+    {
+      "id": 120,
+      "type": "LoraLoaderModelOnly",
+      "mode": 0,
+      "inputs": [
+        { "name": "model", "type": "MODEL", "link": 169 },
+        { "name": "lora_name", "type": "COMBO", "widget": { "name": "lora_name" }, "link": null },
+        { "name": "strength_model", "type": "FLOAT", "widget": { "name": "strength_model" }, "link": null }
+      ],
+      "outputs": [{ "name": "MODEL", "type": "MODEL", "links": [175] }],
+      "widgets_values": ["Anima\\anima-turbo-lora-v0.2.safetensors", 1.0]
+    },
+    {
+      "id": 47,
+      "type": "ModelSamplingAuraFlow",
+      "mode": 0,
+      "inputs": [
+        { "name": "model", "type": "MODEL", "link": 175 },
+        { "name": "shift", "type": "FLOAT", "widget": { "name": "shift" }, "link": null }
+      ],
+      "outputs": [{ "name": "MODEL", "type": "MODEL", "links": [40] }],
+      "widgets_values": [8]
+    },
+    {
+      "id": 39,
+      "type": "CLIPLoader",
+      "mode": 0,
+      "inputs": [
+        { "name": "clip_name", "type": "COMBO", "widget": { "name": "clip_name" }, "link": null },
+        { "name": "type", "type": "COMBO", "widget": { "name": "type" }, "link": null },
+        { "name": "device", "type": "COMBO", "widget": { "name": "device" }, "link": null }
+      ],
+      "outputs": [{ "name": "CLIP", "type": "CLIP", "links": [44, 114] }],
+      "widgets_values": ["qwen_3_06b_base.safetensors", "stable_diffusion", "default"]
+    },
+    {
+      "id": 40,
+      "type": "VAELoader",
+      "mode": 0,
+      "inputs": [
+        { "name": "vae_name", "type": "COMBO", "widget": { "name": "vae_name" }, "link": null }
+      ],
+      "outputs": [{ "name": "VAE", "type": "VAE", "links": [72] }],
+      "widgets_values": ["qwen_image_vae.safetensors"]
+    },
+    {
+      "id": 45,
+      "type": "CLIPTextEncode",
+      "mode": 0,
+      "title": "아니마 긍정 프롬프트",
+      "inputs": [
+        { "name": "clip", "type": "CLIP", "link": 44 },
+        { "name": "text", "type": "STRING", "widget": { "name": "text" }, "link": null }
+      ],
+      "outputs": [{ "name": "CONDITIONING", "type": "CONDITIONING", "links": [41] }],
+      "widgets_values": [""]
+    },
+    {
+      "id": 87,
+      "type": "CLIPTextEncode",
+      "mode": 0,
+      "title": "아니마 부정 프롬프트",
+      "inputs": [
+        { "name": "clip", "type": "CLIP", "link": 114 },
+        { "name": "text", "type": "STRING", "widget": { "name": "text" }, "link": null }
+      ],
+      "outputs": [{ "name": "CONDITIONING", "type": "CONDITIONING", "links": [116] }],
+      "widgets_values": ["worst quality, low quality, score_1, score_2, score_3, lowres, blurry, bad anatomy, bad hands, extra digits, fewer digits, watermark, signature, text, multiple views, multiple girls, nsfw"]
+    },
+    {
+      "id": 119,
+      "type": "EmptyLatentImage",
+      "mode": 0,
+      "inputs": [
+        { "name": "width", "type": "INT", "widget": { "name": "width" }, "link": null },
+        { "name": "height", "type": "INT", "widget": { "name": "height" }, "link": null },
+        { "name": "batch_size", "type": "INT", "widget": { "name": "batch_size" }, "link": null }
+      ],
+      "outputs": [{ "name": "LATENT", "type": "LATENT", "links": [168] }],
+      "widgets_values": [832, 1216, 1]
+    },
+    {
+      "id": 44,
+      "type": "KSampler",
+      "mode": 0,
+      "title": "Anima KSampler",
+      "inputs": [
+        { "name": "model", "type": "MODEL", "link": 40 },
+        { "name": "positive", "type": "CONDITIONING", "link": 41 },
+        { "name": "negative", "type": "CONDITIONING", "link": 116 },
+        { "name": "latent_image", "type": "LATENT", "link": 168 },
+        { "name": "seed", "type": "INT", "widget": { "name": "seed" }, "link": null },
+        { "name": "steps", "type": "INT", "widget": { "name": "steps" }, "link": null },
+        { "name": "cfg", "type": "FLOAT", "widget": { "name": "cfg" }, "link": null },
+        { "name": "sampler_name", "type": "COMBO", "widget": { "name": "sampler_name" }, "link": null },
+        { "name": "scheduler", "type": "COMBO", "widget": { "name": "scheduler" }, "link": null },
+        { "name": "denoise", "type": "FLOAT", "widget": { "name": "denoise" }, "link": null }
+      ],
+      "outputs": [{ "name": "LATENT", "type": "LATENT", "links": [73] }],
+      "widgets_values": [1001, "randomize", 8, 1.0, "gradient_estimation", "simple", 1.0]
+    },
+    {
+      "id": 63,
+      "type": "VAEDecode",
+      "mode": 0,
+      "inputs": [
+        { "name": "samples", "type": "LATENT", "link": 73 },
+        { "name": "vae", "type": "VAE", "link": 72 }
+      ],
+      "outputs": [{ "name": "IMAGE", "type": "IMAGE", "links": [132] }],
+      "widgets_values": []
+    },
+    {
+      "id": 95,
+      "type": "UpscaleModelLoader",
+      "mode": 0,
+      "inputs": [
+        { "name": "model_name", "type": "COMBO", "widget": { "name": "model_name" }, "link": null }
+      ],
+      "outputs": [{ "name": "UPSCALE_MODEL", "type": "UPSCALE_MODEL", "links": [131] }],
+      "widgets_values": ["2x-AnimeSharpV4_Fast_RCAN_PU.safetensors"]
+    },
+    {
+      "id": 94,
+      "type": "ImageUpscaleWithModel",
+      "mode": 0,
+      "inputs": [
+        { "name": "upscale_model", "type": "UPSCALE_MODEL", "link": 131 },
+        { "name": "image", "type": "IMAGE", "link": 132 }
+      ],
+      "outputs": [{ "name": "IMAGE", "type": "IMAGE", "links": [179] }],
+      "widgets_values": []
+    },
+    {
+      "id": 130,
+      "type": "ImageScaleToTotalPixels",
+      "mode": 0,
+      "inputs": [
+        { "name": "image", "type": "IMAGE", "link": 179 },
+        { "name": "upscale_method", "type": "COMBO", "widget": { "name": "upscale_method" }, "link": null },
+        { "name": "megapixels", "type": "FLOAT", "widget": { "name": "megapixels" }, "link": null },
+        { "name": "resolution_steps", "type": "INT", "widget": { "name": "resolution_steps" }, "link": null }
+      ],
+      "outputs": [{ "name": "IMAGE", "type": "IMAGE", "links": [180] }],
+      "widgets_values": ["lanczos", 1.35, 1]
+    },
+    {
+      "id": 67,
+      "type": "CheckpointLoaderSimple",
+      "mode": 0,
+      "inputs": [
+        { "name": "ckpt_name", "type": "COMBO", "widget": { "name": "ckpt_name" }, "link": null }
+      ],
+      "outputs": [
+        { "name": "MODEL", "type": "MODEL", "links": [78] },
+        { "name": "CLIP", "type": "CLIP", "links": [80, 136] },
+        { "name": "VAE", "type": "VAE", "links": [121, 134] }
+      ],
+      "widgets_values": ["rinFlanimeIllustrious_v30.safetensors"]
+    },
+    {
+      "id": 68,
+      "type": "LoraLoaderModelOnly",
+      "mode": 0,
+      "inputs": [
+        { "name": "model", "type": "MODEL", "link": 78 },
+        { "name": "lora_name", "type": "COMBO", "widget": { "name": "lora_name" }, "link": null },
+        { "name": "strength_model", "type": "FLOAT", "widget": { "name": "strength_model" }, "link": null }
+      ],
+      "outputs": [{ "name": "MODEL", "type": "MODEL", "links": [178] }],
+      "widgets_values": ["ILXL\\dmd2_sdxl_4step_lora.safetensors", 1.0]
+    },
+    {
+      "id": 91,
+      "type": "CLIPTextEncode",
+      "mode": 0,
+      "title": "IL 긍정 프롬프트",
+      "inputs": [
+        { "name": "clip", "type": "CLIP", "link": 136 },
+        { "name": "text", "type": "STRING", "widget": { "name": "text" }, "link": null }
+      ],
+      "outputs": [{ "name": "CONDITIONING", "type": "CONDITIONING", "links": [126] }],
+      "widgets_values": [""]
+    },
+    {
+      "id": 70,
+      "type": "CLIPTextEncode",
+      "mode": 0,
+      "title": "IL 부정 프롬프트",
+      "inputs": [
+        { "name": "clip", "type": "CLIP", "link": 80 },
+        { "name": "text", "type": "STRING", "widget": { "name": "text" }, "link": null }
+      ],
+      "outputs": [{ "name": "CONDITIONING", "type": "CONDITIONING", "links": [106] }],
+      "widgets_values": ["nsfw, worst quality, low quality, lowres, bad anatomy, bad hands, extra digits, fewer digits, blurry, watermark, signature, multiple views"]
+    },
+    {
+      "id": 82,
+      "type": "VAEEncode",
+      "mode": 0,
+      "inputs": [
+        { "name": "pixels", "type": "IMAGE", "link": 180 },
+        { "name": "vae", "type": "VAE", "link": 134 }
+      ],
+      "outputs": [{ "name": "LATENT", "type": "LATENT", "links": [155] }],
+      "widgets_values": []
+    },
+    {
+      "id": 80,
+      "type": "KSampler",
+      "mode": 0,
+      "title": "ILXL KSampler",
+      "inputs": [
+        { "name": "model", "type": "MODEL", "link": 178 },
+        { "name": "positive", "type": "CONDITIONING", "link": 126 },
+        { "name": "negative", "type": "CONDITIONING", "link": 106 },
+        { "name": "latent_image", "type": "LATENT", "link": 155 },
+        { "name": "seed", "type": "INT", "widget": { "name": "seed" }, "link": null },
+        { "name": "steps", "type": "INT", "widget": { "name": "steps" }, "link": null },
+        { "name": "cfg", "type": "FLOAT", "widget": { "name": "cfg" }, "link": null },
+        { "name": "sampler_name", "type": "COMBO", "widget": { "name": "sampler_name" }, "link": null },
+        { "name": "scheduler", "type": "COMBO", "widget": { "name": "scheduler" }, "link": null },
+        { "name": "denoise", "type": "FLOAT", "widget": { "name": "denoise" }, "link": null }
+      ],
+      "outputs": [{ "name": "LATENT", "type": "LATENT", "links": [152] }],
+      "widgets_values": [1002, "randomize", 4, 1.0, "lcm", "simple", 0.25]
+    },
+    {
+      "id": 79,
+      "type": "VAEDecode",
+      "mode": 0,
+      "inputs": [
+        { "name": "samples", "type": "LATENT", "link": 152 },
+        { "name": "vae", "type": "VAE", "link": 121 }
+      ],
+      "outputs": [{ "name": "IMAGE", "type": "IMAGE", "links": [163] }],
+      "widgets_values": []
+    },
+    {
+      "id": 107,
+      "type": "SaveImage",
+      "mode": 0,
+      "title": "IL로 다듬은 이미지 저장",
+      "inputs": [
+        { "name": "images", "type": "IMAGE", "link": 163 },
+        { "name": "filename_prefix", "type": "STRING", "widget": { "name": "filename_prefix" }, "link": null }
+      ],
+      "outputs": [],
+      "widgets_values": ["uibeni/anchor"]
+    }
+  ],
+  "links": [
+    [40, 47, 0, 44, 0, "MODEL"],
+    [41, 45, 0, 44, 1, "CONDITIONING"],
+    [44, 39, 0, 45, 0, "CLIP"],
+    [72, 40, 0, 63, 1, "VAE"],
+    [73, 44, 0, 63, 0, "LATENT"],
+    [78, 67, 0, 68, 0, "MODEL"],
+    [80, 67, 1, 70, 0, "CLIP"],
+    [106, 70, 0, 80, 2, "CONDITIONING"],
+    [114, 39, 0, 87, 0, "CLIP"],
+    [116, 87, 0, 44, 2, "CONDITIONING"],
+    [121, 67, 2, 79, 1, "VAE"],
+    [126, 91, 0, 80, 1, "CONDITIONING"],
+    [131, 95, 0, 94, 0, "UPSCALE_MODEL"],
+    [132, 63, 0, 94, 1, "IMAGE"],
+    [134, 67, 2, 82, 1, "VAE"],
+    [136, 67, 1, 91, 0, "CLIP"],
+    [152, 80, 0, 79, 0, "LATENT"],
+    [155, 82, 0, 80, 3, "LATENT"],
+    [163, 79, 0, 107, 0, "IMAGE"],
+    [168, 119, 0, 44, 3, "LATENT"],
+    [169, 46, 0, 120, 0, "MODEL"],
+    [175, 120, 0, 47, 0, "MODEL"],
+    [178, 68, 0, 80, 0, "MODEL"],
+    [179, 94, 0, 130, 0, "IMAGE"],
+    [180, 130, 0, 82, 0, "IMAGE"]
+  ]
+}

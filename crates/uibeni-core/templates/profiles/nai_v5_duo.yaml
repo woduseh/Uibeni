@@ -1,0 +1,29 @@
+backend: novelai
+model: nai-diffusion-5-full
+width: 1152
+height: 768
+steps: 28
+scale: 5.2
+sampler: k_euler_ancestral
+noise_schedule: karras
+cfg_rescale: 0.3
+quality_toggle: true
+uc_preset: 0
+variety_plus: true
+jitter_min_ms: 1500
+jitter_max_ms: 3000
+base_caption: "{{cast_tags}}, {{framing_tags}}, high complexity, year 2025, 0.65::artist:yoneyama mai ::, 0.5::artist:kadeart ::, delicate colored lineart, soft directional lighting, refined anime coloring. {{scene_prose}}"
+negative_prompt: "lowres, artistic error, worst quality, bad quality, very displeasing, jpeg artifacts, blurry, bad anatomy, bad hands, extra digits, fewer digits, extra arms, watermark, signature, text, logo, username, speech bubble, multiple views, comic panels, chromatic aberration, dithering, halftone, screentone, mismatched pupils, realistic, photorealistic, 3d, western comic, flat lighting, {{scene_neg}}"
+characters:
+  - prompt: "{{char1_prompt}}"
+    negative_prompt: "realistic, 3d, bad hands, extra fingers, {{char1_neg}}"
+    optional: true
+    position:
+      x: 0.34
+      y: 0.54
+  - prompt: "{{char2_prompt}}"
+    negative_prompt: "realistic, 3d, bad hands, extra fingers, {{char2_neg}}"
+    optional: true
+    position:
+      x: 0.68
+      y: 0.54

@@ -1,8 +1,10 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildMatrixLayout,
+  candidateHistory,
   computeRecipeDiff,
   filterSlots,
+  indexCandidateLinks,
   isSameWorkspaceDir,
   navigateBoardKey,
   patchSnapshotThumbs,
@@ -18,60 +20,12 @@ import {
   isFullFrameCrop,
   presetNormalizedRatio,
 } from '../cropMath';
-import type { StudioCandidateView, StudioSlotView, StudioSnapshot } from '../types';
-
-function makeCandidate(
-  id: string,
-  badge: string,
-  overrides: Partial<StudioCandidateView> = {},
-): StudioCandidateView {
-  return {
-    id,
-    badge,
-    sha256: `sha_${id}`,
-    abs_path: `C:/atelier/.uibeni/candidates/${id}.png`,
-    thumb_path: null,
-    width: 832,
-    height: 1216,
-    seed: 1001,
-    backend: 'novelai',
-    rejected: false,
-    stage: 'final',
-    generation_hop: 0,
-    parent_candidate_id: null,
-    quality_hints: [],
-    recipe: { scale: 5.0, strength: 0.45 },
-    created_at: 1_700_000_000_000,
-    ...overrides,
-  };
-}
-
-function makeSlot(id: string, overrides: Partial<StudioSlotView> = {}): StudioSlotView {
-  return {
-    id,
-    role: 'inline',
-    profile: 'profiles/nai_v5.yaml',
-    output_rel_path: `assets/other/image/${id}.webp`,
-    axis_values: {},
-    depends_on: [],
-    depth: 0,
-    is_anchor: false,
-    estimated_anlas: 0,
-    selection: { state: 'empty' },
-    crop: null,
-    has_uncertain_job: false,
-    has_unreviewed_refine: false,
-    active_job_status: null,
-    ref_image_path: null,
-    ref_label: null,
-    rejected_count: 0,
-    candidates: [],
-    ...overrides,
-  };
-}
+import type { StudioSlotView, StudioSnapshot } from '../types';
+import { makeCandidate, makeSlot, makeSnapshot } from './fixtures';
 
 function makeTestSnapshot(): StudioSnapshot {
   const c1 = makeCandidate('c_smile_1', '#1', {
+    thumb_path: null,
     seed: 1001,
     recipe: { scale: 5.0, strength: 0.45 },
   });
@@ -125,40 +79,11 @@ function makeTestSnapshot(): StudioSnapshot {
   ];
 
   return {
-    workspace_dir: 'C:/atelier/sample',
-    workspace_name: 'SampleAtelier',
-    default_profile: 'profiles/nai_v5.yaml',
-    target_bot_dir: '../bot',
-    studio_rev: 1,
+    ...makeSnapshot('C:/atelier/sample', 'SampleAtelier', slots),
     axes: {
       outfit: ['Home', 'School'],
       emotion: ['Default', 'Smile', 'Angry'],
     },
-    total_slots: slots.length,
-    anchor_slots: 2,
-    empty_slots: 1,
-    staged_slots: 2,
-    locked_slots: 3,
-    uncertain_slots: 1,
-    estimated_anlas_total: 0,
-    queue: {
-      paused: false,
-      lease: null,
-      live_progress: null,
-      counts: {
-        waiting_anchor: 0,
-        queued: 0,
-        submitting: 0,
-        running: 0,
-        cancelling: 0,
-        completed: 0,
-        failed: 0,
-        cancelled: 0,
-        uncertain: 1,
-      },
-      recent_jobs: [],
-    },
-    slots,
   };
 }
 
@@ -201,6 +126,49 @@ describe('cropMath', () => {
 });
 
 describe('boardLogic & slotStatusText', () => {
+  it('distinguishes actual anchor changes from planned dependencies and combines filters', () => {
+    const slots = [
+      makeSlot('Home', { is_anchor: true, publish_state: 'current' }),
+      makeSlot('Smile', {
+        depends_on: ['Home'],
+        publish_state: 'changed',
+        selection: { state: 'staged', candidate_id: 'new' },
+      }),
+      makeSlot('Angry', { depends_on: ['Home'], anchor_changed: true, publish_state: 'current' }),
+      makeSlot('NoRecord'),
+    ];
+    expect(filterSlots(slots, 'all', false, '', 'anchor:Home')).toEqual([slots[1], slots[2]]);
+    expect(filterSlots(slots, 'all', false, '', 'anchor_changed')).toEqual([slots[2]]);
+    expect(filterSlots(slots, 'all', false, '', 'anchor_unknown')).toEqual([slots[1]]);
+    expect(filterSlots(slots, 'staged', false, 'smile', 'changed')).toEqual([slots[1]]);
+    expect(filterSlots(slots, 'locked', false, '', 'changed')).toEqual([]);
+    expect(filterSlots(slots, 'all', false, '', 'unknown')).toEqual([slots[3]]);
+  });
+
+  it('finds the original across slots without following rejected or cyclic links', () => {
+    const source = makeCandidate('source', '#1');
+    const edit = makeCandidate('edit', '#1', { parent_candidate_id: source.id });
+    const matte = makeCandidate('matte', '#2', { parent_candidate_id: edit.id });
+    const branch = makeCandidate('branch', '#3', { parent_candidate_id: edit.id });
+    const draft = makeCandidate('draft', '#4', { parent_candidate_id: edit.id, rejected: true });
+    const slots = [
+      makeSlot('A', { candidates: [source] }),
+      makeSlot('B', { candidates: [edit, matte, branch, draft] }),
+    ];
+    const links = indexCandidateLinks(slots);
+    expect(candidateHistory(links, matte).ancestors.map((item) => item.slotId)).toEqual(['B', 'A']);
+    expect(candidateHistory(links, edit).children.map((item) => item.candidate.id)).toEqual([
+      'matte',
+      'branch',
+    ]);
+    expect(candidateHistory(indexCandidateLinks(slots.slice(1)), matte).incomplete).toBe(true);
+    source.parent_candidate_id = matte.id;
+    const cycle = candidateHistory(indexCandidateLinks(slots), matte);
+    expect(cycle.incomplete).toBe(true);
+    expect(cycle.ancestors).toHaveLength(2);
+    expect(cycle.children).toEqual([]);
+  });
+
   it('filters slots by state, anchor flag, and search query', () => {
     const snap = makeTestSnapshot();
     expect(filterSlots(snap.slots, 'locked', false, '').length).toBe(3);

@@ -1,13 +1,15 @@
+use super::BatchAction;
 use super::{WorkerLauncher, DEFAULT_MAX_IMAGES, MAX_WAIT_MS};
 use crate::{
+    cache::WorkspaceCacheEntry,
     comfyui::{ComfyHistoryPoll, ComfyUiClient},
     config::RuntimeConfig,
     error::{Result, UibeniError},
     manifest::{load_manifest, SelectionState},
-    planner::resolve_slot_plan,
+    planner::{resolve_slot_plan, selected_slot_indices},
     profile::{
-        collect_effective_dependencies, estimate_slot_anlas, load_profile,
-        resolve_comfyui_output_node, resolve_slot_profile_path, resolve_slot_refine_profile_path,
+        compile_slot, finish_selected_graph, load_profile, resolve_comfyui_output_node,
+        resolve_slot_profile_path, resolve_slot_refine_profile_path, ImageBindingRef,
         RenderProfile,
     },
     store::{
@@ -32,7 +34,7 @@ use std::{
 #[serde(deny_unknown_fields)]
 pub struct BatchRequest {
     pub workspace_dir: String,
-    pub action: String,
+    pub action: BatchAction,
     #[serde(default)]
     pub profile: Option<String>,
     #[serde(default)]
@@ -67,10 +69,9 @@ pub fn handle_batch(
     launcher: &WorkerLauncher,
 ) -> Result<Value> {
     let ws = Path::new(&req.workspace_dir);
-    match req.action.as_str() {
-        "enqueue" => batch_enqueue(ws, req, runtime, launcher),
-        "refine" => batch_refine(ws, req, runtime, launcher),
-        "status" => {
+    match req.action {
+        BatchAction::Enqueue | BatchAction::Refine => batch_enqueue(ws, req, runtime, launcher),
+        BatchAction::Status => {
             if let Some(store) = AtelierStore::open_read_only(ws)? {
                 let counts = store.queue_counts(req.batch_id.as_deref())?;
                 let jobs = store.list_jobs(req.batch_id.as_deref(), None)?;
@@ -91,7 +92,7 @@ pub fn handle_batch(
                 }))
             }
         }
-        "pause" => {
+        BatchAction::Pause => {
             let mut store = AtelierStore::open(ws)?;
             store.set_paused(true)?;
             Ok(json!({
@@ -99,7 +100,7 @@ pub fn handle_batch(
                 "counts": store.queue_counts(req.batch_id.as_deref())?,
             }))
         }
-        "resume" => {
+        BatchAction::Resume => {
             let mut store = AtelierStore::open(ws)?;
             store.set_paused(false)?;
             let promoted = store.promote_waiting_jobs()?;
@@ -116,10 +117,13 @@ pub fn handle_batch(
                 "counts": store.queue_counts(req.batch_id.as_deref())?,
             }))
         }
-        "cancel" => {
+        BatchAction::Cancel => {
             let mut store = AtelierStore::open(ws)?;
             let (cancelled_pending, running_jobs, pending_remote_prompts) = store
-                .cancel_pending_and_list_running(req.batch_id.as_deref(), req.slot_ids.as_deref())?;
+                .cancel_pending_and_list_running(
+                    req.batch_id.as_deref(),
+                    req.slot_ids.as_deref(),
+                )?;
             let mut remote_cancelled = 0usize;
             let mut draining_running = 0usize;
             if !running_jobs.is_empty() || !pending_remote_prompts.is_empty() {
@@ -155,10 +159,7 @@ pub fn handle_batch(
                 "counts": store.queue_counts(req.batch_id.as_deref())?,
             }))
         }
-        "recover" => batch_recover(ws, req, runtime, launcher),
-        other => Err(UibeniError::Manifest(format!(
-            "unsupported uibeni_batch action '{other}' (expected enqueue|refine|status|pause|resume|cancel|recover)"
-        ))),
+        BatchAction::Recover => batch_recover(ws, req, runtime, launcher),
     }
 }
 
@@ -208,43 +209,32 @@ pub(super) fn prepare_batch_jobs(
     selections: &BTreeMap<String, SelectionRecord>,
 ) -> Result<Option<PreparedBatch>> {
     let manifest = load_manifest(ws)?;
-    let plan = resolve_slot_plan(&manifest)?;
-
-    let target_slots: Vec<_> = if let Some(ref requested) = req.slot_ids {
-        if requested.is_empty() {
-            return Err(UibeniError::Manifest(
-                "slot_ids must not be empty when specified".to_string(),
-            ));
-        }
-        let mut selected = Vec::with_capacity(requested.len());
-        let mut seen = BTreeSet::new();
-        for id in requested {
-            if !seen.insert(id.as_str()) {
-                continue;
+    let mut plan = resolve_slot_plan(&manifest)?;
+    let refine = req.action == BatchAction::Refine;
+    let explicit = req.slot_ids.is_some();
+    let indices = selected_slot_indices(&plan.slots, req.slot_ids.as_deref(), None)?;
+    let mut target_slots = Vec::new();
+    for idx in indices {
+        let id = &plan.slots[idx].id;
+        let state = selections
+            .get(id)
+            .map(|sel| &sel.state)
+            .unwrap_or(&SelectionState::Empty);
+        match state {
+            SelectionState::Locked { .. } if explicit => {
+                return Err(UibeniError::SlotLocked(id.clone()))
             }
-            let slot = plan.slots.iter().find(|s| &s.id == id).ok_or_else(|| {
-                UibeniError::NotFound(format!("slot '{id}' not found in manifest"))
-            })?;
-            if let Some(sel) = selections.get(&slot.id) {
-                if !sel.state.can_agent_update() {
-                    return Err(UibeniError::SlotLocked(slot.id.clone()));
-                }
+            SelectionState::Locked { .. } => continue,
+            SelectionState::Empty if refine && explicit => {
+                return Err(UibeniError::Manifest(format!(
+                    "slot '{id}' has no staged candidate to refine (stage a draft candidate first)"
+                )))
             }
-            selected.push(slot.clone());
+            SelectionState::Empty if refine => continue,
+            SelectionState::Staged { .. } if !refine && !explicit => continue,
+            _ => target_slots.push(idx),
         }
-        selected
-    } else {
-        plan.slots
-            .iter()
-            .filter(|slot| {
-                selections
-                    .get(&slot.id)
-                    .map(|s| matches!(s.state, SelectionState::Empty))
-                    .unwrap_or(true)
-            })
-            .cloned()
-            .collect()
-    };
+    }
 
     if target_slots.is_empty() {
         return Ok(None);
@@ -267,19 +257,60 @@ pub(super) fn prepare_batch_jobs(
 
     let params_override = normalize_params_override(req.params_override.as_ref())?;
     let batch_id = format!("batch_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-    let mut profile_cache: BTreeMap<String, RenderProfile> = BTreeMap::new();
+    let mut cache = WorkspaceCacheEntry::default();
     let mut new_jobs = Vec::with_capacity(total_images);
     let mut total_estimated_anlas = 0u32;
     let mut anlas_reasons = Vec::new();
 
-    for slot in &target_slots {
-        let profile_path = resolve_slot_profile_path(&manifest, slot, req.profile.as_deref())?;
-        if !profile_cache.contains_key(&profile_path) {
-            let loaded = load_profile(ws, &profile_path)?;
-            profile_cache.insert(profile_path.clone(), loaded);
+    let stage = if refine {
+        "refine"
+    } else {
+        req.stage
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("final")
+    };
+    for &idx in &target_slots {
+        let slot = &mut plan.slots[idx];
+        let profile_path = if refine {
+            let primary = if req.profile.as_deref().is_none_or(|s| s.trim().is_empty())
+                && slot.refine_profile.is_none()
+                && slot.profile.is_some()
+            {
+                let path = resolve_slot_profile_path(&manifest, slot, None)?;
+                Some(cache.get_or_load_profile(ws, &path)?)
+            } else {
+                None
+            };
+            resolve_slot_refine_profile_path(
+                &manifest,
+                slot,
+                primary.as_ref(),
+                req.profile.as_deref(),
+            )?
+        } else {
+            resolve_slot_profile_path(&manifest, slot, req.profile.as_deref())?
+        };
+        let profile = cache.get_or_load_profile(ws, &profile_path)?;
+        let spec = compile_slot(ws, &mut cache, &profile, slot)?;
+        let parent_candidate_id = if refine {
+            selections[&slot.id].state.candidate_id().map(str::to_owned)
+        } else {
+            None
+        };
+        if parent_candidate_id.is_none()
+            && spec
+                .image_sources()
+                .iter()
+                .any(|source| matches!(source, ImageBindingRef::ParentCandidate))
+        {
+            return Err(UibeniError::Binding(format!(
+                "slot '{}' requires a parent candidate; use refine",
+                slot.id
+            )));
         }
-        let profile = &profile_cache[&profile_path];
-        let slot_anlas = estimate_slot_anlas(profile, slot)?;
+        let slot_anlas = slot.estimated_anlas;
         let slot_total_anlas = slot_anlas.saturating_mul(samples_per_slot as u32);
         if slot_total_anlas > 0 {
             total_estimated_anlas = total_estimated_anlas.saturating_add(slot_total_anlas);
@@ -290,15 +321,8 @@ pub(super) fn prepare_batch_jobs(
                 ));
             }
         }
-        let deps = collect_effective_dependencies(ws, profile, slot)?;
+        let input_hash = spec.input_hash(ws)?;
         let backend = profile.backend_name().to_string();
-        let stage = req
-            .stage
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .unwrap_or("final")
-            .to_string();
         let native_chunk = match profile {
             RenderProfile::Comfyui(comfy) if comfy.batch_size_binding.is_some() => {
                 comfy.max_batch_size.clamp(1, 16) as usize
@@ -317,6 +341,7 @@ pub(super) fn prepare_batch_jobs(
                     None => random_seed_u64(),
                 };
             new_jobs.push(NewJobInput {
+                input_hash: Some(input_hash.clone()),
                 id: format!("job_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
                 batch_id: batch_id.clone(),
                 slot_id: slot.id.clone(),
@@ -324,11 +349,11 @@ pub(super) fn prepare_batch_jobs(
                 backend: backend.clone(),
                 sample_index: next_sample_idx as u32,
                 seed: job_seed,
-                depends_on: deps.clone(),
+                depends_on: slot.depends_on.clone(),
                 estimated_anlas: slot_anlas.saturating_mul(chunk as u32),
                 batch_size: chunk as u32,
-                stage: stage.clone(),
-                parent_candidate_id: None,
+                stage: stage.to_string(),
+                parent_candidate_id: parent_candidate_id.clone(),
                 params_override: params_override.clone(),
                 auto_stage,
             });
@@ -337,6 +362,7 @@ pub(super) fn prepare_batch_jobs(
         }
     }
 
+    finish_selected_graph(ws, &manifest, &mut plan.slots, &mut cache, &target_slots)?;
     if total_estimated_anlas > max_anlas {
         return Err(UibeniError::BudgetExceeded {
             estimated_anlas: total_estimated_anlas,
@@ -371,17 +397,18 @@ pub(super) fn finish_enqueued_batch(
         .filter(|j| j.status == JobStatus::WaitingAnchor)
         .count();
 
-    let worker_started = if queued_count > 0 {
+    let can_run = queued_count > 0 && !store.is_paused()?;
+    let worker_started = if can_run {
         launch_worker(ws, runtime, launcher)?
     } else {
         false
     };
 
     let wait_ms = wait_ms_opt.unwrap_or(0).min(MAX_WAIT_MS);
-    if wait_ms > 0 && queued_count > 0 {
+    if wait_ms > 0 && can_run {
         let start = Instant::now();
         let deadline = Duration::from_millis(wait_ms);
-        while start.elapsed() < deadline {
+        while start.elapsed() < deadline && !store.is_paused()? {
             let current_jobs = store.list_jobs(Some(&prepared.batch_id), None)?;
             if current_jobs
                 .iter()
@@ -421,194 +448,11 @@ fn batch_enqueue(
         return Ok(json!({
             "batch_id": Value::Null,
             "enqueued": 0,
-            "message": "no incomplete slots to enqueue",
+            "message": if req.action == BatchAction::Refine { "no staged slots to refine" } else { "no incomplete slots to enqueue" },
             "counts": store.queue_counts(None)?,
         }));
     };
 
-    let inserted = store.clear_staged_and_enqueue_batch(&[], &prepared.jobs, true)?;
-    finish_enqueued_batch(
-        ws,
-        &store,
-        &prepared,
-        &inserted,
-        req.wait_ms,
-        runtime,
-        launcher,
-    )
-}
-
-fn batch_refine(
-    ws: &Path,
-    req: &BatchRequest,
-    runtime: &RuntimeConfig,
-    launcher: &WorkerLauncher,
-) -> Result<Value> {
-    let manifest = load_manifest(ws)?;
-    let plan = resolve_slot_plan(&manifest)?;
-    let mut store = AtelierStore::open(ws)?;
-    let selections = store.list_selections()?;
-
-    let target_slots: Vec<(&crate::planner::ResolvedSlot, String)> = if let Some(ref requested) =
-        req.slot_ids
-    {
-        if requested.is_empty() {
-            return Err(UibeniError::Manifest(
-                "slot_ids must not be empty when specified".to_string(),
-            ));
-        }
-        let mut out = Vec::with_capacity(requested.len());
-        let mut seen = BTreeSet::new();
-        for id in requested {
-            if !seen.insert(id.as_str()) {
-                continue;
-            }
-            let slot = plan.slots.iter().find(|s| &s.id == id).ok_or_else(|| {
-                UibeniError::NotFound(format!("slot '{id}' not found in manifest"))
-            })?;
-            let sel = selections.get(&slot.id);
-            match sel.map(|s| &s.state) {
-                Some(SelectionState::Locked { .. }) => {
-                    return Err(UibeniError::SlotLocked(slot.id.clone()));
-                }
-                Some(SelectionState::Staged { candidate_id }) => {
-                    out.push((slot, candidate_id.clone()));
-                }
-                _ => {
-                    return Err(UibeniError::Manifest(format!(
-                            "slot '{}' has no staged candidate to refine (stage a draft candidate first)",
-                            slot.id
-                        )));
-                }
-            }
-        }
-        out
-    } else {
-        plan.slots
-            .iter()
-            .filter_map(|slot| match selections.get(&slot.id).map(|s| &s.state) {
-                Some(SelectionState::Staged { candidate_id }) => Some((slot, candidate_id.clone())),
-                _ => None,
-            })
-            .collect()
-    };
-
-    if target_slots.is_empty() {
-        return Ok(json!({
-            "batch_id": Value::Null,
-            "enqueued": 0,
-            "message": "no staged slots to refine",
-            "counts": store.queue_counts(None)?,
-        }));
-    }
-
-    let samples_per_slot = req.samples_per_slot.unwrap_or(1).max(1);
-    let auto_stage = req.auto_stage.unwrap_or(false);
-    validate_auto_stage(auto_stage, samples_per_slot)?;
-
-    let max_images = req.max_images.unwrap_or(DEFAULT_MAX_IMAGES).max(1);
-    let max_anlas = req.max_anlas.unwrap_or(0);
-    let total_images = target_slots.len().saturating_mul(samples_per_slot);
-    if total_images > max_images {
-        return Err(UibeniError::BatchLimitExceeded {
-            requested: total_images,
-            max_images,
-        });
-    }
-
-    let params_override = normalize_params_override(req.params_override.as_ref())?;
-    let batch_id = format!("batch_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
-    let mut profile_cache: BTreeMap<String, RenderProfile> = BTreeMap::new();
-    let mut new_jobs = Vec::with_capacity(total_images);
-    let mut total_estimated_anlas = 0u32;
-    let mut anlas_reasons = Vec::new();
-
-    for (slot, parent_cand_id) in &target_slots {
-        let primary_profile = resolve_slot_profile_path(&manifest, slot, None)
-            .ok()
-            .and_then(|p_path| {
-                if !profile_cache.contains_key(&p_path) && ws.join(&p_path).is_file() {
-                    if let Ok(loaded) = load_profile(ws, &p_path) {
-                        profile_cache.insert(p_path.clone(), loaded);
-                    }
-                }
-                profile_cache.get(&p_path).cloned()
-            });
-        let refine_path = resolve_slot_refine_profile_path(
-            &manifest,
-            slot,
-            primary_profile.as_ref(),
-            req.profile.as_deref(),
-        )?;
-        if !profile_cache.contains_key(&refine_path) {
-            let loaded = load_profile(ws, &refine_path)?;
-            profile_cache.insert(refine_path.clone(), loaded);
-        }
-        let profile = &profile_cache[&refine_path];
-        let slot_anlas = estimate_slot_anlas(profile, slot)?;
-        let slot_total_anlas = slot_anlas.saturating_mul(samples_per_slot as u32);
-        if slot_total_anlas > 0 {
-            total_estimated_anlas = total_estimated_anlas.saturating_add(slot_total_anlas);
-            if anlas_reasons.len() < 4 {
-                anlas_reasons.push(format!(
-                    "{} ({} Anlas x {})",
-                    slot.id, slot_anlas, samples_per_slot
-                ));
-            }
-        }
-        let deps = collect_effective_dependencies(ws, profile, slot)?;
-        let backend = profile.backend_name().to_string();
-        let native_chunk = match profile {
-            RenderProfile::Comfyui(comfy) if comfy.batch_size_binding.is_some() => {
-                comfy.max_batch_size.clamp(1, 16) as usize
-            }
-            _ => 1,
-        };
-        let mut remaining = samples_per_slot;
-        let mut next_sample_idx = 1usize;
-        while remaining > 0 {
-            let chunk = remaining.min(native_chunk);
-            let job_seed =
-                match resolve_job_base_seed(&slot.id, slot.seed, req.seed, req.slot_seeds.as_ref())
-                {
-                    Some(base) => base.saturating_add((next_sample_idx - 1) as u64),
-                    None => random_seed_u64(),
-                };
-            new_jobs.push(NewJobInput {
-                id: format!("job_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
-                batch_id: batch_id.clone(),
-                slot_id: slot.id.clone(),
-                profile_path: refine_path.clone(),
-                backend: backend.clone(),
-                sample_index: next_sample_idx as u32,
-                seed: job_seed,
-                depends_on: deps.clone(),
-                estimated_anlas: slot_anlas.saturating_mul(chunk as u32),
-                batch_size: chunk as u32,
-                stage: "refine".to_string(),
-                parent_candidate_id: Some(parent_cand_id.clone()),
-                params_override: params_override.clone(),
-                auto_stage,
-            });
-            remaining -= chunk;
-            next_sample_idx += chunk;
-        }
-    }
-
-    if total_estimated_anlas > max_anlas {
-        return Err(UibeniError::BudgetExceeded {
-            estimated_anlas: total_estimated_anlas,
-            max_anlas,
-            reason: anlas_reasons.join(", "),
-        });
-    }
-
-    let prepared = PreparedBatch {
-        batch_id,
-        jobs: new_jobs,
-        total_estimated_anlas,
-        max_anlas,
-    };
     let inserted = store.clear_staged_and_enqueue_batch(&[], &prepared.jobs, true)?;
     finish_enqueued_batch(
         ws,
@@ -652,7 +496,17 @@ fn batch_recover(
                 continue;
             }
         }
-        if job.backend == "comfyui" {
+        if job.error_code.as_deref() == Some("RESULT_UNREGISTERED") && !discard {
+            unrecoverable.push(json!({
+                "job_id": job.id,
+                "slot_id": job.slot_id,
+                "backend": job.backend,
+                "reason": job.error_message,
+                "recovery": "Run uibeni doctor and ingest the saved original before clearing this job.",
+            }));
+            continue;
+        }
+        if job.backend == "comfyui" && job.error_code.as_deref() != Some("RESULT_UNREGISTERED") {
             if let Some(ref prompt_id) = job.remote_job_id {
                 let output_node = load_profile(ws, &job.profile_path)
                     .ok()
@@ -684,20 +538,27 @@ fn batch_recover(
                         )?;
                         marked_failed.push(job.id.clone());
                     }
-                    Ok(ComfyHistoryPoll::Pending) => {
-                        if comfy.is_prompt_in_queue(prompt_id).unwrap_or(false) {
+                    Ok(ComfyHistoryPoll::Pending) => match comfy.is_prompt_in_queue(prompt_id) {
+                        Ok(true) => {
                             store.requeue_comfy_job_for_reattach(&job.id, prompt_id)?;
                             still_running.push(job.id.clone());
-                        } else {
+                        }
+                        Ok(false) => {
                             store.fail_job(
                                 &job.id,
                                 "COMFYUI_NOT_FOUND_ON_SERVER",
-                                "prompt_id not found in ComfyUI queue or history; safe to enqueue manually",
+                                "prompt_id not found in ComfyUI queue or history",
                                 None,
                             )?;
                             marked_failed.push(job.id.clone());
                         }
-                    }
+                        Err(err) => unrecoverable.push(json!({
+                            "job_id": job.id,
+                            "slot_id": job.slot_id,
+                            "backend": job.backend,
+                            "reason": format!("failed to query ComfyUI queue: {err}"),
+                        })),
+                    },
                     Err(err) => {
                         unrecoverable.push(json!({
                             "job_id": job.id,

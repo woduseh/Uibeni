@@ -1,3 +1,4 @@
+use super::changes::{load_ledger, ChangeIndex, PublishState};
 use crate::{
     cache::AtelierCache,
     error::Result,
@@ -211,6 +212,10 @@ pub struct StudioSlotView {
     pub estimated_anlas: u32,
     pub selection: SelectionState,
     pub crop: Option<CropRect>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publish_state: Option<PublishState>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_changed: Option<bool>,
     pub has_uncertain_job: bool,
     #[serde(default)]
     pub has_unreviewed_refine: bool,
@@ -389,7 +394,15 @@ pub fn handle_studio_snapshot_cached(
     let entry = cache.entry_mut(workspace_dir);
     let (manifest_ref, plan_ref) = entry.get_or_load_manifest_and_plan(workspace_dir)?;
     let manifest = manifest_ref.clone();
-    let plan = plan_ref.clone();
+    let mut plan = plan_ref.clone();
+    // A broken profile must not prevent review of existing images.
+    let graph_ready =
+        crate::profile::resolve_profile_graph(workspace_dir, &manifest, &mut plan, entry).is_ok();
+    let ledger = load_ledger(
+        workspace_dir,
+        manifest.target.as_ref(),
+        entry.get_or_open_ro_store(workspace_dir)?,
+    )?;
 
     let (
         studio_rev,
@@ -432,6 +445,12 @@ pub fn handle_studio_snapshot_cached(
         }
     };
 
+    let changes = ChangeIndex::new(
+        manifest.target.as_ref(),
+        &ledger,
+        &selections,
+        &all_candidates,
+    );
     let mut uncertain_by_slot: BTreeSet<String> = BTreeSet::new();
     let mut active_job_by_slot: BTreeMap<String, JobStatus> = BTreeMap::new();
     for job in &active_and_uncertain {
@@ -499,14 +518,16 @@ pub fn handle_studio_snapshot_cached(
         }
 
         let mut profile_path_opt = slot.profile.clone();
-        let mut estimated_anlas = 0u32;
+        let mut estimated_anlas = slot.estimated_anlas;
         let mut loaded_profile: Option<RenderProfile> = None;
 
         if let Ok(p_path) = resolve_slot_profile_path(&manifest, slot, None) {
             profile_path_opt = Some(p_path.clone());
             if workspace_dir.join(&p_path).is_file() {
                 if let Ok(prof) = entry.get_or_load_profile(workspace_dir, &p_path) {
-                    estimated_anlas = estimate_slot_anlas(&prof, slot)?;
+                    if !graph_ready {
+                        estimated_anlas = estimate_slot_anlas(&prof, slot).unwrap_or_default();
+                    }
                     if matches!(selection, SelectionState::Empty) {
                         estimated_anlas_total =
                             estimated_anlas_total.saturating_add(estimated_anlas);
@@ -579,6 +600,8 @@ pub fn handle_studio_snapshot_cached(
             estimated_anlas,
             selection,
             crop,
+            publish_state: Some(changes.publish_state(slot)?),
+            anchor_changed: changes.anchor_changed(&slot.id),
             has_uncertain_job,
             has_unreviewed_refine,
             active_job_status: active_job_by_slot.get(&slot.id).copied(),

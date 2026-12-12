@@ -63,6 +63,7 @@ type SelfTransitionsMap = HashMap<PathBuf, BTreeMap<i64, i64>>;
 
 struct StudioState {
     watcher: Mutex<Option<ActiveWatcher>>,
+    requested_snapshot: Mutex<u64>,
     stream_bridge: Mutex<Option<ActiveStreamBridge>>,
     cache: Arc<Mutex<AtelierCache>>,
     self_transitions: Arc<Mutex<SelfTransitionsMap>>,
@@ -94,6 +95,7 @@ impl StudioState {
     fn new(initial_workspace: Option<String>) -> Self {
         Self {
             watcher: Mutex::new(None),
+            requested_snapshot: Mutex::new(0),
             stream_bridge: Mutex::new(None),
             cache: Arc::new(Mutex::new(AtelierCache::default())),
             self_transitions: Arc::new(Mutex::new(HashMap::new())),
@@ -601,7 +603,7 @@ fn is_optimistic_self_rpc(req: &RpcRequest) -> bool {
         | RpcRequest::UnrejectCandidate { .. }
         | RpcRequest::SetCrop { .. }
         | RpcRequest::SetCropBatch { .. } => true,
-        RpcRequest::Review(r) if r.action == "reject" => true,
+        RpcRequest::Review(r) if r.action == uibeni_core::service::ReviewAction::Reject => true,
         _ => false,
     }
 }
@@ -624,6 +626,14 @@ async fn rpc_dispatch(
     request: RpcRequest,
 ) -> Result<Value, String> {
     let watch_dir = request.workspace_dir().map(String::from);
+    let snapshot_seq = matches!(request, RpcRequest::LoadStudioSnapshot { .. }).then(|| {
+        let mut seq = state
+            .requested_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *seq += 1;
+        *seq
+    });
     let optimistic_self = is_optimistic_self_rpc(&request);
     let launches_worker = may_launch_worker(&request);
 
@@ -739,7 +749,16 @@ async fn rpc_dispatch(
     if let Some(ref dir) = watch_dir {
         let root_canon = canonical_or_raw(Path::new(dir));
         let clean_dir = clean_display_root(&root_canon);
-        ensure_watching(&app, &state, dir);
+        if let Some(seq) = snapshot_seq {
+            let latest = state
+                .requested_snapshot
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if seq != *latest {
+                return Ok(value);
+            }
+            ensure_watching(&app, &state, dir);
+        }
         if launches_worker {
             state.wake_stream_bridge();
         }

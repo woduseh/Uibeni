@@ -1,4 +1,5 @@
 pub mod comfyui;
+mod inputs;
 pub mod novelai;
 pub mod prompt;
 
@@ -9,6 +10,8 @@ pub use comfyui::{
     resolve_comfy_node_selector, resolve_comfyui_output_node, resolve_comfyui_spec,
     resolve_comfyui_spec_with_workflow,
 };
+pub use inputs::resolve_profile_graph;
+pub(crate) use inputs::{compile_slot, finish_selected_graph, NativeSpec};
 pub use novelai::{
     estimate_novelai_anlas, lint_novelai_spec, novelai_effective_model, novelai_is_medium_effort,
     novelai_is_v5_precise_reference_model, novelai_supports_precise_reference,
@@ -353,7 +356,7 @@ pub struct ResolvedNovelAiCharacter {
     pub position: Option<Position2D>,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ResolvedNovelAiSpec {
     pub model: String,
     pub width: u32,
@@ -378,14 +381,14 @@ pub struct ResolvedNovelAiSpec {
     pub estimated_anlas: u32,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub enum ResolvedComfyValue {
     Json(Value),
     Seed { offset: i64 },
     Image(ImageBindingRef),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ResolvedComfyBinding {
     pub node_id: String,
     pub field: String,
@@ -398,7 +401,7 @@ pub enum ComfyNodeSelector {
     Title(String),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct ResolvedComfyUiSpec {
     pub workflow_rel_path: String,
     pub output_node: Option<String>,
@@ -636,40 +639,14 @@ pub fn collect_effective_dependencies(
     profile: &RenderProfile,
     slot: &ResolvedSlot,
 ) -> Result<Vec<String>> {
-    let mut deps: BTreeSet<String> = slot.depends_on.iter().cloned().collect();
-    match profile {
-        RenderProfile::Novelai(nai) => {
-            let resolved = resolve_novelai_spec(nai, slot)?;
-            for r in resolved.references {
-                if let ImageBindingRef::WinnerSlot(target) = r.source {
-                    if target != slot.id {
-                        deps.insert(target);
-                    }
-                }
-            }
-            if let Some(i2i) = resolved.img2img {
-                if let ImageBindingRef::WinnerSlot(target) = i2i.source {
-                    if target != slot.id {
-                        deps.insert(target);
-                    }
-                }
-            }
-        }
-        RenderProfile::Comfyui(comfy) => {
-            for (target, value) in &comfy.bindings {
-                let resolved_val = comfyui::resolve_comfy_binding_value(target, value, slot)?;
-                if let Some(ResolvedComfyValue::Image(ImageBindingRef::WinnerSlot(target_slot))) =
-                    resolved_val
-                {
-                    if target_slot != slot.id {
-                        deps.insert(target_slot);
-                    }
-                }
-            }
-        }
-    }
-    let _ = workspace_dir;
-    Ok(deps.into_iter().collect())
+    let mut resolved = slot.clone();
+    compile_slot(
+        workspace_dir,
+        &mut crate::cache::WorkspaceCacheEntry::default(),
+        profile,
+        &mut resolved,
+    )?;
+    Ok(resolved.depends_on)
 }
 
 pub fn first_profile_static_ref_image(
@@ -677,66 +654,10 @@ pub fn first_profile_static_ref_image(
     profile: &RenderProfile,
     slot: &ResolvedSlot,
 ) -> Option<PathBuf> {
-    match profile {
-        RenderProfile::Novelai(nai) => {
-            let resolved = resolve_novelai_spec(nai, slot).ok()?;
-            for r in resolved.references {
-                if let ImageBindingRef::ImageFile(rel) = r.source {
-                    let full = workspace_dir.join(rel);
-                    if full.is_file() {
-                        return Some(full);
-                    }
-                }
-            }
-            if let Some(i2i) = resolved.img2img {
-                if let ImageBindingRef::ImageFile(rel) = i2i.source {
-                    let full = workspace_dir.join(rel);
-                    if full.is_file() {
-                        return Some(full);
-                    }
-                }
-            }
-            None
-        }
-        RenderProfile::Comfyui(comfy) => {
-            for value in comfy.bindings.values() {
-                let candidate_raw = match value {
-                    ComfyBindingValue::ImageSpec {
-                        image, fallback, ..
-                    } => {
-                        let primary = render_slot_template(image, slot).ok().unwrap_or_default();
-                        if !primary.trim().is_empty() {
-                            Some(primary)
-                        } else if let Some(fb) = fallback {
-                            render_slot_template(fb, slot)
-                                .ok()
-                                .filter(|s| !s.trim().is_empty())
-                        } else {
-                            None
-                        }
-                    }
-                    ComfyBindingValue::Template(tpl) => {
-                        let rendered = render_slot_template(tpl, slot).ok().unwrap_or_default();
-                        if rendered.trim().starts_with("@image(") {
-                            Some(rendered)
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                };
-                if let Some(raw) = candidate_raw {
-                    if let Ok(ImageBindingRef::ImageFile(rel)) = parse_image_binding_ref(&raw) {
-                        let full = workspace_dir.join(rel);
-                        if full.is_file() {
-                            return Some(full);
-                        }
-                    }
-                }
-            }
-            None
-        }
-    }
+    collect_profile_static_image_refs(profile, slot)
+        .into_iter()
+        .map(|rel| workspace_dir.join(rel))
+        .find(|file| file.is_file())
 }
 
 pub fn extract_profile_winner_refs(raw_text: &str) -> Vec<String> {
