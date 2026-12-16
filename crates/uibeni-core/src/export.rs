@@ -482,9 +482,18 @@ impl Changes {
             return Ok(None);
         }
         let name = "illustration-profiles.json";
+        // External cast workspaces (`cast.yaml`) and Uimori Native Work workspaces (`work.yaml`)
+        // manage character appearance metadata outside legacy `illustration-profiles.json`.
+        // Skip generating or overwriting it while letting image asset exports proceed normally.
         if dir.join("cast.yaml").try_exists()? {
             self.warnings
                 .push(format!("cast.yaml에서 관리하는 {name}은 그대로 두었어요."));
+            return Ok(None);
+        }
+        if dir.join("work.yaml").try_exists()? {
+            self.warnings.push(format!(
+                "work.yaml(네이티브 작품) 워크스페이스에서는 {name}을 건너뛰었어요."
+            ));
             return Ok(None);
         }
         let path = dir.join(name);
@@ -1484,6 +1493,101 @@ slots:
         assert!(written_json[0]["outfits"][0]["parts"]
             .get("outer")
             .is_none());
+    }
+
+    #[test]
+    fn export_skips_illustration_profiles_for_native_work_workspace() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("atelier");
+        let work_dir = dir.path().join("native-work");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&work_dir).unwrap();
+        fs::write(
+            work_dir.join("work.yaml"),
+            "version: 1\nslug: sample-work\n",
+        )
+        .unwrap();
+
+        let write_manifest = |name: &str| {
+            let manifest_yaml = format!(
+                r#"
+version: 1
+name: native-work-guard
+target:
+  uifumi_bot_dir: "{}"
+  assets_subdir: assets/other/image
+  format:
+    kind: webp_lossy
+    quality: 85
+characters:
+  - id: hero
+    name: "{name}"
+    gender: girl
+    appearance: "silver hair, amber eyes"
+    reference_image_id: Hero_smile
+rules:
+  - id_template: "Hero_smile"
+    role: inline
+"#,
+                work_dir.to_string_lossy().replace('\\', "/")
+            );
+            fs::write(ws.join("uibeni.yaml"), manifest_yaml).unwrap();
+        };
+        write_manifest("테마이아");
+
+        let mut store = AtelierStore::open(&ws).unwrap();
+        let raw_png = png_with_secret_text_chunk(64, 64, 255, "none");
+        let inline_rel = "candidates/Hero_smile/cand_1.png";
+        write_atomic(&store.runtime_dir().join(inline_rel), &raw_png).unwrap();
+        store
+            .insert_candidate_standalone(&make_cand(
+                "cand_1",
+                "Hero_smile",
+                inline_rel,
+                &raw_png,
+                64,
+                64,
+            ))
+            .unwrap();
+        store.lock_pick("Hero_smile", "cand_1").unwrap();
+        drop(store);
+
+        let profiles_path = work_dir.join("illustration-profiles.json");
+        let webp_path = work_dir.join("assets/other/image/Hero_smile.webp");
+
+        let first = export_workspace(&ws, &ExportOptions::default()).unwrap();
+        assert_eq!(first.exported_count, 1);
+        assert!(first.illustration_profiles_path.is_none());
+        assert!(!profiles_path.exists());
+        assert!(first
+            .warnings
+            .iter()
+            .any(|w| w.contains("work.yaml") && w.contains("illustration-profiles.json")));
+        let webp_bytes = fs::read(&webp_path).unwrap();
+        assert_eq!(&webp_bytes[0..4], b"RIFF");
+        assert_eq!(&webp_bytes[8..12], b"WEBP");
+
+        // Even with an existing illustration-profiles.json and force=true, work.yaml prevents overwriting it.
+        let sentinel = b"[{\"sentinel\":true}]\n";
+        fs::write(&profiles_path, sentinel).unwrap();
+        write_manifest("테마이아 (수정)");
+
+        let second = export_workspace(
+            &ws,
+            &ExportOptions {
+                force: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(second.exported_count, 1);
+        assert!(second.illustration_profiles_path.is_none());
+        assert_eq!(fs::read(&profiles_path).unwrap(), sentinel);
+        assert!(second
+            .warnings
+            .iter()
+            .any(|w| w.contains("work.yaml") && w.contains("illustration-profiles.json")));
+        assert!(webp_path.is_file());
     }
 
     #[test]

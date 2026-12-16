@@ -288,6 +288,15 @@ fn protects_manual_and_cast_owned_profiles_and_avoids_partial_or_empty_overwrite
     export_workspace(&ws, &opts()).unwrap();
     assert_eq!(fs::read(&profiles).unwrap(), first);
     fs::remove_file(bot.join("cast.yaml")).unwrap();
+    fs::write(bot.join("work.yaml"), "version: 1\nslug: custom-work\n").unwrap();
+    let work_report = export_workspace(&ws, &opts()).unwrap();
+    assert_eq!(fs::read(&profiles).unwrap(), first);
+    assert!(work_report.illustration_profiles_path.is_none());
+    assert!(work_report
+        .warnings
+        .iter()
+        .any(|w| w.contains("work.yaml") && w.contains("illustration-profiles.json")));
+    fs::remove_file(bot.join("work.yaml")).unwrap();
     export_workspace(&ws, &opts()).unwrap();
     assert!(fs::read_to_string(&profiles).unwrap().contains("Second"));
     fs::write(&profiles, "[]").unwrap();
