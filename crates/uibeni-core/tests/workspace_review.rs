@@ -130,3 +130,51 @@ fn impact_follows_profile_anchors_transitively_and_pages_after_filtering() {
     assert_eq!(inspect_workspace(ws).unwrap().slots, 4);
     assert!(!ws.join(".uibeni").exists());
 }
+
+#[test]
+fn native_work_workspace_export_stays_current_in_studio_and_review() {
+    let dir = tempdir().unwrap();
+    let ws = dir.path();
+    let work = ws.join("native-work");
+    fs::create_dir_all(&work).unwrap();
+    fs::write(work.join("work.yaml"), "version: 1\nslug: native-sample\n").unwrap();
+    fs::write(
+        ws.join("uibeni.yaml"),
+        concat!(
+            "name: native-demo\n",
+            "target: {uifumi_bot_dir: native-work}\n",
+            "characters: [{id: hero, name: Hero, appearance: 'silver hair'}]\n",
+            "slots: [{id: Hero, output_path: assets/Hero.png}]\n",
+        ),
+    )
+    .unwrap();
+
+    select(ws, "Hero", 77);
+    let report = export_workspace(
+        ws,
+        &ExportOptions {
+            include_staged: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.exported_count, 1);
+    assert!(report.illustration_profiles_path.is_none());
+    assert!(!work.join("illustration-profiles.json").exists());
+
+    let snapshot = handle_studio_snapshot(ws).unwrap();
+    assert_eq!(snapshot.slots[0].publish_state, Some(PublishState::Current));
+
+    let changed = review_summary(&ReviewRequest {
+        workspace_dir: ws.to_string_lossy().into_owned(),
+        compact: Some(true),
+        changed_only: Some(true),
+        ..Default::default()
+    })
+    .unwrap();
+    assert_eq!(changed["matched_slots"], 0);
+
+    let doctor = inspect_workspace(ws).unwrap();
+    assert_eq!(doctor.verified_outputs, 1);
+    assert!(doctor.errors.is_empty());
+}

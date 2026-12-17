@@ -279,6 +279,21 @@ pub(crate) fn normalize_target_ledger_key(target_bot_dir: &Path) -> String {
     }
 }
 
+pub(crate) enum ExternalProfileOwner {
+    CastYaml,
+    NativeWork,
+}
+
+pub(crate) fn external_profile_owner(dir: &Path) -> Result<Option<ExternalProfileOwner>> {
+    if dir.join("cast.yaml").try_exists()? {
+        return Ok(Some(ExternalProfileOwner::CastYaml));
+    }
+    if dir.join("work.yaml").try_exists()? {
+        return Ok(Some(ExternalProfileOwner::NativeWork));
+    }
+    Ok(None)
+}
+
 #[derive(Default)]
 struct Changes {
     files: Vec<FileChange>,
@@ -485,15 +500,16 @@ impl Changes {
         // External cast workspaces (`cast.yaml`) and Uimori Native Work workspaces (`work.yaml`)
         // manage character appearance metadata outside legacy `illustration-profiles.json`.
         // Skip generating or overwriting it while letting image asset exports proceed normally.
-        if dir.join("cast.yaml").try_exists()? {
-            self.warnings
-                .push(format!("cast.yaml에서 관리하는 {name}은 그대로 두었어요."));
-            return Ok(None);
-        }
-        if dir.join("work.yaml").try_exists()? {
-            self.warnings.push(format!(
-                "work.yaml(네이티브 작품) 워크스페이스에서는 {name}을 건너뛰었어요."
-            ));
+        if let Some(owner) = external_profile_owner(dir)? {
+            let warning = match owner {
+                ExternalProfileOwner::CastYaml => {
+                    format!("cast.yaml에서 관리하는 {name}은 그대로 두었어요.")
+                }
+                ExternalProfileOwner::NativeWork => {
+                    format!("work.yaml(네이티브 작품) 워크스페이스에서는 {name}을 건너뛰었어요.")
+                }
+            };
+            self.warnings.push(warning);
             return Ok(None);
         }
         let path = dir.join(name);

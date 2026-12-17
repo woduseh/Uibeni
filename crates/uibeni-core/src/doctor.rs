@@ -2,7 +2,7 @@
 use crate::{
     error::Result,
     export::{
-        normalize_target_ledger_key, output_ledger_key, resolve_target_dir,
+        external_profile_owner, normalize_target_ledger_key, output_ledger_key, resolve_target_dir,
         validate_export_output_path, AtelierLockfile, LOCKFILE_FILENAME,
     },
     from_yaml_str,
@@ -164,11 +164,13 @@ pub fn inspect_workspace(ws: &Path) -> Result<DoctorReport> {
                 }
             }
             if let Some(hash) = store.export_profile_sha256(&key)? {
-                check_hash(
-                    &dir.join("illustration-profiles.json"),
-                    &hash,
-                    &mut report.errors,
-                );
+                if external_profile_owner(dir)?.is_none() {
+                    check_hash(
+                        &dir.join("illustration-profiles.json"),
+                        &hash,
+                        &mut report.errors,
+                    );
+                }
             }
         }
     }

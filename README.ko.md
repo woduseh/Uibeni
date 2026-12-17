@@ -8,7 +8,7 @@ NovelAI(V4.5/V5)와 ComfyUI(Anima·Illustrious/ILXL 등)를 연계해 Uimori·Ui
 - **다중 규칙 슬롯 플래너(DAG)**: `4복장 × 28감정 + 예외 단건 + 대표 아이콘`처럼 복합적인 목표 에셋 세트를 선언하고 `@winner(<slot_id>)` 앵커 의존성과 순환 참조를 정적 검증합니다.
 - **3단 깔때기 & 비전 컨택트 시트**: 앵커 확정 → 파생 배치 → 좌측 기준(`REF`) + 번호 후보(`#1..#N`) 비교 시트 합성을 통해 AI 에이전트가 1차 가승인(`staged`)·리롤을 수행하고, 사용자가 Tauri 스튜디오에서 최종 확정(`locked`)합니다.
 - **기계적 비용·안전 가드레일**: 확인 토큰 절차 없이 샘플링·검수를 허용하되 유료 Anlas 기본 차단(`max_anlas = 0`), 장수 상한, NovelAI 동시성 1 + 랜덤 지터 딜레이, `submitting`/`uncertain` 저널링으로 중복 과금을 막습니다.
-- **경량 코덱 배포 & `uifumi` 단방향 연동**: 프레이밍 크롭·리사이즈·메타데이터 제거·손실/무손실 WebP 인코딩으로 타겟 `uifumi` 봇의 `assets/`에 배포하고, 슬롯 카탈로그와 공방 루트 재현용 `uibeni.lock.yaml`을 자동 기록합니다.
+- **경량 코덱 배포 & `uifumi`·Uimori 단방향 연동**: 프레이밍 크롭·리사이즈·메타데이터 제거·손실/무손실 WebP 인코딩으로 타겟 `uifumi` 봇이나 Uimori 네이티브 작품의 `assets/`에 배포하고, 슬롯 카탈로그와 공방 루트 재현용 `uibeni.lock.yaml`을 자동 기록합니다.
 
 ## 주요 구성
 
@@ -49,7 +49,7 @@ NovelAI(V4.5/V5)와 ComfyUI(Anima·Illustrious/ILXL 등)를 연계해 Uimori·Ui
 - `uibeni doctor <공방> --json`으로 원본과 배포 해시, 선정 기록, DB에 등록되지 않은 원본을 대조합니다. 미등록 원본은 이미 응답을 받은 결과일 수 있습니다. 재생성 전에 파일을 확인하고 `ingest`로 편입하세요.
 - 조회와 모의 배포는 DB를 이전하지 않습니다. 첫 쓰기에서 기존 이력을 보존하며 v6으로 이전합니다. 대상이 불분명한 옛 배포 기록은 자동 삭제나 덮어쓰기 근거로 사용하지 않습니다.
 - 등록 후 생성 입력이나 예상 비용이 달라지면 해당 요청은 전송하지 않습니다. 앵커는 선정 시점에 연결하며, 입력 해시가 없는 예전 작업에도 예상 비용 증가 차단이 적용됩니다. 일시정지 중 등록한 작업은 재개할 때 실행됩니다.
-- Studio는 마지막 배포 기록과 현재 선정·크롭·출력 설정을 비교합니다. 실물 파일은 배포 및 `doctor`에서 검사합니다. 이전 기록에 해시가 없으면 재인코딩한 결과와 일치하는 파일만 인계하며 `--force`도 외부 변경을 보호합니다. `cast.yaml`이 있는 작품이나 `work.yaml` 네이티브 작품 워크스페이스에서는 레거시 `illustration-profiles.json`을 덮어쓰거나 생성하지 않습니다.
+- Studio는 마지막 배포 기록과 현재 선정·크롭·출력 설정을 비교합니다. 실물 파일은 배포 및 `doctor`에서 검사합니다. 이전 기록에 해시가 없으면 재인코딩한 결과와 일치하는 파일만 인계하며 `--force`도 외부 변경을 보호합니다. `cast.yaml`이 있는 작품이나 `work.yaml` 네이티브 작품 워크스페이스에서는 WebP/PNG 이미지 에셋을 정상 배포하되 레거시 `illustration-profiles.json`을 덮어쓰거나 생성하지 않으며, `doctor`에서도 해당 레거시 프로필 해시 검사를 건너뜁니다.
 - 큰 공방에서는 `uibeni_review`의 `summary`에 `compact: true`와 `limit`을 지정하고 `next_offset`을 다음 요청의 `offset`으로 전달하세요. `changed_only`는 변경된 선정·배포 입력과 실제 앵커 변경을, `affected_by`는 해당 앵커에 직간접으로 의존하는 슬롯을 찾습니다. 예전 후보에서 `anchor_changed: null`은 비교 기록이 없다는 의미입니다.
 
 ## MCP 서버 등록 (Antigravity / Claude Code / Codex)
@@ -80,4 +80,4 @@ npm.cmd run verify
 npm.cmd run verify:release
 ```
 
-같은 상위 폴더에 의존성을 설치한 `uimori`와 PATH의 `uifumi`가 있으면 `cargo build -p uibeni-cli` 후 `npm.cmd run test:suite`로 임시 공방의 배포·CHARX 왕복·외형 검증을 실행할 수 있습니다.
+같은 상위 폴더에 의존성을 설치한 `uimori`와 PATH의 `uifumi`가 있으면 `cargo build -p uibeni-cli` 후 `npm.cmd run test:suite`로 임시 공방의 배포·CHARX 왕복·외형 검증과 네이티브 작품(`work.yaml`) 배포·`doctor` 검증을 실행할 수 있습니다.

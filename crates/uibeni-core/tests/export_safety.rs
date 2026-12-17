@@ -3,6 +3,7 @@ use std::{fs, path::Path};
 use tempfile::{tempdir, TempDir};
 use uibeni_core::{
     comfyui::sha256_hex,
+    doctor::inspect_workspace,
     export::{export_workspace, AtelierLockfile, ExportOptions, LOCKFILE_FILENAME},
     from_yaml_str,
     ingest::{ingest_candidates, IngestItem},
@@ -325,4 +326,97 @@ fn character_axis_does_not_silently_truncate_at_32() {
     let data = fs::read(dir.path().join("bot/illustration-profiles.json")).unwrap();
     let parsed: serde_json::Value = serde_json::from_slice(&data).unwrap();
     assert_eq!(parsed[32]["id"], "c33");
+}
+
+#[test]
+fn native_work_dry_run_and_migrated_doctor_skip_legacy_profiles_cleanly() {
+    let dir = atelier();
+    let ws = dir.path().join("ws");
+    let bot = dir.path().join("bot");
+    fs::create_dir_all(&bot).unwrap();
+    let profiles = bot.join("illustration-profiles.json");
+    let work_yaml = bot.join("work.yaml");
+    let cast_yaml = bot.join("cast.yaml");
+
+    manifest(
+        &ws,
+        &format!("{ONE}\ncharacters: [{{id: A, name: First, appearance: initial}}]"),
+    );
+
+    // 1. Fresh Native Work dry-run: read-only, skips legacy profiles consistently, writes nothing.
+    fs::write(&work_yaml, "version: 1\nslug: native-work\n").unwrap();
+    let dry_before_db = export_workspace(
+        &ws,
+        &ExportOptions {
+            dry_run: true,
+            ..opts()
+        },
+    )
+    .unwrap();
+    assert!(dry_before_db.dry_run);
+    assert!(dry_before_db.illustration_profiles_path.is_none());
+    assert!(dry_before_db.lockfile_path.is_none());
+    assert!(dry_before_db
+        .warnings
+        .iter()
+        .any(|w| w.contains("work.yaml") && w.contains("illustration-profiles.json")));
+    assert!(!profiles.exists());
+    assert!(!ws.join(".uibeni").exists());
+
+    // Stage candidate and verify dry-run with staged slot still skips profiles and writes nothing.
+    stage(&ws, "A", 60);
+    let dry_with_slot = export_workspace(
+        &ws,
+        &ExportOptions {
+            dry_run: true,
+            ..opts()
+        },
+    )
+    .unwrap();
+    assert_eq!(dry_with_slot.exported_count, 1);
+    assert!(dry_with_slot.illustration_profiles_path.is_none());
+    assert!(dry_with_slot
+        .warnings
+        .iter()
+        .any(|w| w.contains("work.yaml") && w.contains("illustration-profiles.json")));
+    assert!(!bot.join("assets/A.png").exists());
+    assert!(!profiles.exists());
+
+    // 2. Legacy export records export_profile_sha256, then workspace migrates to work.yaml / cast.yaml.
+    fs::remove_file(&work_yaml).unwrap();
+    export_workspace(&ws, &opts()).unwrap();
+    assert!(profiles.is_file());
+    let healthy = inspect_workspace(&ws).unwrap();
+    assert_eq!(healthy.verified_outputs, 1);
+    assert!(healthy.errors.is_empty());
+
+    // Migrate to Native Work and delete legacy illustration-profiles.json: doctor must pass.
+    fs::write(&work_yaml, "version: 1\nslug: native-work\n").unwrap();
+    fs::remove_file(&profiles).unwrap();
+    let after_work_delete = inspect_workspace(&ws).unwrap();
+    assert_eq!(after_work_delete.verified_outputs, 1);
+    assert!(
+        after_work_delete.errors.is_empty(),
+        "unexpected doctor errors after migrating to work.yaml: {:?}",
+        after_work_delete.errors
+    );
+
+    // External edits to illustration-profiles.json under work.yaml or cast.yaml also do not fail doctor.
+    fs::write(&profiles, "[{\"external\":true}]\n").unwrap();
+    assert!(inspect_workspace(&ws).unwrap().errors.is_empty());
+    fs::remove_file(&work_yaml).unwrap();
+    fs::write(&cast_yaml, "name: custom\n").unwrap();
+    assert!(inspect_workspace(&ws).unwrap().errors.is_empty());
+
+    // Removing cast.yaml/work.yaml restores doctor's profile hash integrity check.
+    fs::remove_file(&cast_yaml).unwrap();
+    let restored_check = inspect_workspace(&ws).unwrap();
+    assert!(
+        restored_check
+            .errors
+            .iter()
+            .any(|e| e.contains("illustration-profiles.json")),
+        "expected doctor to flag modified profile once external owner marker is removed: {:?}",
+        restored_check.errors
+    );
 }
