@@ -125,7 +125,7 @@ enum Command {
         #[arg(long)]
         args_file: Option<PathBuf>,
     },
-    /// 잠긴(locked) 에셋과 우이모리 외형 프로필(illustration-profiles.json)을 대상 봇 폴더로 배포합니다.
+    /// 잠긴(locked) 에셋과 우이모리 외형 프로필(illustration-profiles.json; cast.yaml·work.yaml 제외)을 대상 폴더로 배포합니다.
     Export {
         /// 에셋 공방 폴더 경로
         dir: PathBuf,

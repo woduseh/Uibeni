@@ -566,7 +566,7 @@ pub fn preset_catalog_json() -> Value {
             "visible_outfit_fn": "@visible_outfit(outfit, {{emotion.framing}}) — 9종 카메라 프레이밍(portrait/eye_focus/upper_body/cowboy_shot/feet_out_of_frame/full_body/lower_body/foot_focus/hand_focus)에 보이는 의상 부위만 자동 선택",
             "optional_field": "{{axis.field?}} — 해당 필드가 비어 있거나 생략된 항목에서도 오류 없이 빈 문자열로 치환",
             "profile_default_var": "{{var_name | default_value}} — 프로필 템플릿에서 슬롯 변수가 비어 있을 때 기본값 사용 (예: {{cast_tags | 1girl, solo}})",
-            "characters_bridge": "characters: [{ id, name, gender, appearance, outfits_axis, reference_image_id }] 선언 시 {{char.<id>.appearance}}로 재사용하고 uibeni_export가 봇 폴더에 우이모리 호환 illustration-profiles.json을 자동 생성",
+            "characters_bridge": "characters: [{ id, name, gender, appearance, outfits_axis, reference_image_id }] 선언 시 {{char.<id>.appearance}}로 재사용하고 uibeni_export가 봇 폴더에 우이모리 호환 illustration-profiles.json을 자동 생성 (cast.yaml·work.yaml 워크스페이스에서는 생략)",
             "inline_negative_subtraction": "프롬프트 내 '-smile, -coat' 표기 시 양수 프롬프트의 동일 태그를 자동 제거하고 negative_prompt로 이관",
             "freeform_slots": "uibeni.yaml 최상위 'slots:' 배열로 축 규칙에 구애받지 않는 재량 비정형 컷(다인 CG, 특수 소품, 전용 에치 씬 등)을 자유 추가",
         }

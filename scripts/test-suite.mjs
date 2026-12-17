@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -14,6 +14,9 @@ const atelier = join(fixture, 'atelier');
 const bot = join(fixture, 'bot');
 const packed = join(fixture, 'test.charx');
 const unpacked = join(fixture, 'unpacked');
+const nativeAtelier = join(fixture, 'native-atelier');
+const nativeWork = join(fixture, 'native-work');
+const sampleImg = join(root, 'src-tauri/icons/128x128.png');
 const invoke = (exe, ...args) => execFileSync(exe, args, { encoding: 'utf8', windowsHide: true });
 const fumi = (...args) => invoke('uifumi', ...args);
 const run = (...args) => invoke(beni, ...args);
@@ -22,7 +25,7 @@ let server;
 try {
   fumi('init', bot, '--name', 'Atelier');
   run('init', atelier, '--name', 'Atelier', '--target', '../bot');
-  run('ingest', atelier, 'Char_Home_Default', join(root, 'src-tauri/icons/128x128.png'), '--stage');
+  run('ingest', atelier, 'Char_Home_Default', sampleImg, '--stage');
   const report = JSON.parse(run('export', atelier, '--include-staged'));
   assert.equal(report.exported_count, 1);
   assert.equal(JSON.parse(run('doctor', atelier, '--json')).verified_outputs, 1);
@@ -46,7 +49,29 @@ try {
   });
   const { validateIllustrationAppearanceProfiles } = await server.ssrLoadModule('/core/illustration-profiles.ts');
   assert.deepEqual(validateIllustrationAppearanceProfiles(profiles), profiles);
-  console.log('Uibeni → Uifumi CHARX → Uimori · 이미지와 외형 프로필 검증 통과');
+
+  mkdirSync(nativeWork, { recursive: true });
+  writeFileSync(join(nativeWork, 'work.yaml'), 'version: 1\nslug: atelier-native\n', 'utf8');
+  run('init', nativeAtelier, '--name', 'AtelierNative', '--target', '../native-work');
+  run('ingest', nativeAtelier, 'Char_Home_Default', sampleImg, '--stage');
+  const nativeDry = JSON.parse(run('export', nativeAtelier, '--include-staged', '--dry-run'));
+  assert.equal(nativeDry.dry_run, true);
+  assert.equal(nativeDry.exported_count, 1);
+  assert.equal(nativeDry.illustration_profiles_path ?? null, null);
+  assert.ok(nativeDry.warnings?.some((w) => w.includes('work.yaml') && w.includes('illustration-profiles.json')));
+  assert.equal(existsSync(join(nativeWork, 'illustration-profiles.json')), false);
+  assert.equal(existsSync(join(nativeWork, nativeDry.items[0].output_rel_path)), false);
+
+  const nativeReport = JSON.parse(run('export', nativeAtelier, '--include-staged'));
+  assert.equal(nativeReport.exported_count, 1);
+  assert.equal(nativeReport.illustration_profiles_path ?? null, null);
+  assert.ok(nativeReport.warnings?.some((w) => w.includes('work.yaml') && w.includes('illustration-profiles.json')));
+  assert.equal(existsSync(join(nativeWork, 'illustration-profiles.json')), false);
+  assert.equal(existsSync(join(nativeWork, nativeReport.items[0].output_rel_path)), true);
+  const nativeDoctor = JSON.parse(run('doctor', nativeAtelier, '--json'));
+  assert.equal(nativeDoctor.verified_outputs, 1);
+  assert.deepEqual(nativeDoctor.errors, []);
+  console.log('Uibeni → Uifumi CHARX / Uimori Native Work · 이미지와 외형 프로필 검증 통과');
 } finally {
   await server?.close();
   rmSync(fixture, { recursive: true, force: true });
