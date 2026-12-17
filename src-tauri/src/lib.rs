@@ -668,6 +668,7 @@ async fn rpc_dispatch(
                     &PlanRequest {
                         workspace_dir,
                         profile,
+                        slot_ids: None,
                         slot_filter,
                         preflight,
                         refresh_cache,

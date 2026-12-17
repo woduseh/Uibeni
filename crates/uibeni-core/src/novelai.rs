@@ -1277,8 +1277,10 @@ characters:
         assert!(mp.get("skip_cfg_above_sigma").is_none());
         assert!(mp.get("cfg_rescale").is_none());
 
-        // 4. Rejects invalid uc_preset, medium effort on V4.5, and unknown position strings
-        assert!(parse_profile_str("backend: novelai\nbase_caption: x\nuc_preset: 3\n").is_err());
+        // 4. Accepts V4.5/V5 uc_preset 3/4, and rejects out-of-range uc_preset, medium effort on V4.5, and unknown position strings
+        assert!(parse_profile_str("backend: novelai\nbase_caption: x\nuc_preset: 3\n").is_ok());
+        assert!(parse_profile_str("backend: novelai\nbase_caption: x\nuc_preset: 4\n").is_ok());
+        assert!(parse_profile_str("backend: novelai\nbase_caption: x\nuc_preset: 11\n").is_err());
         assert!(parse_profile_str(
             "backend: novelai\nmodel: nai-diffusion-4-5-full\neffort: medium\nbase_caption: x\n"
         )

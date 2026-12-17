@@ -13,9 +13,10 @@ pub use comfyui::{
 pub use inputs::resolve_profile_graph;
 pub(crate) use inputs::{compile_slot, finish_selected_graph, NativeSpec};
 pub use novelai::{
-    estimate_novelai_anlas, lint_novelai_spec, novelai_effective_model, novelai_is_medium_effort,
-    novelai_is_v5_precise_reference_model, novelai_supports_precise_reference,
-    novelai_variety_sigma, resolve_novelai_reference_caption, resolve_novelai_spec,
+    apply_novelai_params_override, estimate_novelai_anlas, lint_novelai_spec,
+    novelai_effective_model, novelai_is_medium_effort, novelai_is_v5_precise_reference_model,
+    novelai_supports_precise_reference, novelai_variety_sigma, resolve_novelai_reference_caption,
+    resolve_novelai_spec,
 };
 pub use prompt::{
     extract_and_apply_inline_negatives, lint_prompt_pair, merge_negative_prompts,
@@ -229,8 +230,9 @@ pub struct NovelAiProfile {
     pub jitter_min_ms: u64,
     #[serde(default = "default_nai_jitter_max_ms")]
     pub jitter_max_ms: u64,
+    #[serde(alias = "positive", alias = "prompt")]
     pub base_caption: String,
-    #[serde(default)]
+    #[serde(default, alias = "negative")]
     pub negative_prompt: String,
     #[serde(default)]
     pub characters: Vec<NovelAiCharacterSpec>,

@@ -25,10 +25,16 @@ impl AtelierStore {
         let tx = self.write_tx()?;
 
         let mut affected_slots: BTreeSet<&str> = BTreeSet::new();
+        for slot_id in &input.unlocks {
+            affected_slots.insert(slot_id.as_str());
+        }
         for slot_id in input.rejects.keys() {
             affected_slots.insert(slot_id.as_str());
         }
         for slot_id in input.picks.keys() {
+            affected_slots.insert(slot_id.as_str());
+        }
+        for slot_id in input.locks.keys() {
             affected_slots.insert(slot_id.as_str());
         }
         for slot_id in input.crops.keys() {
@@ -38,12 +44,12 @@ impl AtelierStore {
             affected_slots.insert(slot_id.as_str());
         }
 
+        let unlock_set: BTreeSet<&str> = input.unlocks.iter().map(String::as_str).collect();
+        let reroll_set: BTreeSet<&str> = input.reroll_slots.iter().map(String::as_str).collect();
+
         let mut initial_selections: BTreeMap<String, SelectionRecord> = BTreeMap::new();
         for slot_id in &affected_slots {
             let sel = get_selection_in_tx(&tx, slot_id)?;
-            if input.by_agent && !sel.state.can_agent_update() {
-                return Err(UibeniError::SlotLocked((*slot_id).to_string()));
-            }
             initial_selections.insert((*slot_id).to_string(), sel);
         }
 
@@ -53,6 +59,11 @@ impl AtelierStore {
                     "slot '{slot_id}' cannot appear in both 'picks' and 'reroll_slots'"
                 )));
             }
+            if input.locks.contains_key(slot_id) {
+                return Err(UibeniError::Manifest(format!(
+                    "slot '{slot_id}' cannot appear in both 'locks' and 'reroll_slots'"
+                )));
+            }
         }
 
         for rect in input.crops.values() {
@@ -60,7 +71,12 @@ impl AtelierStore {
         }
 
         let mut active_by_slot: BTreeMap<String, Vec<CandidateRecord>> = BTreeMap::new();
-        for slot_id in input.rejects.keys().chain(input.picks.keys()) {
+        for slot_id in input
+            .rejects
+            .keys()
+            .chain(input.picks.keys())
+            .chain(input.locks.keys())
+        {
             if !active_by_slot.contains_key(slot_id) {
                 active_by_slot.insert(slot_id.clone(), list_active_candidates_in_tx(&tx, slot_id)?);
             }
@@ -72,12 +88,20 @@ impl AtelierStore {
             if raw_ids.is_empty() {
                 continue;
             }
-            let locked_id = initial_selections
-                .get(slot_id)
-                .and_then(|s| match &s.state {
-                    SelectionState::Locked { candidate_id } => Some(candidate_id.as_str()),
-                    _ => None,
-                });
+            let releasing_or_replacing_lock = unlock_set.contains(slot_id.as_str())
+                || reroll_set.contains(slot_id.as_str())
+                || input.picks.contains_key(slot_id)
+                || input.locks.contains_key(slot_id);
+            let protected_locked_id = if releasing_or_replacing_lock {
+                None
+            } else {
+                initial_selections
+                    .get(slot_id)
+                    .and_then(|s| match &s.state {
+                        SelectionState::Locked { candidate_id } => Some(candidate_id.as_str()),
+                        _ => None,
+                    })
+            };
             let active = active_by_slot
                 .get(slot_id)
                 .map(Vec::as_slice)
@@ -85,7 +109,7 @@ impl AtelierStore {
             let mut resolved = Vec::with_capacity(raw_ids.len());
             for raw in raw_ids {
                 let cid = resolve_badge_from_active(active, raw)?;
-                if locked_id == Some(cid.as_str()) {
+                if protected_locked_id == Some(cid.as_str()) {
                     return Err(UibeniError::SlotLocked(slot_id.clone()));
                 }
                 let cand = get_candidate_in_tx(&tx, &cid)?
@@ -136,14 +160,93 @@ impl AtelierStore {
             resolved_picks.insert(slot_id.clone(), cid);
         }
 
+        let mut resolved_locks: BTreeMap<String, String> = BTreeMap::new();
+        for (slot_id, raw_cid) in &input.locks {
+            let active = active_by_slot
+                .get(slot_id)
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let rejected_for_slot = rejected_set_by_slot.get(slot_id);
+            let trimmed = raw_cid.trim();
+            let cid = if trimmed.is_empty()
+                || matches!(
+                    trimmed,
+                    "*" | "@staged" | "@current" | "@selected" | "@latest"
+                ) {
+                if let Some(picked) = resolved_picks.get(slot_id) {
+                    picked.clone()
+                } else if let Some(current_cid) = initial_selections
+                    .get(slot_id)
+                    .and_then(|s| s.state.candidate_id())
+                    .filter(|c| !rejected_for_slot.is_some_and(|set| set.contains(*c)))
+                {
+                    current_cid.to_string()
+                } else if let Some(latest) = active
+                    .iter()
+                    .rev()
+                    .find(|c| !rejected_for_slot.is_some_and(|set| set.contains(&c.id)))
+                {
+                    latest.id.clone()
+                } else {
+                    return Err(UibeniError::Manifest(format!(
+                        "slot '{slot_id}' has no active candidate to lock"
+                    )));
+                }
+            } else {
+                resolve_badge_from_active(active, trimmed)?
+            };
+
+            if rejected_for_slot.is_some_and(|set| set.contains(&cid)) {
+                return Err(UibeniError::Manifest(format!(
+                    "candidate '{cid}' on slot '{slot_id}' cannot be both locked and rejected"
+                )));
+            }
+            if let Some(picked) = resolved_picks.get(slot_id) {
+                if picked != &cid {
+                    return Err(UibeniError::Manifest(format!(
+                        "slot '{slot_id}' has conflicting candidates in 'picks' ('{picked}') and 'locks' ('{cid}')"
+                    )));
+                }
+            }
+            let cand = get_candidate_in_tx(&tx, &cid)?
+                .ok_or_else(|| UibeniError::NotFound(format!("candidate '{cid}' not found")))?;
+            if &cand.slot_id != slot_id {
+                return Err(UibeniError::Manifest(format!(
+                    "candidate '{cid}' belongs to slot '{}', not '{slot_id}'",
+                    cand.slot_id
+                )));
+            }
+            if cand.rejected {
+                return Err(UibeniError::Manifest(format!(
+                    "candidate '{cid}' is rejected and cannot be locked"
+                )));
+            }
+            resolved_locks.insert(slot_id.clone(), cid);
+        }
+
+        let mut unlocked_count = 0usize;
+        for slot_id in &unlock_set {
+            if resolved_locks.contains_key(*slot_id) {
+                continue;
+            }
+            let current = get_selection_in_tx(&tx, slot_id)?;
+            if let SelectionState::Locked { candidate_id } = current.state {
+                tx.execute(
+                    "UPDATE selections SET state = 'staged', candidate_id = ?1, updated_by = ?2, updated_at = ?3
+                     WHERE slot_id = ?4",
+                    params![candidate_id, actor, now, slot_id],
+                )?;
+                unlocked_count += 1;
+            }
+        }
+
         let mut rejected_count = 0usize;
         for (slot_id, cids) in &resolved_rejects {
-            let staged_id = initial_selections
-                .get(slot_id)
-                .and_then(|s| match &s.state {
-                    SelectionState::Staged { candidate_id } => Some(candidate_id.as_str()),
-                    _ => None,
-                });
+            let current_after_unlock = get_selection_in_tx(&tx, slot_id)?;
+            let staged_id = match &current_after_unlock.state {
+                SelectionState::Staged { candidate_id } => Some(candidate_id.as_str()),
+                _ => None,
+            };
             let mut reset_staged = false;
             for cid in cids {
                 let changed = tx.execute(
@@ -155,7 +258,10 @@ impl AtelierStore {
                     reset_staged = true;
                 }
             }
-            if reset_staged && !resolved_picks.contains_key(slot_id) {
+            if reset_staged
+                && !resolved_picks.contains_key(slot_id)
+                && !resolved_locks.contains_key(slot_id)
+            {
                 tx.execute(
                     "UPDATE selections SET state = 'empty', candidate_id = NULL, updated_by = ?1, updated_at = ?2
                      WHERE slot_id = ?3",
@@ -166,6 +272,9 @@ impl AtelierStore {
 
         let mut staged_count = 0usize;
         for (slot_id, cid) in &resolved_picks {
+            if resolved_locks.contains_key(slot_id) {
+                continue;
+            }
             tx.execute(
                 "INSERT INTO selections (slot_id, state, candidate_id, crop_json, updated_by, updated_at)
                  VALUES (?1, 'staged', ?2, NULL, ?3, ?4)
@@ -177,6 +286,21 @@ impl AtelierStore {
                 params![slot_id, cid, actor, now],
             )?;
             staged_count += 1;
+        }
+
+        let mut locked_count = 0usize;
+        for (slot_id, cid) in &resolved_locks {
+            tx.execute(
+                "INSERT INTO selections (slot_id, state, candidate_id, crop_json, updated_by, updated_at)
+                 VALUES (?1, 'locked', ?2, NULL, ?3, ?4)
+                 ON CONFLICT(slot_id) DO UPDATE SET
+                   state = 'locked',
+                   candidate_id = excluded.candidate_id,
+                   updated_by = excluded.updated_by,
+                   updated_at = excluded.updated_at",
+                params![slot_id, cid, actor, now],
+            )?;
+            locked_count += 1;
         }
 
         let mut cropped_count = 0usize;
@@ -202,7 +326,10 @@ impl AtelierStore {
 
         for slot_id in &input.reroll_slots {
             let current = get_selection_in_tx(&tx, slot_id)?;
-            if matches!(current.state, SelectionState::Staged { .. }) {
+            if matches!(
+                current.state,
+                SelectionState::Staged { .. } | SelectionState::Locked { .. }
+            ) {
                 tx.execute(
                     "UPDATE selections SET state = 'empty', candidate_id = NULL, updated_by = ?1, updated_at = ?2
                      WHERE slot_id = ?3",
@@ -220,8 +347,10 @@ impl AtelierStore {
         let (promoted_waiting_jobs, demoted_queued_jobs) =
             reconcile_waiting_and_queued_in_tx(&tx, now)?;
 
-        if rejected_count > 0
+        if unlocked_count > 0
+            || rejected_count > 0
             || staged_count > 0
+            || locked_count > 0
             || cropped_count > 0
             || promoted_waiting_jobs > 0
             || demoted_queued_jobs > 0
@@ -231,7 +360,13 @@ impl AtelierStore {
         }
 
         let mut selections = BTreeMap::new();
-        for slot_id in resolved_picks.keys().chain(input.crops.keys()) {
+        for slot_id in input
+            .unlocks
+            .iter()
+            .chain(resolved_picks.keys())
+            .chain(resolved_locks.keys())
+            .chain(input.crops.keys())
+        {
             if !selections.contains_key(slot_id) {
                 selections.insert(slot_id.clone(), get_selection_in_tx(&tx, slot_id)?);
             }
@@ -239,8 +374,10 @@ impl AtelierStore {
 
         tx.commit()?;
         Ok(ReviewDecisionTxOutput {
+            unlocked_count,
             rejected_count,
             staged_count,
+            locked_count,
             cropped_count,
             promoted_waiting_jobs,
             selections,
@@ -258,36 +395,28 @@ impl AtelierStore {
 
     pub fn insert_candidates_and_stage_batch(
         &mut self,
-        items: &[(CandidateRecord, bool)],
+        items: &[(CandidateRecord, bool, bool)],
     ) -> Result<(Vec<(String, SelectionState)>, usize)> {
         let now = now_epoch_ms();
         let tx = self.write_tx()?;
 
-        for (cand, auto_stage) in items {
-            if *auto_stage {
-                let current = get_selection_in_tx(&tx, &cand.slot_id)?;
-                if !current.state.can_agent_update() {
-                    return Err(UibeniError::SlotLocked(cand.slot_id.clone()));
-                }
-            }
-        }
-
         let mut results = Vec::with_capacity(items.len());
-        let mut any_staged = false;
-        for (cand, auto_stage) in items {
+        let mut any_selected = false;
+        for (cand, auto_stage, auto_lock) in items {
             insert_candidate_in_tx(&tx, cand)?;
-            if *auto_stage {
+            if *auto_lock || *auto_stage {
+                let target_state = if *auto_lock { "locked" } else { "staged" };
                 tx.execute(
                     "INSERT INTO selections (slot_id, state, candidate_id, crop_json, updated_by, updated_at)
-                     VALUES (?1, 'staged', ?2, NULL, 'agent', ?3)
+                     VALUES (?1, ?2, ?3, NULL, 'agent', ?4)
                      ON CONFLICT(slot_id) DO UPDATE SET
-                       state = 'staged',
+                       state = excluded.state,
                        candidate_id = excluded.candidate_id,
                        updated_by = 'agent',
                        updated_at = excluded.updated_at",
-                    params![cand.slot_id, cand.id, now],
+                    params![cand.slot_id, target_state, cand.id, now],
                 )?;
-                any_staged = true;
+                any_selected = true;
             }
             let active_cands = list_active_candidates_in_tx(&tx, &cand.slot_id)?;
             let badge_num = active_cands
@@ -299,7 +428,7 @@ impl AtelierStore {
             results.push((format!("#{badge_num}"), sel.state));
         }
 
-        let promoted = if any_staged {
+        let promoted = if any_selected {
             reconcile_waiting_and_queued_in_tx(&tx, now)?.0
         } else {
             0
@@ -555,10 +684,6 @@ impl AtelierStore {
     ) -> Result<(SelectionRecord, usize)> {
         let now = now_epoch_ms();
         let tx = self.write_tx()?;
-        let current = get_selection_in_tx(&tx, slot_id)?;
-        if !current.state.can_agent_update() {
-            return Err(UibeniError::SlotLocked(slot_id.to_string()));
-        }
         let cand = get_candidate_in_tx(&tx, candidate_id)?.ok_or_else(|| {
             UibeniError::NotFound(format!("candidate '{candidate_id}' not found"))
         })?;
@@ -596,7 +721,17 @@ impl AtelierStore {
         slot_id: &str,
         candidate_id: &str,
     ) -> Result<(SelectionRecord, usize)> {
+        self.lock_pick_with_actor(slot_id, candidate_id, false)
+    }
+
+    pub fn lock_pick_with_actor(
+        &mut self,
+        slot_id: &str,
+        candidate_id: &str,
+        by_agent: bool,
+    ) -> Result<(SelectionRecord, usize)> {
         let now = now_epoch_ms();
+        let actor = if by_agent { "agent" } else { "user" };
         let tx = self.write_tx()?;
         let cand = get_candidate_in_tx(&tx, candidate_id)?.ok_or_else(|| {
             UibeniError::NotFound(format!("candidate '{candidate_id}' not found"))
@@ -614,13 +749,13 @@ impl AtelierStore {
         }
         tx.execute(
             "INSERT INTO selections (slot_id, state, candidate_id, crop_json, updated_by, updated_at)
-             VALUES (?1, 'locked', ?2, NULL, 'user', ?3)
+             VALUES (?1, 'locked', ?2, NULL, ?3, ?4)
              ON CONFLICT(slot_id) DO UPDATE SET
                state = 'locked',
                candidate_id = excluded.candidate_id,
-               updated_by = 'user',
+               updated_by = excluded.updated_by,
                updated_at = excluded.updated_at",
-            params![slot_id, candidate_id, now],
+            params![slot_id, candidate_id, actor, now],
         )?;
         let (promoted, _) = reconcile_waiting_and_queued_in_tx(&tx, now)?;
         bump_studio_rev_in_tx(&tx)?;
@@ -630,7 +765,15 @@ impl AtelierStore {
     }
 
     pub fn lock_all_staged(&mut self) -> Result<(Vec<SelectionRecord>, usize)> {
+        self.lock_all_staged_with_actor(false)
+    }
+
+    pub fn lock_all_staged_with_actor(
+        &mut self,
+        by_agent: bool,
+    ) -> Result<(Vec<SelectionRecord>, usize)> {
         let now = now_epoch_ms();
+        let actor = if by_agent { "agent" } else { "user" };
         let tx = self.write_tx()?;
         let staged_ids: Vec<String> = {
             let mut stmt = tx.prepare(
@@ -650,9 +793,9 @@ impl AtelierStore {
 
         tx.execute(
             "UPDATE selections
-             SET state = 'locked', updated_by = 'user', updated_at = ?1
+             SET state = 'locked', updated_by = ?1, updated_at = ?2
              WHERE state = 'staged' AND candidate_id IS NOT NULL",
-            params![now],
+            params![actor, now],
         )?;
         let (promoted, _) = reconcile_waiting_and_queued_in_tx(&tx, now)?;
         bump_studio_rev_in_tx(&tx)?;
@@ -666,15 +809,24 @@ impl AtelierStore {
     }
 
     pub fn unlock_slot(&mut self, slot_id: &str) -> Result<SelectionRecord> {
+        self.unlock_slot_with_actor(slot_id, false)
+    }
+
+    pub fn unlock_slot_with_actor(
+        &mut self,
+        slot_id: &str,
+        by_agent: bool,
+    ) -> Result<SelectionRecord> {
         let now = now_epoch_ms();
+        let actor = if by_agent { "agent" } else { "user" };
         let tx = self.write_tx()?;
         let current = get_selection_in_tx(&tx, slot_id)?;
         match current.state {
             SelectionState::Locked { candidate_id } => {
                 tx.execute(
-                    "UPDATE selections SET state = 'staged', candidate_id = ?1, updated_by = 'user', updated_at = ?2
-                     WHERE slot_id = ?3",
-                    params![candidate_id, now, slot_id],
+                    "UPDATE selections SET state = 'staged', candidate_id = ?1, updated_by = ?2, updated_at = ?3
+                     WHERE slot_id = ?4",
+                    params![candidate_id, actor, now, slot_id],
                 )?;
                 bump_studio_rev_in_tx(&tx)?;
             }
@@ -685,14 +837,50 @@ impl AtelierStore {
         Ok(updated)
     }
 
+    pub fn unlock_all_locked(&mut self, by_agent: bool) -> Result<Vec<SelectionRecord>> {
+        let now = now_epoch_ms();
+        let actor = if by_agent { "agent" } else { "user" };
+        let tx = self.write_tx()?;
+        let locked_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT slot_id FROM selections WHERE state = 'locked' AND candidate_id IS NOT NULL ORDER BY slot_id ASC",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row?);
+            }
+            ids
+        };
+        if locked_ids.is_empty() {
+            tx.commit()?;
+            return Ok(Vec::new());
+        }
+
+        tx.execute(
+            "UPDATE selections
+             SET state = 'staged', updated_by = ?1, updated_at = ?2
+             WHERE state = 'locked' AND candidate_id IS NOT NULL",
+            params![actor, now],
+        )?;
+        bump_studio_rev_in_tx(&tx)?;
+
+        let mut updated = Vec::with_capacity(locked_ids.len());
+        for slot_id in locked_ids {
+            updated.push(get_selection_in_tx(&tx, &slot_id)?);
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
     pub fn clear_staged_for_reroll(&mut self, slot_id: &str) -> Result<()> {
         let now = now_epoch_ms();
         let tx = self.write_tx()?;
         let current = get_selection_in_tx(&tx, slot_id)?;
-        if !current.state.can_agent_update() {
-            return Err(UibeniError::SlotLocked(slot_id.to_string()));
-        }
-        if matches!(current.state, SelectionState::Staged { .. }) {
+        if matches!(
+            current.state,
+            SelectionState::Staged { .. } | SelectionState::Locked { .. }
+        ) {
             tx.execute(
                 "UPDATE selections SET state = 'empty', candidate_id = NULL, updated_by = 'agent', updated_at = ?1
                  WHERE slot_id = ?2",
@@ -714,9 +902,6 @@ impl AtelierStore {
         let now = now_epoch_ms();
         let tx = self.write_tx()?;
         let current = get_selection_in_tx(&tx, slot_id)?;
-        if by_agent && !current.state.can_agent_update() {
-            return Err(UibeniError::SlotLocked(slot_id.to_string()));
-        }
         let locked_id = match &current.state {
             SelectionState::Locked { candidate_id } => Some(candidate_id.as_str()),
             _ => None,
@@ -771,16 +956,10 @@ impl AtelierStore {
         &mut self,
         slot_id: &str,
         candidate_ids: &[String],
-        by_agent: bool,
+        _by_agent: bool,
     ) -> Result<usize> {
         let rt_dir = self.runtime_dir();
         let tx = self.write_tx()?;
-        if by_agent {
-            let current = get_selection_in_tx(&tx, slot_id)?;
-            if !current.state.can_agent_update() {
-                return Err(UibeniError::SlotLocked(slot_id.to_string()));
-            }
-        }
 
         for cid in candidate_ids {
             let cand = get_candidate_in_tx(&tx, cid)?
@@ -843,9 +1022,6 @@ impl AtelierStore {
         let mut currents = Vec::with_capacity(slot_ids.len());
         for slot_id in slot_ids {
             let current = get_selection_in_tx(&tx, slot_id)?;
-            if by_agent && !current.state.can_agent_update() {
-                return Err(UibeniError::SlotLocked(slot_id.clone()));
-            }
             currents.push((slot_id.as_str(), current));
         }
 

@@ -125,10 +125,13 @@ enum Command {
         #[arg(long)]
         args_file: Option<PathBuf>,
     },
-    /// 잠긴(locked) 에셋과 우이모리 외형 프로필(illustration-profiles.json; cast.yaml·work.yaml 제외)을 대상 폴더로 배포합니다.
+    /// 잠긴(locked) 에셋과 우이모리 외형 프로필(illustration-profiles.json; cast.yaml·work.yaml·visuals.yaml 제외)을 대상 폴더로 배포합니다.
     Export {
         /// 에셋 공방 폴더 경로
         dir: PathBuf,
+        /// 배포 대상 폴더 경로 오버라이드 (uibeni.yaml target 미설정 시에도 사용 가능)
+        #[arg(long)]
+        target: Option<String>,
         /// 가승인(staged) 슬롯도 함께 배포
         #[arg(long)]
         include_staged: bool,
@@ -178,8 +181,11 @@ enum Command {
     Unlock {
         /// 에셋 공방 폴더 경로
         dir: PathBuf,
+        /// 잠긴(locked) 모든 슬롯을 일괄 해제
+        #[arg(long)]
+        all_locked: bool,
         /// 잠금 해제할 슬롯 ID
-        slot_id: String,
+        slot_id: Option<String>,
     },
     /// 외부 편집 이미지를 공방 후보로 편입합니다(비율 맞춤·선택적 부분 합성 지원).
     Ingest {
@@ -189,7 +195,7 @@ enum Command {
         slot_id: String,
         /// 편입할 외부 이미지 경로
         image_path: PathBuf,
-        /// 원본 부모 후보 ID 또는 #배지 (다중 재편입 열화 방지용)
+        /// 원본 부모 후보 ID 또는 #배지 (계보 추적용)
         #[arg(long)]
         parent: Option<String>,
         /// 캔버스·부분 합성 기준 앵커 슬롯 ID 오버라이드
@@ -213,9 +219,15 @@ enum Command {
         /// 편입 직후 가승인(staged) 적용
         #[arg(long)]
         stage: bool,
-        /// 이미 편집된 후보(hop>=1)의 재편입 허용
+        /// 편입 직후 최종 잠금(locked) 적용
+        #[arg(long)]
+        lock: bool,
+        /// 이미 편집된 후보(hop>=1)의 재편입 허용 (기본 활성화, 하위 호환용 플래그)
         #[arg(long)]
         allow_multi_hop: bool,
+        /// 이미 편집된 후보(hop>=1)의 다단계 재편입 차단
+        #[arg(long)]
+        no_multi_hop: bool,
     },
     /// 폐기된 후보 이미지, 고아 썸네일, 임시 컨택트 시트를 정리합니다.
     Gc {
@@ -433,36 +445,15 @@ fn run(cli: Cli) -> Result<(), String> {
                 return Ok(());
             }
 
-            let mut summary = handle_plan(&PlanRequest {
+            let summary = handle_plan(&PlanRequest {
                 workspace_dir: dir.to_string_lossy().to_string(),
                 profile,
+                slot_ids: (!slot_ids.is_empty()).then_some(slot_ids),
                 slot_filter: filter,
                 preflight,
                 refresh_cache: preflight,
             })
             .map_err(|e| e.to_string())?;
-            if !slot_ids.is_empty() {
-                let wanted: std::collections::BTreeSet<&str> =
-                    slot_ids.iter().map(String::as_str).collect();
-                summary.slots.retain(|s| wanted.contains(s.id.as_str()));
-                summary
-                    .lint_warnings
-                    .retain(|w| wanted.contains(w.slot_id.as_str()));
-                summary.total_slots = summary.slots.len();
-                summary.anchor_slots = summary.slots.iter().filter(|s| s.is_anchor).count();
-                summary.max_depth = summary.slots.iter().map(|s| s.depth).max().unwrap_or(0);
-                summary.incomplete_slots = summary
-                    .slots
-                    .iter()
-                    .filter(|s| matches!(s.selection, uibeni_core::manifest::SelectionState::Empty))
-                    .count();
-                summary.estimated_anlas_total = summary
-                    .slots
-                    .iter()
-                    .filter(|s| matches!(s.selection, uibeni_core::manifest::SelectionState::Empty))
-                    .map(|s| s.estimated_anlas)
-                    .sum();
-            }
             if json {
                 let text = serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?;
                 println!("{text}");
@@ -689,6 +680,7 @@ fn run(cli: Cli) -> Result<(), String> {
         }
         Command::Export {
             dir,
+            target,
             include_staged,
             dry_run,
             force,
@@ -699,6 +691,7 @@ fn run(cli: Cli) -> Result<(), String> {
             let report = export_workspace(
                 &dir,
                 &ExportOptions {
+                    target_dir: target,
                     include_staged,
                     dry_run,
                     slot_ids: (!slot_ids.is_empty()).then_some(slot_ids),
@@ -790,10 +783,25 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             let slot_id =
                 slot_id.ok_or_else(|| "missing <SLOT_ID> (or pass --all-staged)".to_string())?;
-            let candidate_id = candidate_id
-                .ok_or_else(|| "missing <CANDIDATE_ID> (or pass --all-staged)".to_string())?;
-            let resolved_cid = resolve_candidate_id_or_badge(&store, &slot_id, &candidate_id)
-                .map_err(|e| e.to_string())?;
+            let resolved_cid = if let Some(raw_cid) = candidate_id {
+                resolve_candidate_id_or_badge(&store, &slot_id, &raw_cid)
+                    .map_err(|e| e.to_string())?
+            } else if let Some(cid) = store
+                .get_selection(&slot_id)
+                .map_err(|e| e.to_string())?
+                .state
+                .candidate_id()
+                .map(str::to_owned)
+            {
+                cid
+            } else {
+                store
+                    .list_candidates(&slot_id, false)
+                    .map_err(|e| e.to_string())?
+                    .last()
+                    .map(|c| c.id.clone())
+                    .ok_or_else(|| format!("slot '{slot_id}' has no active candidate to lock"))?
+            };
             let (mut selection, promoted) = store
                 .lock_pick(&slot_id, &resolved_cid)
                 .map_err(|e| e.to_string())?;
@@ -819,8 +827,26 @@ fn run(cli: Cli) -> Result<(), String> {
             );
             Ok(())
         }
-        Command::Unlock { dir, slot_id } => {
+        Command::Unlock {
+            dir,
+            all_locked,
+            slot_id,
+        } => {
             let mut store = AtelierStore::open(&dir).map_err(|e| e.to_string())?;
+            if all_locked {
+                let selections = store.unlock_all_locked(false).map_err(|e| e.to_string())?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "unlocked_count": selections.len(),
+                        "selections": selections,
+                    }))
+                    .unwrap_or_default()
+                );
+                return Ok(());
+            }
+            let slot_id =
+                slot_id.ok_or_else(|| "missing <SLOT_ID> (or pass --all-locked)".to_string())?;
             let selection = store.unlock_slot(&slot_id).map_err(|e| e.to_string())?;
             println!(
                 "{}",
@@ -841,7 +867,9 @@ fn run(cli: Cli) -> Result<(), String> {
             feather,
             feather_ratio,
             stage,
+            lock,
             allow_multi_hop,
+            no_multi_hop,
         } => {
             let feather_region = feather.as_deref().map(parse_crop_arg).transpose()?;
             let item = IngestItem {
@@ -854,8 +882,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 match_anchor_canvas: Some(!no_match_canvas),
                 feather_region,
                 feather_ratio,
-                auto_stage: Some(stage),
-                allow_multi_hop: Some(allow_multi_hop),
+                auto_stage: Some(stage || lock),
+                auto_lock: Some(lock),
+                allow_multi_hop: Some(allow_multi_hop || !no_multi_hop),
             };
             let (mut report, should_start) =
                 ingest_candidates(&dir, &[item]).map_err(|e| e.to_string())?;

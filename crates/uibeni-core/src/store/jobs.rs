@@ -68,6 +68,13 @@ pub(super) fn enqueue_batch_in_tx(
             .as_ref()
             .map(serde_json::to_string)
             .transpose()?;
+        let auto_mode = if job.auto_lock {
+            2i64
+        } else if job.auto_stage {
+            1i64
+        } else {
+            0i64
+        };
         tx.execute(
             "INSERT INTO jobs (
                 id, batch_id, slot_id, profile_path, backend, sample_index, seed,
@@ -91,7 +98,7 @@ pub(super) fn enqueue_batch_in_tx(
                 stage,
                 job.parent_candidate_id,
                 override_json,
-                if job.auto_stage { 1i64 } else { 0i64 },
+                auto_mode,
                 job.input_hash,
             ],
         )?;
@@ -111,7 +118,8 @@ pub(super) fn enqueue_batch_in_tx(
             stage,
             parent_candidate_id: job.parent_candidate_id.clone(),
             params_override,
-            auto_stage: job.auto_stage,
+            auto_stage: job.auto_stage || job.auto_lock,
+            auto_lock: job.auto_lock,
             remote_job_id: None,
             candidate_id: None,
             error_code: None,
@@ -221,28 +229,33 @@ impl AtelierStore {
         let tx = self.write_tx()?;
         let mut mutated = false;
 
+        let actor = if by_agent { "agent" } else { "user" };
         for slot_id in clear_slots {
             let current = get_selection_in_tx(&tx, slot_id)?;
-            if by_agent && !current.state.can_agent_update() {
-                return Err(UibeniError::SlotLocked(slot_id.clone()));
-            }
-            if matches!(current.state, SelectionState::Staged { .. }) {
+            if matches!(
+                current.state,
+                SelectionState::Staged { .. } | SelectionState::Locked { .. }
+            ) {
                 tx.execute(
                     "UPDATE selections SET state = 'empty', candidate_id = NULL, updated_by = ?1, updated_at = ?2
                      WHERE slot_id = ?3",
-                    params![if by_agent { "agent" } else { "user" }, now, slot_id],
+                    params![actor, now, slot_id],
                 )?;
                 mutated = true;
             }
         }
 
-        if by_agent {
-            for job in jobs {
-                if !get_selection_in_tx(&tx, &job.slot_id)?
-                    .state
-                    .can_agent_update()
-                {
-                    return Err(UibeniError::SlotLocked(job.slot_id.clone()));
+        let mut downgraded_locked: BTreeSet<&str> = BTreeSet::new();
+        for job in jobs {
+            if downgraded_locked.insert(job.slot_id.as_str()) {
+                let current = get_selection_in_tx(&tx, &job.slot_id)?;
+                if matches!(current.state, SelectionState::Locked { .. }) {
+                    tx.execute(
+                        "UPDATE selections SET state = 'staged', updated_by = ?1, updated_at = ?2
+                         WHERE slot_id = ?3",
+                        params![actor, now, job.slot_id],
+                    )?;
+                    mutated = true;
                 }
             }
         }
@@ -548,15 +561,16 @@ impl AtelierStore {
         };
         let now = now_epoch_ms();
         let tx = self.write_tx()?;
-        let job_meta: Option<(String, bool, String)> = tx
+        let job_meta: Option<(String, i64, i64, String)> = tx
             .query_row(
-                "SELECT slot_id, auto_stage, status FROM jobs WHERE id = ?1",
+                "SELECT slot_id, auto_stage, sample_index, status FROM jobs WHERE id = ?1",
                 params![job_id],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
-                        row.get::<_, i64>(1)? != 0,
-                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(3)?,
                     ))
                 },
             )
@@ -579,19 +593,22 @@ impl AtelierStore {
                 "job '{job_id}' changed state before completion (cancelled or lease fenced)"
             )));
         }
-        if let Some((slot_id, auto_stage, prev_status)) = job_meta {
-            if auto_stage && prev_status != "cancelling" && candidates.len() == 1 {
+        if let Some((slot_id, auto_mode, sample_index, prev_status)) = job_meta {
+            if auto_mode > 0 && prev_status != "cancelling" {
                 let current = get_selection_in_tx(&tx, &slot_id)?;
-                if current.state.can_agent_update() {
+                let should_select =
+                    sample_index <= 1 || matches!(current.state, SelectionState::Empty);
+                if current.state.can_agent_update() && should_select {
+                    let target_state = if auto_mode >= 2 { "locked" } else { "staged" };
                     tx.execute(
                         "INSERT INTO selections (slot_id, state, candidate_id, crop_json, updated_by, updated_at)
-                         VALUES (?1, 'staged', ?2, NULL, 'agent', ?3)
+                         VALUES (?1, ?2, ?3, NULL, 'agent', ?4)
                          ON CONFLICT(slot_id) DO UPDATE SET
-                           state = 'staged',
+                           state = excluded.state,
                            candidate_id = excluded.candidate_id,
                            updated_by = 'agent',
                            updated_at = excluded.updated_at",
-                        params![slot_id, first.id, now],
+                        params![slot_id, target_state, first.id, now],
                     )?;
                     let _ = reconcile_waiting_and_queued_in_tx(&tx, now)?;
                 }

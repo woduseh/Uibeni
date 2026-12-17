@@ -4,8 +4,9 @@ use crate::{
     from_yaml_str,
     imgops::{fit_dimensions, resize_rgb_fast, resize_rgba_fast, ResizeQuality},
     manifest::{
-        load_manifest, sanitize_workspace_rel_path, AxisItem, ExportFormat, OutfitManifestSpec,
-        SlotRole, StudioManifest, MAX_ILLUSTRATION_PROFILES,
+        is_valid_uimori_ref_image_id, load_manifest, sanitize_workspace_rel_path, AxisItem,
+        ExportFormat, ExportTarget, OutfitManifestSpec, SlotRole, StudioManifest,
+        MAX_ILLUSTRATION_PROFILES, MAX_LEGACY_CHARACTER_OUTFITS, MAX_NATIVE_CHARACTER_OUTFITS,
     },
     paths::path_to_clean_string,
     planner::{resolve_slot_plan, ResolvedSlot},
@@ -32,6 +33,8 @@ fn default_true() -> bool {
 #[serde(deny_unknown_fields)]
 pub struct ExportOptions {
     #[serde(default)]
+    pub target_dir: Option<String>,
+    #[serde(default)]
     pub include_staged: bool,
     #[serde(default)]
     pub dry_run: bool,
@@ -48,6 +51,7 @@ pub struct ExportOptions {
 impl Default for ExportOptions {
     fn default() -> Self {
         Self {
+            target_dir: None,
             include_staged: false,
             dry_run: false,
             slot_ids: None,
@@ -104,6 +108,10 @@ pub struct ExportedAssetItem {
     pub height: u32,
     pub bytes: usize,
     #[serde(default)]
+    pub has_alpha: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sha256: Option<String>,
+    #[serde(default)]
     pub status: String,
 }
 
@@ -115,6 +123,10 @@ pub struct CatalogInlineAsset {
     pub asset_stem: String,
     pub output_rel_path: String,
     pub img_tag: String,
+    #[serde(default)]
+    pub uimori_cue: String,
+    #[serde(default)]
+    pub has_alpha: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when_to_use: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -138,7 +150,7 @@ pub struct UimoriOutfitParts {
     pub feet: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export_to = "generated/types.ts"))]
@@ -148,9 +160,13 @@ pub struct UimoriOutfitSlot {
     pub prompt: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parts: Option<UimoriOutfitParts>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_image_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_crop: Option<CropRect>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export_to = "generated/types.ts"))]
@@ -162,10 +178,54 @@ pub struct UimoriAppearanceProfile {
     pub appearance: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_image_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_crop: Option<CropRect>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub outfits: Vec<UimoriOutfitSlot>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_outfit_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
+pub struct UimoriEntityOutfitProjection {
+    pub id: String,
+    pub name: String,
+    pub prompt_md: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_image_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_crop: Option<CropRect>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
+pub struct UimoriEntityIllustrationProjection {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gender: Option<String>,
+    pub appearance_md: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_image_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub outfits: Vec<UimoriEntityOutfitProjection>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_outfit_id: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
+pub struct UimoriEntityProjectionEntry {
+    pub entity_id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reference_crop: Option<CropRect>,
+    pub illustration: UimoriEntityIllustrationProjection,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,6 +240,8 @@ pub struct SlotCatalog {
     pub axes_summary: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub illustration_profiles: Vec<UimoriAppearanceProfile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub uimori_entity_projections: Vec<UimoriEntityProjectionEntry>,
     #[serde(default)]
     pub uifumi_lorebook_block: String,
 }
@@ -288,7 +350,10 @@ pub(crate) fn external_profile_owner(dir: &Path) -> Result<Option<ExternalProfil
     if dir.join("cast.yaml").try_exists()? {
         return Ok(Some(ExternalProfileOwner::CastYaml));
     }
-    if dir.join("work.yaml").try_exists()? {
+    if dir.join("work.yaml").try_exists()?
+        || dir.join("visuals.yaml").try_exists()?
+        || dir.join(".uimori-native-link.json").try_exists()?
+    {
         return Ok(Some(ExternalProfileOwner::NativeWork));
     }
     Ok(None)
@@ -305,9 +370,33 @@ struct Changes {
 
 pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result<ExportReport> {
     let manifest = load_manifest(workspace_dir)?;
-    let target = manifest.target.as_ref().ok_or_else(|| {
-        UibeniError::Export("uibeni.yaml has no 'target' section configured".to_string())
-    })?;
+    let override_dir = options
+        .target_dir
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let resolved_target = match (&manifest.target, override_dir) {
+        (Some(base), Some(ov)) => {
+            let mut cloned = base.clone();
+            cloned.uifumi_bot_dir = ov.to_string();
+            cloned
+        }
+        (Some(base), None) => base.clone(),
+        (None, Some(ov)) => ExportTarget {
+            uifumi_bot_dir: ov.to_string(),
+            assets_subdir: "assets/other/image".to_string(),
+            icon_path: None,
+            format: ExportFormat::default(),
+            max_dimension: None,
+        },
+        (None, None) => {
+            return Err(UibeniError::Export(
+                "uibeni.yaml has no 'target' section configured (and no 'target_dir' override provided)"
+                    .to_string(),
+            ));
+        }
+    };
+    let target = &resolved_target;
     let target_bot_dir = resolve_target_dir(workspace_dir, &target.uifumi_bot_dir);
     let key = normalize_target_ledger_key(&target_bot_dir);
     let plan = resolve_slot_plan(&manifest)?;
@@ -378,6 +467,7 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
     }
     let (orphaned_outputs, pruned_orphans) = changes.plan_orphans(&dest, &pending.outputs)?;
     let illustration_profiles = compile_uimori_appearance_profiles(&manifest);
+    let uimori_entity_projections = compile_uimori_entity_projections(&manifest);
     let profile_owner = store
         .as_ref()
         .map(|s| s.export_profile_sha256(&key))
@@ -437,6 +527,7 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
             missing_slots: pending.missing_slots,
             axes_summary,
             illustration_profiles,
+            uimori_entity_projections,
             uifumi_lorebook_block,
         },
     })
@@ -678,17 +769,21 @@ fn axis_item_to_uimori_outfit(item: &AxisItem) -> UimoriOutfitSlot {
     );
     let label = non_empty_trimmed(f.get("label").map(String::as_str), 100)
         .unwrap_or_else(|| item.id.chars().take(100).collect());
-    let prompt = non_empty_trimmed(f.get("prompt").map(String::as_str), 1000)
-        .or_else(|| (!summary.is_empty()).then(|| summary.chars().take(1000).collect()))
-        .or_else(|| non_empty_trimmed(f.get("full").map(String::as_str), 1000))
-        .or_else(|| non_empty_trimmed(f.get("tags").map(String::as_str), 1000))
-        .or_else(|| non_empty_trimmed(f.get("char").map(String::as_str), 1000))
+    let prompt = non_empty_trimmed(f.get("prompt").map(String::as_str), 2000)
+        .or_else(|| (!summary.is_empty()).then(|| summary.chars().take(2000).collect()))
+        .or_else(|| non_empty_trimmed(f.get("full").map(String::as_str), 2000))
+        .or_else(|| non_empty_trimmed(f.get("tags").map(String::as_str), 2000))
+        .or_else(|| non_empty_trimmed(f.get("char").map(String::as_str), 2000))
         .unwrap_or_else(|| item.id.clone());
+    let reference_image_id = non_empty_trimmed(f.get("reference_image_id").map(String::as_str), 64)
+        .filter(|id| is_valid_uimori_ref_image_id(id));
     UimoriOutfitSlot {
         id: item.id.chars().take(100).collect(),
         label,
         prompt,
         parts,
+        reference_image_id,
+        reference_crop: None,
     }
 }
 
@@ -703,14 +798,80 @@ fn manifest_spec_to_uimori_outfit(spec: &OutfitManifestSpec) -> UimoriOutfitSlot
     );
     let label = non_empty_trimmed(spec.label.as_deref(), 100)
         .unwrap_or_else(|| spec.id.chars().take(100).collect());
-    let prompt = non_empty_trimmed(spec.prompt.as_deref(), 1000)
-        .or_else(|| (!summary.is_empty()).then(|| summary.chars().take(1000).collect()))
+    let prompt = non_empty_trimmed(spec.prompt.as_deref(), 2000)
+        .or_else(|| (!summary.is_empty()).then(|| summary.chars().take(2000).collect()))
         .unwrap_or_else(|| spec.id.clone());
+    let reference_image_id = non_empty_trimmed(spec.reference_image_id.as_deref(), 64)
+        .filter(|id| is_valid_uimori_ref_image_id(id));
+    let reference_crop = reference_image_id
+        .is_some()
+        .then(|| spec.reference_crop.clone())
+        .flatten();
     UimoriOutfitSlot {
         id: spec.id.chars().take(100).collect(),
         label,
         prompt,
         parts,
+        reference_image_id,
+        reference_crop,
+    }
+}
+
+fn axis_item_to_entity_outfit(item: &AxisItem) -> UimoriEntityOutfitProjection {
+    let f = &item.fields;
+    let (_, summary) = build_uimori_parts(
+        f.get("head").map(String::as_str),
+        f.get("outer").map(String::as_str),
+        f.get("top").map(String::as_str),
+        f.get("bottom").map(String::as_str),
+        f.get("legs").map(String::as_str),
+        f.get("feet").map(String::as_str),
+    );
+    let name = non_empty_trimmed(f.get("label").map(String::as_str), 200)
+        .unwrap_or_else(|| item.id.chars().take(200).collect());
+    let prompt_md = non_empty_trimmed(f.get("prompt").map(String::as_str), 8000)
+        .or_else(|| (!summary.is_empty()).then(|| summary.chars().take(8000).collect()))
+        .or_else(|| non_empty_trimmed(f.get("full").map(String::as_str), 8000))
+        .or_else(|| non_empty_trimmed(f.get("tags").map(String::as_str), 8000))
+        .or_else(|| non_empty_trimmed(f.get("char").map(String::as_str), 8000))
+        .unwrap_or_else(|| item.id.clone());
+    let reference_image_id = non_empty_trimmed(f.get("reference_image_id").map(String::as_str), 64)
+        .filter(|id| is_valid_uimori_ref_image_id(id));
+    UimoriEntityOutfitProjection {
+        id: item.id.chars().take(64).collect(),
+        name,
+        prompt_md,
+        reference_image_id,
+        reference_crop: None,
+    }
+}
+
+fn manifest_spec_to_entity_outfit(spec: &OutfitManifestSpec) -> UimoriEntityOutfitProjection {
+    let (_, summary) = build_uimori_parts(
+        spec.head.as_deref(),
+        spec.outer.as_deref(),
+        spec.top.as_deref(),
+        spec.bottom.as_deref(),
+        spec.legs.as_deref(),
+        spec.feet.as_deref(),
+    );
+    let name = non_empty_trimmed(spec.label.as_deref(), 200)
+        .unwrap_or_else(|| spec.id.chars().take(200).collect());
+    let prompt_md = non_empty_trimmed(spec.prompt.as_deref(), 8000)
+        .or_else(|| (!summary.is_empty()).then(|| summary.chars().take(8000).collect()))
+        .unwrap_or_else(|| spec.id.clone());
+    let reference_image_id = non_empty_trimmed(spec.reference_image_id.as_deref(), 64)
+        .filter(|id| is_valid_uimori_ref_image_id(id));
+    let reference_crop = reference_image_id
+        .is_some()
+        .then(|| spec.reference_crop.clone())
+        .flatten();
+    UimoriEntityOutfitProjection {
+        id: spec.id.chars().take(64).collect(),
+        name,
+        prompt_md,
+        reference_image_id,
+        reference_crop,
     }
 }
 
@@ -724,7 +885,7 @@ pub fn compile_uimori_appearance_profiles(
             if let Some(ref axis_name) = ch.outfits_axis {
                 if let Some(items) = manifest.axes.get(axis_name) {
                     for item in items {
-                        if outfits.len() >= 16 {
+                        if outfits.len() >= MAX_LEGACY_CHARACTER_OUTFITS {
                             break;
                         }
                         outfits.push(axis_item_to_uimori_outfit(item));
@@ -735,18 +896,26 @@ pub fn compile_uimori_appearance_profiles(
                 let slot = manifest_spec_to_uimori_outfit(spec);
                 if let Some(existing) = outfits.iter_mut().find(|o| o.id == slot.id) {
                     *existing = slot;
-                } else if outfits.len() < 16 {
+                } else if outfits.len() < MAX_LEGACY_CHARACTER_OUTFITS {
                     outfits.push(slot);
                 }
             }
             let active_outfit_id = non_empty_trimmed(ch.active_outfit.as_deref(), 100)
+                .filter(|active| outfits.is_empty() || outfits.iter().any(|o| &o.id == active))
                 .or_else(|| outfits.first().map(|o| o.id.clone()));
+            let reference_image_id = non_empty_trimmed(ch.reference_image_id.as_deref(), 64)
+                .filter(|id| is_valid_uimori_ref_image_id(id));
+            let reference_crop = reference_image_id
+                .is_some()
+                .then(|| ch.reference_crop.clone())
+                .flatten();
             profiles.push(UimoriAppearanceProfile {
                 id: ch.id.chars().take(100).collect(),
                 name: ch.name.trim().chars().take(200).collect(),
                 gender: non_empty_trimmed(ch.gender.as_deref(), 16),
-                appearance: ch.appearance.trim().chars().take(2000).collect(),
-                reference_image_id: non_empty_trimmed(ch.reference_image_id.as_deref(), 64),
+                appearance: ch.appearance.trim().chars().take(4000).collect(),
+                reference_image_id,
+                reference_crop,
                 outfits,
                 active_outfit_id,
             });
@@ -761,14 +930,14 @@ pub fn compile_uimori_appearance_profiles(
             .map(|items| {
                 items
                     .iter()
-                    .take(16)
+                    .take(MAX_LEGACY_CHARACTER_OUTFITS)
                     .map(axis_item_to_uimori_outfit)
                     .collect()
             })
             .unwrap_or_default();
         for item in char_axis {
             let Some(appearance) =
-                non_empty_trimmed(item.fields.get("appearance").map(String::as_str), 2000)
+                non_empty_trimmed(item.fields.get("appearance").map(String::as_str), 4000)
             else {
                 continue;
             };
@@ -779,7 +948,8 @@ pub fn compile_uimori_appearance_profiles(
             let reference_image_id = non_empty_trimmed(
                 item.fields.get("reference_image_id").map(String::as_str),
                 64,
-            );
+            )
+            .filter(|id| is_valid_uimori_ref_image_id(id));
             let active_outfit_id = shared_outfits.first().map(|o| o.id.clone());
             profiles.push(UimoriAppearanceProfile {
                 id: item.id.chars().take(100).collect(),
@@ -787,6 +957,7 @@ pub fn compile_uimori_appearance_profiles(
                 gender,
                 appearance,
                 reference_image_id,
+                reference_crop: None,
                 outfits: shared_outfits.clone(),
                 active_outfit_id,
             });
@@ -794,6 +965,102 @@ pub fn compile_uimori_appearance_profiles(
     }
 
     profiles
+}
+
+pub fn compile_uimori_entity_projections(
+    manifest: &StudioManifest,
+) -> Vec<UimoriEntityProjectionEntry> {
+    let mut projections = Vec::new();
+    if !manifest.characters.is_empty() {
+        for ch in &manifest.characters {
+            let mut outfits: Vec<UimoriEntityOutfitProjection> = Vec::new();
+            if let Some(ref axis_name) = ch.outfits_axis {
+                if let Some(items) = manifest.axes.get(axis_name) {
+                    for item in items {
+                        if outfits.len() >= MAX_NATIVE_CHARACTER_OUTFITS {
+                            break;
+                        }
+                        outfits.push(axis_item_to_entity_outfit(item));
+                    }
+                }
+            }
+            for spec in &ch.outfits {
+                let slot = manifest_spec_to_entity_outfit(spec);
+                if let Some(existing) = outfits.iter_mut().find(|o| o.id == slot.id) {
+                    *existing = slot;
+                } else if outfits.len() < MAX_NATIVE_CHARACTER_OUTFITS {
+                    outfits.push(slot);
+                }
+            }
+            let active_outfit_id = non_empty_trimmed(ch.active_outfit.as_deref(), 64)
+                .filter(|active| outfits.iter().any(|o| &o.id == active))
+                .or_else(|| outfits.first().map(|o| o.id.clone()));
+            let reference_image_id = non_empty_trimmed(ch.reference_image_id.as_deref(), 64)
+                .filter(|id| is_valid_uimori_ref_image_id(id));
+            let reference_crop = reference_image_id
+                .is_some()
+                .then(|| ch.reference_crop.clone())
+                .flatten();
+            projections.push(UimoriEntityProjectionEntry {
+                entity_id: ch.id.chars().take(64).collect(),
+                name: ch.name.trim().chars().take(200).collect(),
+                reference_crop,
+                illustration: UimoriEntityIllustrationProjection {
+                    gender: non_empty_trimmed(ch.gender.as_deref(), 16),
+                    appearance_md: ch.appearance.trim().chars().take(16_000).collect(),
+                    reference_image_id,
+                    outfits,
+                    active_outfit_id,
+                },
+            });
+        }
+        return projections;
+    }
+
+    if let Some(char_axis) = manifest.axes.get("character") {
+        let shared_outfits: Vec<UimoriEntityOutfitProjection> = manifest
+            .axes
+            .get("outfit")
+            .map(|items| {
+                items
+                    .iter()
+                    .take(MAX_NATIVE_CHARACTER_OUTFITS)
+                    .map(axis_item_to_entity_outfit)
+                    .collect()
+            })
+            .unwrap_or_default();
+        for item in char_axis {
+            let Some(appearance_md) =
+                non_empty_trimmed(item.fields.get("appearance").map(String::as_str), 16_000)
+            else {
+                continue;
+            };
+            let name = non_empty_trimmed(item.fields.get("name").map(String::as_str), 200)
+                .unwrap_or_else(|| item.id.clone());
+            let gender = non_empty_trimmed(item.fields.get("gender").map(String::as_str), 16)
+                .filter(|g| matches!(g.as_str(), "girl" | "boy" | "other"));
+            let reference_image_id = non_empty_trimmed(
+                item.fields.get("reference_image_id").map(String::as_str),
+                64,
+            )
+            .filter(|id| is_valid_uimori_ref_image_id(id));
+            let active_outfit_id = shared_outfits.first().map(|o| o.id.clone());
+            projections.push(UimoriEntityProjectionEntry {
+                entity_id: item.id.chars().take(64).collect(),
+                name,
+                reference_crop: None,
+                illustration: UimoriEntityIllustrationProjection {
+                    gender,
+                    appearance_md,
+                    reference_image_id,
+                    outfits: shared_outfits.clone(),
+                    active_outfit_id,
+                },
+            });
+        }
+    }
+
+    projections
 }
 
 fn build_axes_summary(
@@ -971,7 +1238,7 @@ pub fn process_and_encode_image(
     }
 
     let (lossless, quality, label) = webp_encode_params(default_format);
-    let encoded = if has_alpha || lossless {
+    let encoded = if has_alpha {
         let encoder = webp::Encoder::from_rgba(rgba.as_raw(), out_w, out_h);
         encoder
             .encode_simple(lossless, quality)
@@ -980,11 +1247,25 @@ pub fn process_and_encode_image(
         let rgb = DynamicImage::ImageRgba8(rgba).to_rgb8();
         let encoder = webp::Encoder::from_rgb(rgb.as_raw(), out_w, out_h);
         encoder
-            .encode_simple(false, quality)
+            .encode_simple(lossless, quality)
             .map_err(|err| UibeniError::Codec(format!("WebP encode failed: {err:?}")))?
     };
 
     Ok((encoded.to_vec(), out_w, out_h, label))
+}
+
+pub(crate) fn encoded_image_has_alpha(bytes: &[u8]) -> bool {
+    if bytes.len() >= 26 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" && &bytes[12..16] == b"IHDR" {
+        return matches!(bytes[25], 4 | 6);
+    }
+    if bytes.len() >= 25 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
+        return match &bytes[12..16] {
+            b"VP8X" => (bytes[20] & 0x10) != 0,
+            b"VP8L" => bytes[20] == 0x2f && (bytes[24] & 0x10) != 0,
+            _ => false,
+        };
+    }
+    false
 }
 
 fn webp_encode_params(default_format: &ExportFormat) -> (bool, f32, String) {
@@ -1873,5 +2154,138 @@ rules:
         );
         assert!(!bot_a.join("assets/other/image/Slot_B.webp").exists());
         assert!(bot_b_unrelated.is_file());
+    }
+
+    #[test]
+    fn uimori_v062_projections_50_outfits_reference_crop_has_alpha_and_target_override() {
+        let dir = tempdir().unwrap();
+        let ws = dir.path().join("atelier");
+        let native_target = dir.path().join("native_visuals_only");
+        fs::create_dir_all(&ws).unwrap();
+        fs::create_dir_all(&native_target).unwrap();
+        fs::write(native_target.join("visuals.yaml"), "assets: {}\n").unwrap();
+
+        let long_appearance = "silver hair, ".repeat(350); // 4550 chars (> 4000 legacy cap, <= 16000 native cap)
+        let mut outfits_yaml = String::new();
+        for idx in 1..=20 {
+            outfits_yaml.push_str(&format!(
+                "      - id: outfit_{idx:02}\n        label: Outfit {idx:02}\n        prompt: \"outfit prompt {idx:02}\"\n        reference_image_id: Cutout_Sprite\n        reference_crop: [0.1, 0.05, 0.8, 0.75]\n"
+            ));
+        }
+        // Notice: no `target:` section in uibeni.yaml — exercises ExportOptions.target_dir override!
+        let manifest_yaml = format!(
+            "version: 1\nname: uimori-v062-test\ncharacters:\n  - id: heroine\n    name: Heroine\n    gender: girl\n    appearance: \"{long_appearance}\"\n    reference_image_id: Opaque_Portrait\n    reference_crop:\n      x: 0.05\n      y: 0.02\n      w: 0.9\n      h: 0.65\n    active_outfit: outfit_18\n    outfits:\n{outfits_yaml}slots:\n  - id: Opaque_Portrait\n    role: inline\n    output_path: assets/other/image/Opaque_Portrait.webp\n  - id: Cutout_Sprite\n    role: inline\n    output_path: assets/other/image/Cutout_Sprite.webp\n"
+        );
+        fs::write(ws.join("uibeni.yaml"), manifest_yaml).unwrap();
+
+        let mut store = AtelierStore::open(&ws).unwrap();
+        let opaque_png = png_with_secret_text_chunk(48, 64, 255, "opaque");
+        let alpha_png = png_with_secret_text_chunk(48, 64, 128, "cutout");
+        write_atomic(
+            &store
+                .runtime_dir()
+                .join("candidates/Opaque_Portrait/c_opaque.png"),
+            &opaque_png,
+        )
+        .unwrap();
+        write_atomic(
+            &store
+                .runtime_dir()
+                .join("candidates/Cutout_Sprite/c_alpha.png"),
+            &alpha_png,
+        )
+        .unwrap();
+        store
+            .insert_candidate_standalone(&make_cand(
+                "c_opaque",
+                "Opaque_Portrait",
+                "candidates/Opaque_Portrait/c_opaque.png",
+                &opaque_png,
+                48,
+                64,
+            ))
+            .unwrap();
+        store
+            .insert_candidate_standalone(&make_cand(
+                "c_alpha",
+                "Cutout_Sprite",
+                "candidates/Cutout_Sprite/c_alpha.png",
+                &alpha_png,
+                48,
+                64,
+            ))
+            .unwrap();
+        store.stage_pick("Opaque_Portrait", "c_opaque").unwrap();
+        store.stage_pick("Cutout_Sprite", "c_alpha").unwrap();
+        drop(store);
+
+        let opts = ExportOptions {
+            target_dir: Some(native_target.to_string_lossy().to_string()),
+            include_staged: true,
+            ..Default::default()
+        };
+        let first = export_workspace(&ws, &opts).unwrap();
+        assert_eq!(first.exported_count, 2);
+        // visuals.yaml marks a Uimori Native Work workspace -> no legacy illustration-profiles.json
+        assert!(first.illustration_profiles_path.is_none());
+        assert!(!native_target.join("illustration-profiles.json").exists());
+
+        // Check has_alpha and uimori_cue on both fresh encode and second incremental cache-hit run
+        let second = export_workspace(&ws, &opts).unwrap();
+        assert_eq!(second.unchanged_count, 2);
+        for report in [&first, &second] {
+            let opaque_item = report
+                .items
+                .iter()
+                .find(|i| i.slot_id == "Opaque_Portrait")
+                .unwrap();
+            let alpha_item = report
+                .items
+                .iter()
+                .find(|i| i.slot_id == "Cutout_Sprite")
+                .unwrap();
+            assert!(!opaque_item.has_alpha);
+            assert!(alpha_item.has_alpha);
+
+            let opaque_cat = report
+                .catalog
+                .inline_assets
+                .iter()
+                .find(|a| a.slot_id == "Opaque_Portrait")
+                .unwrap();
+            let alpha_cat = report
+                .catalog
+                .inline_assets
+                .iter()
+                .find(|a| a.slot_id == "Cutout_Sprite")
+                .unwrap();
+            assert_eq!(opaque_cat.uimori_cue, "{{img::Opaque_Portrait}}");
+            assert!(!opaque_cat.has_alpha);
+            assert_eq!(alpha_cat.uimori_cue, "{{img::Cutout_Sprite}}");
+            assert!(alpha_cat.has_alpha);
+        }
+
+        // Legacy CCv3 illustration_profiles caps at 16 outfits and 4000-char appearance
+        let legacy = &first.catalog.illustration_profiles[0];
+        assert_eq!(legacy.outfits.len(), 16);
+        assert_eq!(legacy.appearance.chars().count(), 4000);
+        assert!(legacy.reference_crop.is_some());
+        assert!(legacy.outfits[0].reference_crop.is_some());
+
+        // Uimori v0.62 entity projection retains all 20 outfits (up to 50) and full >4000-char appearanceMd
+        let proj = &first.catalog.uimori_entity_projections[0];
+        assert_eq!(proj.entity_id, "heroine");
+        assert!(proj.reference_crop.is_some());
+        assert_eq!(proj.illustration.outfits.len(), 20);
+        assert_eq!(
+            proj.illustration.active_outfit_id.as_deref(),
+            Some("outfit_18")
+        );
+        assert!(proj.illustration.appearance_md.chars().count() > 4000);
+        assert_eq!(
+            proj.illustration.outfits[17].reference_image_id.as_deref(),
+            Some("Cutout_Sprite")
+        );
+        assert!(proj.illustration.outfits[17].reference_crop.is_some());
     }
 }

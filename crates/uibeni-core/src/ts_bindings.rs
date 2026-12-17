@@ -1,7 +1,8 @@
 use crate::{
     export::{
         CatalogInlineAsset, ExportReport, ExportedAssetItem, SlotCatalog, UimoriAppearanceProfile,
-        UimoriOutfitParts, UimoriOutfitSlot,
+        UimoriEntityIllustrationProjection, UimoriEntityOutfitProjection,
+        UimoriEntityProjectionEntry, UimoriOutfitParts, UimoriOutfitSlot,
     },
     live_stream::LivePreviewEvent,
     manifest::{SelectionState, SlotRole},
@@ -37,6 +38,9 @@ fn render_generated_ts() -> String {
         UimoriOutfitParts::decl(&cfg),
         UimoriOutfitSlot::decl(&cfg),
         UimoriAppearanceProfile::decl(&cfg),
+        UimoriEntityOutfitProjection::decl(&cfg),
+        UimoriEntityIllustrationProjection::decl(&cfg),
+        UimoriEntityProjectionEntry::decl(&cfg),
         SlotCatalog::decl(&cfg),
         ExportReport::decl(&cfg),
         GcReport::decl(&cfg),

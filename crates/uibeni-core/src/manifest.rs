@@ -1,6 +1,7 @@
 use crate::{
     error::{Result, UibeniError},
     presets::{enrich_outfit_virtual_fields, expand_axis_spec_items},
+    store::{deserialize_optional_crop_rect, CropRect},
 };
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, fs, path::Path};
@@ -8,7 +9,7 @@ use std::{collections::BTreeMap, fs, path::Path};
 pub const MANIFEST_FILENAME: &str = "uibeni.yaml";
 pub const MANIFEST_VERSION: u32 = 1;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StudioManifest {
     #[serde(default = "default_version")]
@@ -39,6 +40,7 @@ fn default_version() -> u32 {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExportTarget {
+    #[serde(alias = "target_dir", alias = "work_dir", alias = "dir")]
     pub uifumi_bot_dir: String,
     #[serde(default = "default_assets_subdir")]
     pub assets_subdir: String,
@@ -228,7 +230,7 @@ pub struct SlotRule {
     pub vars: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct OutfitManifestSpec {
     pub id: String,
@@ -248,9 +250,17 @@ pub struct OutfitManifestSpec {
     pub legs: Option<String>,
     #[serde(default)]
     pub feet: Option<String>,
+    #[serde(default)]
+    pub reference_image_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_crop_rect",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reference_crop: Option<CropRect>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct CharacterManifestSpec {
     pub id: String,
@@ -260,6 +270,12 @@ pub struct CharacterManifestSpec {
     pub appearance: String,
     #[serde(default)]
     pub reference_image_id: Option<String>,
+    #[serde(
+        default,
+        deserialize_with = "deserialize_optional_crop_rect",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub reference_crop: Option<CropRect>,
     #[serde(default)]
     pub outfits_axis: Option<String>,
     #[serde(default)]
@@ -367,7 +383,7 @@ pub fn validate_manifest(manifest: &StudioManifest) -> Result<()> {
     Ok(())
 }
 
-fn is_valid_uimori_ref_image_id(value: &str) -> bool {
+pub(crate) fn is_valid_uimori_ref_image_id(value: &str) -> bool {
     let bytes = value.as_bytes();
     if bytes.is_empty() || bytes.len() > 64 {
         return false;
@@ -380,6 +396,9 @@ fn is_valid_uimori_ref_image_id(value: &str) -> bool {
 }
 
 pub(crate) const MAX_ILLUSTRATION_PROFILES: usize = 256;
+pub const MAX_LEGACY_CHARACTER_OUTFITS: usize = 16;
+pub const MAX_NATIVE_CHARACTER_OUTFITS: usize = 50;
+pub const MAX_CHARACTER_APPEARANCE_CHARS: usize = 16_000;
 
 fn validate_characters(manifest: &StudioManifest) -> Result<()> {
     if manifest.characters.len() > MAX_ILLUSTRATION_PROFILES {
@@ -405,9 +424,9 @@ fn validate_characters(manifest: &StudioManifest) -> Result<()> {
             )));
         }
         let appearance = ch.appearance.trim();
-        if appearance.is_empty() || appearance.chars().count() > 2000 {
+        if appearance.is_empty() || appearance.chars().count() > MAX_CHARACTER_APPEARANCE_CHARS {
             return Err(UibeniError::Manifest(format!(
-                "character '{}' appearance must be 1..=2000 chars",
+                "character '{}' appearance must be 1..={MAX_CHARACTER_APPEARANCE_CHARS} chars",
                 ch.id
             )));
         }
@@ -427,6 +446,14 @@ fn validate_characters(manifest: &StudioManifest) -> Result<()> {
                 )));
             }
         }
+        if let Some(ref crop) = ch.reference_crop {
+            crop.validate().map_err(|_| {
+                UibeniError::Manifest(format!(
+                    "character '{}' has invalid reference_crop {:?} (expected normalized x,y,w,h in 0..=1)",
+                    ch.id, crop
+                ))
+            })?;
+        }
         let mut outfit_ids = std::collections::BTreeSet::new();
         if let Some(ref axis_name) = ch.outfits_axis {
             let items = manifest.axes.get(axis_name).ok_or_else(|| {
@@ -437,15 +464,39 @@ fn validate_characters(manifest: &StudioManifest) -> Result<()> {
             })?;
             for item in items {
                 outfit_ids.insert(item.id.as_str());
+                if let Some(ref_id) = item.fields.get("reference_image_id") {
+                    if !ref_id.trim().is_empty() && !is_valid_uimori_ref_image_id(ref_id.trim()) {
+                        return Err(UibeniError::Manifest(format!(
+                            "character '{}' axis outfit '{}' has invalid reference_image_id '{ref_id}'",
+                            ch.id, item.id
+                        )));
+                    }
+                }
             }
         }
         for o in &ch.outfits {
             validate_identifier(&o.id)?;
+            if let Some(ref ref_id) = o.reference_image_id {
+                if !is_valid_uimori_ref_image_id(ref_id.trim()) {
+                    return Err(UibeniError::Manifest(format!(
+                        "character '{}' outfit '{}' has invalid reference_image_id '{ref_id}'",
+                        ch.id, o.id
+                    )));
+                }
+            }
+            if let Some(ref crop) = o.reference_crop {
+                crop.validate().map_err(|_| {
+                    UibeniError::Manifest(format!(
+                        "character '{}' outfit '{}' has invalid reference_crop {:?}",
+                        ch.id, o.id, crop
+                    ))
+                })?;
+            }
             outfit_ids.insert(o.id.as_str());
         }
-        if outfit_ids.len() > 16 {
+        if outfit_ids.len() > MAX_NATIVE_CHARACTER_OUTFITS {
             return Err(UibeniError::Manifest(format!(
-                "character '{}' exceeds 16 outfits ({})",
+                "character '{}' exceeds {MAX_NATIVE_CHARACTER_OUTFITS} outfits ({})",
                 ch.id,
                 outfit_ids.len()
             )));

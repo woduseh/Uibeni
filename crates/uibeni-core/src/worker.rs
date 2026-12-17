@@ -16,8 +16,8 @@ use crate::{
         normalize_nai_reference_canvas_for_model_with_crop, NovelAiClient,
     },
     profile::{
-        compile_slot, novelai_is_v5_precise_reference_model, NativeSpec, ResolvedComfyUiSpec,
-        ResolvedComfyValue, NOVELAI_DEFAULT_JITTER_MIN_MS,
+        apply_novelai_params_override, compile_slot, novelai_is_v5_precise_reference_model,
+        NativeSpec, ResolvedComfyUiSpec, ResolvedComfyValue, NOVELAI_DEFAULT_JITTER_MIN_MS,
     },
     store::{
         now_epoch_ms, runtime_dir, AtelierStore, CropRect, JobParamsOverride, JobRecord, JobStatus,
@@ -797,29 +797,60 @@ fn submit_next_comfy_job(
 }
 
 fn apply_comfy_params_override(workflow: &mut BTreeMap<String, Value>, ov: &JobParamsOverride) {
-    if ov.cfg.is_none() && ov.denoise.is_none() {
+    if ov.is_empty() {
         return;
     }
+    let effective_cfg = ov.cfg.or(ov.scale);
+    let effective_denoise = ov.denoise.or(ov.strength);
     for node_val in workflow.values_mut() {
         let Some(obj) = node_val.as_object_mut() else {
             continue;
         };
-        let is_sampler = obj
-            .get("class_type")
-            .and_then(Value::as_str)
-            .is_some_and(|ct| ct.contains("Sampler") || ct.contains("KSampler"));
-        if !is_sampler {
+        let class_type = obj.get("class_type").and_then(Value::as_str).unwrap_or("");
+        let is_sampler = class_type.contains("Sampler") || class_type.contains("KSampler");
+        let is_latent = class_type.contains("EmptyLatent") || class_type.contains("LatentImage");
+        let Some(inputs) = obj.get_mut("inputs").and_then(Value::as_object_mut) else {
             continue;
-        }
-        if let Some(inputs) = obj.get_mut("inputs").and_then(Value::as_object_mut) {
-            if let Some(cfg) = ov.cfg {
-                if inputs.contains_key("cfg") {
+        };
+        if is_sampler {
+            if let Some(cfg) = effective_cfg {
+                if inputs.get("cfg").is_some_and(|v| !v.is_array()) {
                     inputs.insert("cfg".to_string(), json!(cfg));
                 }
             }
-            if let Some(denoise) = ov.denoise {
-                if inputs.contains_key("denoise") {
+            if let Some(denoise) = effective_denoise {
+                if inputs.get("denoise").is_some_and(|v| !v.is_array()) {
                     inputs.insert("denoise".to_string(), json!(denoise));
+                }
+            }
+            if let Some(steps) = ov.steps {
+                if inputs.get("steps").is_some_and(|v| !v.is_array()) {
+                    inputs.insert("steps".to_string(), json!(steps));
+                }
+            }
+            if let Some(ref sampler) = ov.sampler {
+                let trimmed = sampler.trim();
+                if !trimmed.is_empty() && inputs.get("sampler_name").is_some_and(|v| !v.is_array())
+                {
+                    inputs.insert("sampler_name".to_string(), json!(trimmed));
+                }
+            }
+            if let Some(ref scheduler) = ov.noise_schedule {
+                let trimmed = scheduler.trim();
+                if !trimmed.is_empty() && inputs.get("scheduler").is_some_and(|v| !v.is_array()) {
+                    inputs.insert("scheduler".to_string(), json!(trimmed));
+                }
+            }
+        }
+        if is_latent {
+            if let Some(w) = ov.width {
+                if inputs.get("width").is_some_and(|v| !v.is_array()) {
+                    inputs.insert("width".to_string(), json!(w));
+                }
+            }
+            if let Some(h) = ov.height {
+                if inputs.get("height").is_some_and(|v| !v.is_array()) {
+                    inputs.insert("height".to_string(), json!(h));
                 }
             }
         }
@@ -1189,20 +1220,13 @@ fn execute_novelai_job(
         message: "NovelAI API token is not configured (set NOVELAI_API_TOKEN or run 'uibeni auth set-novelai-token')".to_string(),
         uncertain: false,
     })?;
+    if let Some(ref ov) = job.params_override {
+        apply_novelai_params_override(&mut spec, ov)?;
+    }
     let mut inputs = JobInputs::new(store, job);
     inputs.verify(spec.estimated_anlas, |inputs| {
         spec.input_hash_with(|path| inputs.static_sha256(path))
     })?;
-    if let Some(ref ov) = job.params_override {
-        if let Some(scale) = ov.scale.or(ov.cfg) {
-            spec.scale = scale.clamp(0.0, 10.0);
-        }
-        if let Some(strength) = ov.strength.or(ov.denoise) {
-            if let Some(ref mut i2i) = spec.img2img {
-                i2i.strength = strength.clamp(0.01, 0.99);
-            }
-        }
-    }
 
     if let Some(prev) = *last_nai_finished {
         let min_ms = spec.jitter_min_ms.max(options.min_jitter_floor_ms);
@@ -1239,11 +1263,11 @@ fn execute_novelai_job(
         img2img_png.as_deref().map(Vec::as_slice),
     );
 
-    const MAX_BUSY_RETRIES: usize = 3;
+    const MAX_BUSY_RETRIES: usize = 5;
     let backoff_schedule_ms: [u64; MAX_BUSY_RETRIES] = if options.min_jitter_floor_ms == 0 {
-        [20, 40, 80]
+        [15, 25, 40, 60, 80]
     } else {
-        [2_500, 5_000, 9_000]
+        [2_500, 5_000, 9_000, 14_000, 20_000]
     };
     let mut busy_attempt = 0usize;
     let output = loop {

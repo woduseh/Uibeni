@@ -187,6 +187,7 @@ reference_images:
             action: uibeni_core::service::BatchAction::Enqueue,
             slot_ids: Some(vec!["Hina_smile".into()]),
             samples_per_slot: Some(1),
+            max_anlas: Some(0),
             ..Default::default()
         },
         &runtime,
@@ -593,9 +594,8 @@ rules:
         &PlanRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
             profile: Some("profiles/bad.yaml".into()),
-            slot_filter: None,
             preflight: true,
-            refresh_cache: false,
+            ..Default::default()
         },
         Some(&runtime),
     )
@@ -612,10 +612,8 @@ rules:
     let ok_plan = handle_plan_with_runtime(
         &PlanRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            profile: None,
-            slot_filter: None,
             preflight: true,
-            refresh_cache: false,
+            ..Default::default()
         },
         Some(&runtime),
     )
@@ -1087,6 +1085,7 @@ rules:
                 parent_candidate_id: None,
                 params_override: None,
                 auto_stage: false,
+                auto_lock: false,
             },
             NewJobInput {
                 input_hash: None,
@@ -1104,6 +1103,7 @@ rules:
                 parent_candidate_id: None,
                 params_override: None,
                 auto_stage: false,
+                auto_lock: false,
             },
         ])
         .unwrap();
@@ -1417,10 +1417,8 @@ fn seed_params_override_provenance_unreject_and_per_class_preflight() {
     let plan = handle_plan_with_runtime(
         &PlanRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            profile: None,
-            slot_filter: None,
             preflight: true,
-            refresh_cache: false,
+            ..Default::default()
         },
         Some(&runtime),
     )
@@ -1438,10 +1436,9 @@ fn seed_params_override_provenance_unreject_and_per_class_preflight() {
             max_anlas: Some(0),
             seed: Some(424242),
             params_override: Some(uibeni_core::store::JobParamsOverride {
-                scale: None,
                 cfg: Some(6.5),
                 denoise: Some(0.55),
-                strength: None,
+                ..Default::default()
             }),
             ..Default::default()
         },
@@ -2003,6 +2000,7 @@ fn comfyui_batch_recover_reattaches_pending_prompt_without_resubmitting() {
             parent_candidate_id: None,
             params_override: None,
             auto_stage: false,
+            auto_lock: false,
         }])
         .unwrap();
     store.mark_job_submitting("job-reattach", None).unwrap();
@@ -2121,10 +2119,8 @@ fn preflight_refresh_cache_bypasses_stale_object_info_and_surfaces_profile_error
     let first = handle_plan_with_runtime(
         &PlanRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            profile: None,
-            slot_filter: None,
             preflight: true,
-            refresh_cache: false,
+            ..Default::default()
         },
         Some(&runtime),
     )
@@ -2146,10 +2142,8 @@ fn preflight_refresh_cache_bypasses_stale_object_info_and_surfaces_profile_error
     let cached = handle_plan_with_runtime(
         &PlanRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            profile: None,
-            slot_filter: None,
             preflight: true,
-            refresh_cache: false,
+            ..Default::default()
         },
         Some(&runtime),
     )
@@ -2164,10 +2158,9 @@ fn preflight_refresh_cache_bypasses_stale_object_info_and_surfaces_profile_error
     let refreshed = handle_plan_with_runtime(
         &PlanRequest {
             workspace_dir: ws.to_string_lossy().to_string(),
-            profile: None,
-            slot_filter: None,
             preflight: true,
             refresh_cache: true,
+            ..Default::default()
         },
         Some(&runtime),
     )
@@ -2181,6 +2174,134 @@ fn preflight_refresh_cache_bypasses_stale_object_info_and_surfaces_profile_error
         .preflight_issues
         .iter()
         .any(|i| i.code == "PROFILE_INVALID"));
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = handle.join();
+}
+
+#[test]
+fn novelai_positive_negative_aliases_expanded_params_override_and_auto_lock_work_end_to_end() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", server.server_addr());
+
+    let captured_payloads: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let stop = Arc::new(AtomicBool::new(false));
+    let cap_bg = Arc::clone(&captured_payloads);
+    let stop_bg = Arc::clone(&stop);
+
+    let handle = thread::spawn(move || {
+        let zip_bytes = zip_single_png(&make_png_bytes(64, 96, [90, 140, 210, 255]));
+        while !stop_bg.load(Ordering::Relaxed) {
+            let Ok(Some(mut req)) = server.recv_timeout(std::time::Duration::from_millis(40))
+            else {
+                continue;
+            };
+            let mut body = String::new();
+            let _ = req.as_reader().read_to_string(&mut body);
+            if let Ok(parsed) = serde_json::from_str::<Value>(&body) {
+                cap_bg.lock().unwrap().push(parsed);
+            }
+            let resp = Response::from_data(zip_bytes.clone()).with_header(
+                Header::from_bytes(&b"Content-Type"[..], &b"application/x-zip-compressed"[..])
+                    .unwrap(),
+            );
+            let _ = req.respond(resp);
+        }
+    });
+
+    let dir = tempdir().unwrap();
+    let ws = dir.path();
+    fs::create_dir_all(ws.join("profiles")).unwrap();
+    // Uses `positive:` / `negative:` aliases (uikobo style) and `uc_preset: 3`
+    fs::write(
+        ws.join("profiles/uikobo_v45.yaml"),
+        r#"backend: novelai
+model: nai-diffusion-4-5-full
+width: 832
+height: 1216
+steps: 28
+scale: 5.0
+uc_preset: 3
+positive: "1girl, silver hair, {{pose}}"
+negative: "lowres, blurry"
+"#,
+    )
+    .unwrap();
+    // Uses `target_dir:` alias
+    fs::write(
+        ws.join("uibeni.yaml"),
+        r#"version: 1
+name: uikobo-alias-override
+default_profile: profiles/uikobo_v45.yaml
+target:
+  target_dir: "../out"
+slots:
+  - id: Hero_Standing
+    vars:
+      pose: "standing"
+"#,
+    )
+    .unwrap();
+
+    let runtime = RuntimeConfig::for_tests(
+        base_url,
+        Some("pst-test".into()),
+        "http://127.0.0.1:1".into(),
+    );
+    let res = handle_batch(
+        &BatchRequest {
+            workspace_dir: ws.to_string_lossy().to_string(),
+            action: uibeni_core::service::BatchAction::Enqueue,
+            slot_id: Some("Hero_Standing".into()),
+            samples_per_slot: Some(1),
+            auto_lock: Some(true),
+            params_override: Some(uibeni_core::store::JobParamsOverride {
+                width: Some(1024),
+                height: Some(1536),
+                steps: Some(36),
+                scale: Some(6.2),
+                cfg_rescale: Some(0.35),
+                sampler: Some("k_dpmpp_2m_sde".into()),
+                noise_schedule: Some("karras".into()),
+                variety_plus: Some(false),
+                ..Default::default()
+            }),
+            ..Default::default()
+        },
+        &runtime,
+        &fast_worker_launcher(),
+    )
+    .unwrap();
+
+    // Paid resolution/steps override updates estimated_anlas BEFORE worker verify (no JOB_INPUT_CHANGED / JOB_BUDGET_CHANGED)
+    assert!(res["estimated_anlas"].as_u64().unwrap() > 0);
+    assert_eq!(res["counts"]["completed"], json!(1));
+    assert_eq!(res["counts"]["failed"], json!(0));
+
+    {
+        let payloads = captured_payloads.lock().unwrap();
+        assert_eq!(payloads.len(), 1);
+        let p = &payloads[0]["parameters"];
+        assert_eq!(p["width"], json!(1024));
+        assert_eq!(p["height"], json!(1536));
+        assert_eq!(p["steps"], json!(36));
+        assert_eq!(p["scale"], json!(6.2));
+        assert_eq!(p["cfg_rescale"], json!(0.35));
+        assert_eq!(p["sampler"], json!("k_dpmpp_2m_sde"));
+        assert_eq!(p["ucPreset"], json!(3));
+        assert!(p.get("skip_cfg_above_sigma").is_none());
+    }
+
+    let store = AtelierStore::open_read_only(ws).unwrap().unwrap();
+    let sel = store.get_selection("Hero_Standing").unwrap();
+    assert!(
+        matches!(
+            sel.state,
+            uibeni_core::manifest::SelectionState::Locked { .. }
+        ),
+        "auto_lock=true must lock the completed candidate automatically, got {:?}",
+        sel.state
+    );
 
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
