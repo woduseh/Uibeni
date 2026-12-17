@@ -154,6 +154,7 @@ pub fn dispatch_rpc(request: RpcRequest) -> Result<Value> {
             let plan = handle_plan(&PlanRequest {
                 workspace_dir,
                 profile,
+                slot_ids: None,
                 slot_filter,
                 preflight,
                 refresh_cache,
@@ -635,18 +636,17 @@ mod tests {
 
         let ws_str = dir.path().to_string_lossy().to_string();
 
-        // Agent review reject must remain blocked on locked slots even for non-winners.
-        let agent_err = dispatch_rpc(RpcRequest::Review(Box::new(ReviewRequest {
+        // Rejecting the locked winner itself must be blocked for both agent and human RPC paths.
+        let agent_winner_err = dispatch_rpc(RpcRequest::Review(Box::new(ReviewRequest {
             workspace_dir: ws_str.clone(),
             action: crate::service::ReviewAction::Reject,
             slot_id: Some("Hero_Default".into()),
-            candidate_id: Some("cand_alt".into()),
+            candidate_id: Some("cand_win".into()),
             ..Default::default()
         })))
         .unwrap_err();
-        assert!(matches!(agent_err, UibeniError::SlotLocked(_)));
+        assert!(matches!(agent_winner_err, UibeniError::SlotLocked(_)));
 
-        // Human RejectCandidate must still block rejecting the locked winner itself.
         let winner_err = dispatch_rpc(RpcRequest::RejectCandidate {
             workspace_dir: ws_str.clone(),
             slot_id: "Hero_Default".into(),
@@ -655,12 +655,14 @@ mod tests {
         .unwrap_err();
         assert!(matches!(winner_err, UibeniError::SlotLocked(_)));
 
-        // Human RejectCandidate allows cleaning up a non-winner candidate on a locked slot.
-        let ok = dispatch_rpc(RpcRequest::RejectCandidate {
+        // Both agent and human paths allow cleaning up a non-winner candidate on a locked slot.
+        let ok = dispatch_rpc(RpcRequest::Review(Box::new(ReviewRequest {
             workspace_dir: ws_str,
-            slot_id: "Hero_Default".into(),
-            candidate_id: "cand_alt".into(),
-        })
+            action: crate::service::ReviewAction::Reject,
+            slot_id: Some("Hero_Default".into()),
+            candidate_id: Some("cand_alt".into()),
+            ..Default::default()
+        })))
         .unwrap();
         assert_eq!(ok["rejected_count"], json!(1));
 

@@ -5,14 +5,15 @@ use super::{
         PromptLintWarning,
     },
     ImageBindingRef, NovelAiProfile, ResolvedNovelAiCharacter, ResolvedNovelAiImg2Img,
-    ResolvedNovelAiRef, ResolvedNovelAiSpec, NOVELAI_EFFORTS, NOVELAI_FREE_MAX_PIXELS,
-    NOVELAI_FREE_MAX_STEPS, NOVELAI_MAX_CHARACTERS, NOVELAI_MEDIUM_EFFORT_MODEL,
-    NOVELAI_REFERENCE_ANLAS, NOVELAI_SAMPLERS, NOVELAI_V45_MAX_REF_STRENGTH,
-    NOVELAI_V5_MAX_REF_STRENGTH, NOVELAI_VARIETY_BASE_SIGMA, NOVELAI_VARIETY_SIGMA_1MP,
+    ResolvedNovelAiRef, ResolvedNovelAiSpec, NOVELAI_FREE_MAX_PIXELS, NOVELAI_FREE_MAX_STEPS,
+    NOVELAI_MAX_CHARACTERS, NOVELAI_MEDIUM_EFFORT_MODEL, NOVELAI_REFERENCE_ANLAS,
+    NOVELAI_V45_MAX_REF_STRENGTH, NOVELAI_V5_MAX_REF_STRENGTH, NOVELAI_VARIETY_BASE_SIGMA,
+    NOVELAI_VARIETY_SIGMA_1MP,
 };
 use crate::{
     error::{Result, UibeniError},
     planner::ResolvedSlot,
+    store::JobParamsOverride,
 };
 
 pub fn novelai_is_v5_precise_reference_model(model: &str) -> bool {
@@ -108,33 +109,39 @@ pub(super) fn validate_novelai_profile(nai: &NovelAiProfile) -> Result<()> {
             nai.model
         )));
     }
-    if !(64..=2048).contains(&nai.width) || !nai.width.is_multiple_of(64) {
+    if !(64..=4096).contains(&nai.width) || !nai.width.is_multiple_of(64) {
         return Err(UibeniError::Profile(format!(
-            "NovelAI width must be 64..=2048 and a multiple of 64, got {}",
+            "NovelAI width must be 64..=4096 and a multiple of 64, got {}",
             nai.width
         )));
     }
-    if !(64..=2048).contains(&nai.height) || !nai.height.is_multiple_of(64) {
+    if !(64..=4096).contains(&nai.height) || !nai.height.is_multiple_of(64) {
         return Err(UibeniError::Profile(format!(
-            "NovelAI height must be 64..=2048 and a multiple of 64, got {}",
+            "NovelAI height must be 64..=4096 and a multiple of 64, got {}",
             nai.height
         )));
     }
-    if !(1..=50).contains(&nai.steps) {
+    if !(1..=150).contains(&nai.steps) {
         return Err(UibeniError::Profile(format!(
-            "NovelAI steps must be 1..=50, got {}",
+            "NovelAI steps must be 1..=150, got {}",
             nai.steps
         )));
     }
-    if !nai.scale.is_finite() || !(0.0..=10.0).contains(&nai.scale) {
+    if !nai.scale.is_finite() || !(0.0..=30.0).contains(&nai.scale) {
         return Err(UibeniError::Profile(format!(
-            "NovelAI scale must be 0.0..=10.0, got {}",
+            "NovelAI scale must be 0.0..=30.0, got {}",
             nai.scale
         )));
     }
-    if !NOVELAI_SAMPLERS.contains(&nai.sampler.as_str()) {
+    if nai.sampler.trim().is_empty()
+        || nai.sampler.len() > 64
+        || !nai
+            .sampler
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
+    {
         return Err(UibeniError::Profile(format!(
-            "unsupported NovelAI sampler '{}'",
+            "invalid NovelAI sampler '{}'",
             nai.sampler
         )));
     }
@@ -144,20 +151,26 @@ pub(super) fn validate_novelai_profile(nai: &NovelAiProfile) -> Result<()> {
             nai.cfg_rescale
         )));
     }
-    if nai.uc_preset > 2 {
+    if nai.uc_preset > 10 {
         return Err(UibeniError::Profile(format!(
-            "NovelAI uc_preset must be 0..=2, got {}",
+            "NovelAI uc_preset must be 0..=10, got {}",
             nai.uc_preset
         )));
     }
     if let Some(ref effort) = nai.effort {
-        if !NOVELAI_EFFORTS.contains(&effort.as_str()) {
+        let eff = effort.trim();
+        if eff.is_empty()
+            || eff.len() > 32
+            || !eff
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        {
             return Err(UibeniError::Profile(format!(
-                "unsupported NovelAI effort '{}' (expected 'high' or 'medium')",
+                "invalid NovelAI effort '{}'",
                 effort
             )));
         }
-        if effort == "medium"
+        if eff == "medium"
             && !matches!(
                 nai.model.trim(),
                 "nai-diffusion-5-full" | NOVELAI_MEDIUM_EFFORT_MODEL
@@ -398,6 +411,76 @@ pub fn resolve_novelai_spec(
         img2img,
         estimated_anlas,
     })
+}
+
+pub fn apply_novelai_params_override(
+    spec: &mut ResolvedNovelAiSpec,
+    ov: &JobParamsOverride,
+) -> Result<()> {
+    if let Some(w) = ov.width {
+        if !(64..=4096).contains(&w) || !w.is_multiple_of(64) {
+            return Err(UibeniError::Profile(format!(
+                "NovelAI width override must be 64..=4096 and a multiple of 64, got {w}"
+            )));
+        }
+        spec.width = w;
+    }
+    if let Some(h) = ov.height {
+        if !(64..=4096).contains(&h) || !h.is_multiple_of(64) {
+            return Err(UibeniError::Profile(format!(
+                "NovelAI height override must be 64..=4096 and a multiple of 64, got {h}"
+            )));
+        }
+        spec.height = h;
+    }
+    if let Some(steps) = ov.steps {
+        spec.steps = steps.clamp(1, 150);
+    }
+    if let Some(scale) = ov.scale.or(ov.cfg) {
+        spec.scale = scale.clamp(0.0, 30.0);
+    }
+    if let Some(cfg_rescale) = ov.cfg_rescale {
+        spec.cfg_rescale = cfg_rescale.clamp(0.0, 1.0);
+    }
+    if let Some(ref sampler) = ov.sampler {
+        let trimmed = sampler.trim();
+        if !trimmed.is_empty() {
+            spec.sampler = trimmed.to_string();
+        }
+    }
+    if let Some(ref ns) = ov.noise_schedule {
+        let trimmed = ns.trim();
+        if !trimmed.is_empty() {
+            spec.noise_schedule = trimmed.to_string();
+        }
+    }
+    if let Some(vp) = ov.variety_plus {
+        spec.variety_plus = vp;
+    }
+    if let Some(strength) = ov.strength.or(ov.denoise) {
+        if let Some(ref mut i2i) = spec.img2img {
+            i2i.strength = strength.clamp(0.01, 0.99);
+        }
+    }
+    if let Some(noise) = ov.noise {
+        if let Some(ref mut i2i) = spec.img2img {
+            i2i.noise = noise.clamp(0.0, 0.99);
+        }
+    }
+    let effective_model = novelai_effective_model(&spec.model, spec.effort.as_deref());
+    let effective_steps = if novelai_is_medium_effort(&spec.model, spec.effort.as_deref()) {
+        14
+    } else {
+        spec.steps
+    };
+    spec.estimated_anlas = estimate_novelai_anlas(
+        &effective_model,
+        spec.width,
+        spec.height,
+        effective_steps,
+        spec.references.len(),
+    )?;
+    Ok(())
 }
 
 pub fn lint_novelai_spec(slot_id: &str, spec: &ResolvedNovelAiSpec) -> Vec<PromptLintWarning> {

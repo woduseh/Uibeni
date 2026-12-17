@@ -110,7 +110,7 @@ fn index() -> &'static TagIndex {
 
 pub fn search_tags(query: &str, category: Option<&str>, limit: usize) -> Vec<DanbooruTag> {
     let q = query.trim().to_ascii_lowercase().replace(' ', "_");
-    let cap = limit.clamp(1, 100);
+    let cap = limit.clamp(1, 500);
     let idx = index();
 
     let cat_matches = |tag: &TagEntry| -> bool {

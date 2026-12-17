@@ -33,6 +33,8 @@ pub struct PlanRequest {
     #[serde(default)]
     pub profile: Option<String>,
     #[serde(default)]
+    pub slot_ids: Option<Vec<String>>,
+    #[serde(default)]
     pub slot_filter: Option<String>,
     #[serde(default)]
     pub preflight: bool,
@@ -185,7 +187,11 @@ pub fn handle_plan_cached(
         })
         .collect();
 
-    let selected = selected_slot_indices(&plan.slots, None, req.slot_filter.as_deref())?;
+    let selected = selected_slot_indices(
+        &plan.slots,
+        req.slot_ids.as_deref(),
+        req.slot_filter.as_deref(),
+    )?;
     let mut staged_slots = 0usize;
     let mut locked_slots = 0usize;
     let mut incomplete_slots = 0usize;
@@ -215,6 +221,28 @@ pub fn handle_plan_cached(
                             ch.id, ref_id
                         ),
                     });
+                }
+            }
+            for outfit in &ch.outfits {
+                if let Some(ref raw_ref) = outfit.reference_image_id {
+                    let ref_id = raw_ref.trim();
+                    if !ref_id.is_empty()
+                        && !ref_id.starts_with("image-")
+                        && !all_planned_stems.contains(ref_id)
+                    {
+                        preflight_issues.push(PreflightIssue {
+                            severity: "warning".to_string(),
+                            code: "CHARACTER_REF_IMAGE_UNMATCHED".to_string(),
+                            target: format!(
+                                "characters.{}.outfits.{}.reference_image_id",
+                                ch.id, outfit.id
+                            ),
+                            message: format!(
+                                "character '{}' outfit '{}' reference_image_id '{}' does not match any planned export asset stem",
+                                ch.id, outfit.id, ref_id
+                            ),
+                        });
+                    }
                 }
             }
         }
@@ -348,14 +376,11 @@ pub fn handle_plan_cached(
         });
     }
     if selected.len() < plan.slots.len() {
-        let needle = req
-            .slot_filter
-            .as_deref()
-            .unwrap_or_default()
-            .trim()
-            .to_ascii_lowercase();
-        plan.slots
-            .retain(|slot| slot.id.to_ascii_lowercase().contains(&needle));
+        let selected_ids: BTreeSet<String> = selected
+            .iter()
+            .map(|&idx| plan.slots[idx].id.clone())
+            .collect();
+        plan.slots.retain(|slot| selected_ids.contains(&slot.id));
     }
     plan.slots
         .sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.id.cmp(&b.id)));

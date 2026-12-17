@@ -1,6 +1,7 @@
 use super::{
-    compute_export_input_hash, output_ledger_key, process_and_encode_image,
-    publish::{file_hash, FileChange},
+    compute_export_input_hash, encoded_image_has_alpha, output_ledger_key,
+    process_and_encode_image,
+    publish::{read_optional, FileChange},
     sha256_hex, validate_export_output_path, CatalogInlineAsset, ExportOptions, ExportedAssetItem,
     LockedSlotProvenance, Result, UibeniError,
 };
@@ -138,7 +139,8 @@ impl Destination<'_> {
             compute_export_input_hash(&cand.sha256, crop.as_ref(), max_dimension, &output, format)?;
         let prev = self.ledger.get(&output_ledger_key(&output));
         let path = self.dir.join(&output);
-        let current = file_hash(&path)?;
+        let existing_bytes = read_optional(&path)?;
+        let current = existing_bytes.as_deref().map(sha256_hex);
         let managed = prev.and_then(|e| e.output_sha256.as_ref());
         let matches_ledger = current.is_some() && current.as_ref() == managed;
         let renamed = prev.is_some_and(|e| e.output_rel_path != output);
@@ -146,13 +148,17 @@ impl Destination<'_> {
             !self.options.force && !renamed && matches_ledger && e.input_hash == input_hash
         });
         let mut change = None;
-        let (width, height, bytes, format, output_sha256) = if let Some(hit) = cache_hit {
+        let (width, height, bytes, format, output_sha256, has_alpha) = if let Some(hit) = cache_hit
+        {
             (
                 hit.width,
                 hit.height,
                 hit.bytes,
                 hit.format.clone(),
                 hit.output_sha256.clone(),
+                existing_bytes
+                    .as_deref()
+                    .is_some_and(encoded_image_has_alpha),
             )
         } else {
             let source = self.runtime.join(&cand.file_rel_path);
@@ -170,6 +176,7 @@ impl Destination<'_> {
             }
             let (encoded, width, height, format) =
                 process_and_encode_image(&raw, crop.as_ref(), max_dimension, &output, format)?;
+            let has_alpha = encoded_image_has_alpha(&encoded);
             let bytes = encoded.len();
             let digest = sha256_hex(&encoded);
             let same_bytes = current.as_ref() == Some(&digest);
@@ -185,7 +192,7 @@ impl Destination<'_> {
                     contents: Some(encoded),
                 });
             }
-            (width, height, bytes, format, Some(digest))
+            (width, height, bytes, format, Some(digest), has_alpha)
         };
         let status = if change.is_none() {
             "unchanged"
@@ -204,6 +211,8 @@ impl Destination<'_> {
             asset_stem: asset_stem.clone(),
             output_rel_path: output.clone(),
             img_tag: format!("<img src=\"{asset_stem}\">"),
+            uimori_cue: format!("{{{{img::{asset_stem}}}}}"),
+            has_alpha,
             when_to_use: slot.when_to_use.clone(),
             axis_values: slot.axis_values.clone(),
             vars: slot.vars.clone(),
@@ -219,6 +228,8 @@ impl Destination<'_> {
             width,
             height,
             bytes,
+            has_alpha,
+            sha256: output_sha256.clone(),
             status: status.into(),
         };
         let ledger = ExportLedgerEntry {

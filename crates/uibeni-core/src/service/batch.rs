@@ -1,5 +1,5 @@
 use super::BatchAction;
-use super::{WorkerLauncher, DEFAULT_MAX_IMAGES, MAX_WAIT_MS};
+use super::{merge_slot_ids, WorkerLauncher, MAX_WAIT_MS};
 use crate::{
     cache::WorkspaceCacheEntry,
     comfyui::{ComfyHistoryPoll, ComfyUiClient},
@@ -8,9 +8,9 @@ use crate::{
     manifest::{load_manifest, SelectionState},
     planner::{resolve_slot_plan, selected_slot_indices},
     profile::{
-        compile_slot, finish_selected_graph, load_profile, resolve_comfyui_output_node,
-        resolve_slot_profile_path, resolve_slot_refine_profile_path, ImageBindingRef,
-        RenderProfile,
+        apply_novelai_params_override, compile_slot, finish_selected_graph, load_profile,
+        resolve_comfyui_output_node, resolve_slot_profile_path, resolve_slot_refine_profile_path,
+        ImageBindingRef, NativeSpec, RenderProfile,
     },
     store::{
         AtelierStore, JobParamsOverride, JobRecord, JobStatus, NewJobInput, QueueCounts,
@@ -38,6 +38,8 @@ pub struct BatchRequest {
     #[serde(default)]
     pub profile: Option<String>,
     #[serde(default)]
+    pub slot_id: Option<String>,
+    #[serde(default)]
     pub slot_ids: Option<Vec<String>>,
     #[serde(default)]
     pub samples_per_slot: Option<usize>,
@@ -61,6 +63,26 @@ pub struct BatchRequest {
     pub params_override: Option<JobParamsOverride>,
     #[serde(default)]
     pub auto_stage: Option<bool>,
+    #[serde(default)]
+    pub auto_lock: Option<bool>,
+}
+
+fn counts_from_jobs(jobs: &[JobRecord]) -> QueueCounts {
+    let mut counts = QueueCounts::default();
+    for job in jobs {
+        match job.status {
+            JobStatus::Queued => counts.queued += 1,
+            JobStatus::WaitingAnchor => counts.waiting_anchor += 1,
+            JobStatus::Submitting => counts.submitting += 1,
+            JobStatus::Running => counts.running += 1,
+            JobStatus::Cancelling => counts.cancelling += 1,
+            JobStatus::Completed => counts.completed += 1,
+            JobStatus::Failed => counts.failed += 1,
+            JobStatus::Cancelled => counts.cancelled += 1,
+            JobStatus::Uncertain => counts.uncertain += 1,
+        }
+    }
+    counts
 }
 
 pub fn handle_batch(
@@ -72,9 +94,17 @@ pub fn handle_batch(
     match req.action {
         BatchAction::Enqueue | BatchAction::Refine => batch_enqueue(ws, req, runtime, launcher),
         BatchAction::Status => {
+            let effective_slots = merge_slot_ids(req.slot_id.as_deref(), req.slot_ids.as_deref());
             if let Some(store) = AtelierStore::open_read_only(ws)? {
-                let counts = store.queue_counts(req.batch_id.as_deref())?;
-                let jobs = store.list_jobs(req.batch_id.as_deref(), None)?;
+                let mut jobs = store.list_jobs(req.batch_id.as_deref(), None)?;
+                let counts = if let Some(ref filter_ids) = effective_slots {
+                    let filter_set: BTreeSet<&str> =
+                        filter_ids.iter().map(String::as_str).collect();
+                    jobs.retain(|j| filter_set.contains(j.slot_id.as_str()));
+                    counts_from_jobs(&jobs)
+                } else {
+                    store.queue_counts(req.batch_id.as_deref())?
+                };
                 Ok(json!({
                     "paused": store.is_paused()?,
                     "lease": store.read_lease()?,
@@ -118,11 +148,12 @@ pub fn handle_batch(
             }))
         }
         BatchAction::Cancel => {
+            let effective_slots = merge_slot_ids(req.slot_id.as_deref(), req.slot_ids.as_deref());
             let mut store = AtelierStore::open(ws)?;
             let (cancelled_pending, running_jobs, pending_remote_prompts) = store
                 .cancel_pending_and_list_running(
                     req.batch_id.as_deref(),
-                    req.slot_ids.as_deref(),
+                    effective_slots.as_deref(),
                 )?;
             let mut remote_cancelled = 0usize;
             let mut draining_running = 0usize;
@@ -186,21 +217,11 @@ fn resolve_job_base_seed(
         .or(slot_manifest_seed)
 }
 
-fn validate_auto_stage(auto_stage: bool, samples_per_slot: usize) -> Result<()> {
-    if auto_stage && samples_per_slot != 1 {
-        return Err(UibeniError::Manifest(
-            "auto_stage=true requires samples_per_slot=1 so a single deterministic winner is staged"
-                .to_string(),
-        ));
-    }
-    Ok(())
-}
-
 pub(super) struct PreparedBatch {
     pub batch_id: String,
     pub jobs: Vec<NewJobInput>,
     pub total_estimated_anlas: u32,
-    pub max_anlas: u32,
+    pub max_anlas: Option<u32>,
 }
 
 pub(super) fn prepare_batch_jobs(
@@ -211,8 +232,9 @@ pub(super) fn prepare_batch_jobs(
     let manifest = load_manifest(ws)?;
     let mut plan = resolve_slot_plan(&manifest)?;
     let refine = req.action == BatchAction::Refine;
-    let explicit = req.slot_ids.is_some();
-    let indices = selected_slot_indices(&plan.slots, req.slot_ids.as_deref(), None)?;
+    let effective_slot_ids = merge_slot_ids(req.slot_id.as_deref(), req.slot_ids.as_deref());
+    let explicit = effective_slot_ids.is_some();
+    let indices = selected_slot_indices(&plan.slots, effective_slot_ids.as_deref(), None)?;
     let mut target_slots = Vec::new();
     for idx in indices {
         let id = &plan.slots[idx].id;
@@ -221,13 +243,10 @@ pub(super) fn prepare_batch_jobs(
             .map(|sel| &sel.state)
             .unwrap_or(&SelectionState::Empty);
         match state {
-            SelectionState::Locked { .. } if explicit => {
-                return Err(UibeniError::SlotLocked(id.clone()))
-            }
-            SelectionState::Locked { .. } => continue,
+            SelectionState::Locked { .. } if !explicit => continue,
             SelectionState::Empty if refine && explicit => {
                 return Err(UibeniError::Manifest(format!(
-                    "slot '{id}' has no staged candidate to refine (stage a draft candidate first)"
+                    "slot '{id}' has no selected candidate to refine (stage or lock a candidate first)"
                 )))
             }
             SelectionState::Empty if refine => continue,
@@ -241,18 +260,18 @@ pub(super) fn prepare_batch_jobs(
     }
 
     let samples_per_slot = req.samples_per_slot.unwrap_or(1).max(1);
-    let auto_stage = req.auto_stage.unwrap_or(false);
-    validate_auto_stage(auto_stage, samples_per_slot)?;
-
-    let max_images = req.max_images.unwrap_or(DEFAULT_MAX_IMAGES).max(1);
-    let max_anlas = req.max_anlas.unwrap_or(0);
+    let auto_lock = req.auto_lock.unwrap_or(false);
+    let auto_stage = req.auto_stage.unwrap_or(false) || auto_lock;
 
     let total_images = target_slots.len().saturating_mul(samples_per_slot);
-    if total_images > max_images {
-        return Err(UibeniError::BatchLimitExceeded {
-            requested: total_images,
-            max_images,
-        });
+    if let Some(raw_max) = req.max_images {
+        let max_images = raw_max.max(1);
+        if total_images > max_images {
+            return Err(UibeniError::BatchLimitExceeded {
+                requested: total_images,
+                max_images,
+            });
+        }
     }
 
     let params_override = normalize_params_override(req.params_override.as_ref())?;
@@ -293,7 +312,11 @@ pub(super) fn prepare_batch_jobs(
             resolve_slot_profile_path(&manifest, slot, req.profile.as_deref())?
         };
         let profile = cache.get_or_load_profile(ws, &profile_path)?;
-        let spec = compile_slot(ws, &mut cache, &profile, slot)?;
+        let mut spec = compile_slot(ws, &mut cache, &profile, slot)?;
+        if let (NativeSpec::Novelai(ref mut nai), Some(ref ov)) = (&mut spec, &params_override) {
+            apply_novelai_params_override(nai, ov)?;
+            slot.estimated_anlas = nai.estimated_anlas;
+        }
         let parent_candidate_id = if refine {
             selections[&slot.id].state.candidate_id().map(str::to_owned)
         } else {
@@ -325,7 +348,7 @@ pub(super) fn prepare_batch_jobs(
         let backend = profile.backend_name().to_string();
         let native_chunk = match profile {
             RenderProfile::Comfyui(comfy) if comfy.batch_size_binding.is_some() => {
-                comfy.max_batch_size.clamp(1, 16) as usize
+                comfy.max_batch_size.clamp(1, 256) as usize
             }
             _ => 1,
         };
@@ -356,6 +379,7 @@ pub(super) fn prepare_batch_jobs(
                 parent_candidate_id: parent_candidate_id.clone(),
                 params_override: params_override.clone(),
                 auto_stage,
+                auto_lock,
             });
             remaining -= chunk;
             next_sample_idx += chunk;
@@ -363,19 +387,21 @@ pub(super) fn prepare_batch_jobs(
     }
 
     finish_selected_graph(ws, &manifest, &mut plan.slots, &mut cache, &target_slots)?;
-    if total_estimated_anlas > max_anlas {
-        return Err(UibeniError::BudgetExceeded {
-            estimated_anlas: total_estimated_anlas,
-            max_anlas,
-            reason: anlas_reasons.join(", "),
-        });
+    if let Some(max_anlas) = req.max_anlas {
+        if total_estimated_anlas > max_anlas {
+            return Err(UibeniError::BudgetExceeded {
+                estimated_anlas: total_estimated_anlas,
+                max_anlas,
+                reason: anlas_reasons.join(", "),
+            });
+        }
     }
 
     Ok(Some(PreparedBatch {
         batch_id,
         jobs: new_jobs,
         total_estimated_anlas,
-        max_anlas,
+        max_anlas: req.max_anlas,
     }))
 }
 
@@ -473,8 +499,8 @@ fn batch_recover(
 ) -> Result<Value> {
     let mut store = AtelierStore::open(ws)?;
     let uncertain_jobs = store.list_jobs(req.batch_id.as_deref(), Some(JobStatus::Uncertain))?;
-    let slot_filter: Option<BTreeSet<&str>> = req
-        .slot_ids
+    let effective_slots = merge_slot_ids(req.slot_id.as_deref(), req.slot_ids.as_deref());
+    let slot_filter: Option<BTreeSet<&str>> = effective_slots
         .as_ref()
         .map(|ids| ids.iter().map(String::as_str).collect());
     let discard = req.acknowledge_discard.unwrap_or(false);

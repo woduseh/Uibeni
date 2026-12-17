@@ -1150,7 +1150,7 @@ pub fn build_imported_nai_v5_profile_yaml(
         .filter(|s| NOVELAI_NOISE_SCHEDULES.contains(s))
         .unwrap_or("karras");
     let quality_toggle = report.quality_toggle.unwrap_or(true);
-    let uc_preset = report.uc_preset.filter(|&u| u <= 2).unwrap_or(0);
+    let uc_preset = report.uc_preset.filter(|&u| u <= 10).unwrap_or(0);
     let variety_plus = report.variety_plus.unwrap_or(true);
 
     let mut style_parts = Vec::new();

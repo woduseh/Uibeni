@@ -48,11 +48,29 @@ try {
     resolve: { alias: { '#contracts': join(uimori, 'packages/contracts/src/index.ts') } },
   });
   const { validateIllustrationAppearanceProfiles } = await server.ssrLoadModule('/core/illustration-profiles.ts');
+  const { validateEntityProjectionConfig } = await server.ssrLoadModule('/core/narrative-entities.ts');
   assert.deepEqual(validateIllustrationAppearanceProfiles(profiles), profiles);
+
+  assert.equal(report.catalog.inline_assets[0].uimori_cue, `{{img::${report.items[0].asset_stem}}}`);
+  assert.equal(typeof report.items[0].has_alpha, 'boolean');
+  assert.equal(report.catalog.uimori_entity_projections.length, 1);
+  const validatedProj = validateEntityProjectionConfig({
+    illustration: report.catalog.uimori_entity_projections[0].illustration,
+  });
+  assert.deepEqual(validatedProj.illustration, report.catalog.uimori_entity_projections[0].illustration);
 
   mkdirSync(nativeWork, { recursive: true });
   writeFileSync(join(nativeWork, 'work.yaml'), 'version: 1\nslug: atelier-native\n', 'utf8');
   run('init', nativeAtelier, '--name', 'AtelierNative', '--target', '../native-work');
+  const outfits20 = Array.from({ length: 20 }, (_, i) => {
+    const num = String(i + 1).padStart(2, '0');
+    return `      - id: outfit_${num}\n        label: Outfit ${num}\n        prompt: "outfit ${num} prompt"\n        reference_image_id: Char_Home_Default\n        reference_crop: [0.1, 0.05, 0.8, 0.75]`;
+  }).join('\n');
+  writeFileSync(
+    join(nativeAtelier, 'uibeni.yaml'),
+    `version: 1\nname: AtelierNative\ntarget:\n  work_dir: "../native-work"\ncharacters:\n  - id: char\n    name: Char\n    gender: girl\n    appearance: "silver hair, amber eyes"\n    reference_image_id: Char_Home_Default\n    reference_crop: [0.05, 0.02, 0.9, 0.7]\n    active_outfit: outfit_18\n    outfits:\n${outfits20}\nslots:\n  - id: Char_Home_Default\n    role: inline\n    output_path: assets/other/image/Char_Home_Default.webp\n`,
+    'utf8',
+  );
   run('ingest', nativeAtelier, 'Char_Home_Default', sampleImg, '--stage');
   const nativeDry = JSON.parse(run('export', nativeAtelier, '--include-staged', '--dry-run'));
   assert.equal(nativeDry.dry_run, true);
@@ -68,10 +86,22 @@ try {
   assert.ok(nativeReport.warnings?.some((w) => w.includes('work.yaml') && w.includes('illustration-profiles.json')));
   assert.equal(existsSync(join(nativeWork, 'illustration-profiles.json')), false);
   assert.equal(existsSync(join(nativeWork, nativeReport.items[0].output_rel_path)), true);
+  assert.equal(nativeReport.catalog.uimori_entity_projections[0].illustration.outfits.length, 20);
+  const validatedNativeProj = validateEntityProjectionConfig({
+    illustration: nativeReport.catalog.uimori_entity_projections[0].illustration,
+  });
+  assert.deepEqual(
+    validatedNativeProj.illustration,
+    nativeReport.catalog.uimori_entity_projections[0].illustration,
+  );
+  assert.deepEqual(
+    validateIllustrationAppearanceProfiles(nativeReport.catalog.illustration_profiles),
+    nativeReport.catalog.illustration_profiles,
+  );
   const nativeDoctor = JSON.parse(run('doctor', nativeAtelier, '--json'));
   assert.equal(nativeDoctor.verified_outputs, 1);
   assert.deepEqual(nativeDoctor.errors, []);
-  console.log('Uibeni → Uifumi CHARX / Uimori Native Work · 이미지와 외형 프로필 검증 통과');
+  console.log('Uibeni → Uifumi CHARX / Uimori v0.62 Native Work · 이미지, 50복장 엔티티 프로젝션, referenceCrop 검증 통과');
 } finally {
   await server?.close();
   rmSync(fixture, { recursive: true, force: true });

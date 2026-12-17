@@ -27,15 +27,15 @@ pub(super) fn validate_comfyui_profile_structure(comfy: &ComfyUiProfile) -> Resu
     if let Some(ref batch_path) = comfy.batch_size_binding {
         parse_comfy_binding_path(batch_path)?;
     }
-    if !(1..=16).contains(&comfy.max_batch_size) {
+    if !(1..=256).contains(&comfy.max_batch_size) {
         return Err(UibeniError::Profile(format!(
-            "ComfyUI max_batch_size must be 1..=16, got {}",
+            "ComfyUI max_batch_size must be 1..=256, got {}",
             comfy.max_batch_size
         )));
     }
-    if !(50..=10_000).contains(&comfy.poll_interval_ms) {
+    if !(10..=60_000).contains(&comfy.poll_interval_ms) {
         return Err(UibeniError::Profile(format!(
-            "ComfyUI poll_interval_ms must be 50..=10000, got {}",
+            "ComfyUI poll_interval_ms must be 10..=60000, got {}",
             comfy.poll_interval_ms
         )));
     }

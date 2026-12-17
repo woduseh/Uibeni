@@ -76,6 +76,8 @@ pub struct IngestItem {
     #[serde(default)]
     pub auto_stage: Option<bool>,
     #[serde(default)]
+    pub auto_lock: Option<bool>,
+    #[serde(default)]
     pub allow_multi_hop: Option<bool>,
 }
 
@@ -116,6 +118,8 @@ pub struct IngestResultItem {
     pub feathered: bool,
     pub alignment_offset: Option<[i32; 2]>,
     pub staged: bool,
+    #[serde(default)]
+    pub locked: bool,
     pub selection: SelectionState,
 }
 
@@ -287,6 +291,7 @@ struct ValidatedIngestSpec {
     feather_region: Option<CropRect>,
     feather_ratio: f32,
     auto_stage: bool,
+    auto_lock: bool,
 }
 
 struct PreparedIngestArtifact {
@@ -296,6 +301,7 @@ struct PreparedIngestArtifact {
     feathered: bool,
     alignment_offset: Option<[i32; 2]>,
     auto_stage: bool,
+    auto_lock: bool,
 }
 
 pub fn ingest_candidates(
@@ -311,11 +317,9 @@ pub fn ingest_candidates(
     let manifest = load_manifest(workspace_dir)?;
     let plan = resolve_slot_plan(&manifest)?;
     let mut store = AtelierStore::open(workspace_dir)?;
-    let selections = store.list_selections()?;
     let rt_dir = store.runtime_dir();
 
-    // Phase 1: Validate every item upfront (including locked-slot check for auto_stage)
-    // so no orphan files or partial DB rows are written on error.
+    // Phase 1: Validate every item upfront so no orphan files or partial DB rows are written on error.
     let mut specs = Vec::with_capacity(items.len());
     for item in items {
         let slot = plan
@@ -326,14 +330,8 @@ pub fn ingest_candidates(
                 UibeniError::NotFound(format!("slot '{}' not found in plan", item.slot_id))
             })?;
 
-        let auto_stage = item.auto_stage.unwrap_or(false);
-        if auto_stage {
-            if let Some(sel) = selections.get(&slot.id) {
-                if !sel.state.can_agent_update() {
-                    return Err(UibeniError::SlotLocked(slot.id.clone()));
-                }
-            }
-        }
+        let auto_lock = item.auto_lock.unwrap_or(false);
+        let auto_stage = item.auto_stage.unwrap_or(false) || auto_lock;
 
         let src_path = PathBuf::from(&item.image_path);
         if !src_path.is_file() {
@@ -354,9 +352,9 @@ pub fn ingest_candidates(
                     .and_then(|v| v.as_u64())
                     .unwrap_or(0) as u32,
             );
-            if parent_hop >= 1 && !item.allow_multi_hop.unwrap_or(false) {
+            if parent_hop >= 1 && !item.allow_multi_hop.unwrap_or(true) {
                 return Err(UibeniError::Manifest(format!(
-                    "parent candidate '{}' is already an edited candidate (generation_hop={}); edit from the original anchor or base candidate to prevent multi-hop degradation, or pass allow_multi_hop=true",
+                    "parent candidate '{}' is already an edited candidate (generation_hop={}); pass allow_multi_hop=true to permit chained edits",
                     cand.id, parent_hop
                 )));
             }
@@ -433,6 +431,7 @@ pub fn ingest_candidates(
             feather_region: item.feather_region.clone(),
             feather_ratio: item.feather_ratio.unwrap_or(0.12).clamp(0.02, 0.45),
             auto_stage,
+            auto_lock,
         });
     }
 
@@ -588,6 +587,7 @@ pub fn ingest_candidates(
                 feathered,
                 alignment_offset,
                 auto_stage: spec.auto_stage,
+                auto_lock: spec.auto_lock,
             })
         };
 
@@ -620,10 +620,10 @@ pub fn ingest_candidates(
         return Err(err);
     }
 
-    // Phase 3: Single atomic BEGIN IMMEDIATE commit for all candidates + auto_stage + promotion.
-    let tx_items: Vec<(CandidateRecord, bool)> = artifacts
+    // Phase 3: Single atomic BEGIN IMMEDIATE commit for all candidates + auto_stage/auto_lock + promotion.
+    let tx_items: Vec<(CandidateRecord, bool, bool)> = artifacts
         .iter()
-        .map(|a| (a.record.clone(), a.auto_stage))
+        .map(|a| (a.record.clone(), a.auto_stage, a.auto_lock))
         .collect();
     let (tx_results, total_promoted) = match store.insert_candidates_and_stage_batch(&tx_items) {
         Ok(ok) => ok,
@@ -650,6 +650,7 @@ pub fn ingest_candidates(
             feathered: art.feathered,
             alignment_offset: art.alignment_offset,
             staged: art.auto_stage,
+            locked: art.auto_lock,
             selection,
         });
     }
@@ -1257,7 +1258,8 @@ mod tests {
             }
         );
 
-        let multi_hop_err = ingest_candidates(
+        // Multi-hop is trusted by default while accurately tracking generation_hop=2.
+        let (hop2_ok, _) = ingest_candidates(
             dir.path(),
             &[IngestItem {
                 slot_id: "Char_Home_smile".to_string(),
@@ -1266,25 +1268,47 @@ mod tests {
                 ..Default::default()
             }],
         )
-        .expect_err("hop-2 must be blocked by default");
+        .expect("hop-2 must succeed by default under trust-first ingest");
+        assert_eq!(hop2_ok.items[0].generation_hop, 2);
+
+        // Explicit allow_multi_hop=false still enforces single-hop guard when requested.
+        let multi_hop_err = ingest_candidates(
+            dir.path(),
+            &[IngestItem {
+                slot_id: "Char_Home_smile".to_string(),
+                image_path: edited_path.to_string_lossy().to_string(),
+                parent_candidate_id: Some(first.candidate_id.clone()),
+                allow_multi_hop: Some(false),
+                ..Default::default()
+            }],
+        )
+        .expect_err("hop-2 must be blocked when allow_multi_hop=false");
         assert!(multi_hop_err.to_string().contains("generation_hop=1"));
 
+        // Failed validation in multi-item batch leaves zero DB/disk orphans.
         let cands_before = AtelierStore::open(dir.path())
             .unwrap()
             .list_candidates("Char_Home_smile", false)
             .unwrap()
             .len();
-        let locked_err = ingest_candidates(
+        let bad_err = ingest_candidates(
             dir.path(),
-            &[IngestItem {
-                slot_id: "Char_Home_smile".to_string(),
-                image_path: edited_path.to_string_lossy().to_string(),
-                auto_stage: Some(true),
-                ..Default::default()
-            }],
+            &[
+                IngestItem {
+                    slot_id: "Char_Home_smile".to_string(),
+                    image_path: edited_path.to_string_lossy().to_string(),
+                    auto_stage: Some(true),
+                    ..Default::default()
+                },
+                IngestItem {
+                    slot_id: "Nonexistent_Slot".to_string(),
+                    image_path: edited_path.to_string_lossy().to_string(),
+                    ..Default::default()
+                },
+            ],
         )
-        .expect_err("auto_stage=true must reject locked slot");
-        assert!(matches!(locked_err, UibeniError::SlotLocked(_)));
+        .expect_err("unknown slot in batch must fail upfront");
+        assert!(matches!(bad_err, UibeniError::NotFound(_)));
         let cands_after = AtelierStore::open(dir.path())
             .unwrap()
             .list_candidates("Char_Home_smile", false)

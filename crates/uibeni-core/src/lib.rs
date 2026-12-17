@@ -426,10 +426,8 @@ mod tests {
 
         let default_plan = handle_plan(&PlanRequest {
             workspace_dir: dir.path().to_string_lossy().to_string(),
-            profile: None,
-            slot_filter: None,
             preflight: true,
-            refresh_cache: false,
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(default_plan.total_slots, 9);
@@ -588,10 +586,8 @@ mod tests {
 
         let plan = handle_plan(&PlanRequest {
             workspace_dir: dir.path().to_string_lossy().to_string(),
-            profile: None,
-            slot_filter: None,
             preflight: true,
-            refresh_cache: false,
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(plan.total_slots, 9);
@@ -617,10 +613,8 @@ mod tests {
 
         let plan = handle_plan(&PlanRequest {
             workspace_dir: dir.path().to_string_lossy().to_string(),
-            profile: None,
-            slot_filter: None,
             preflight: true,
-            refresh_cache: false,
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(plan.total_slots, 12);
@@ -766,10 +760,8 @@ mod tests {
 
         let plan = handle_plan(&PlanRequest {
             workspace_dir: atelier_dir.path().to_string_lossy().to_string(),
-            profile: None,
-            slot_filter: None,
             preflight: true,
-            refresh_cache: false,
+            ..Default::default()
         })
         .unwrap();
         assert_eq!(plan.estimated_anlas_total, 0);

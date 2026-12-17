@@ -1,7 +1,7 @@
 use super::ReviewAction;
 use super::{
     batch::{finish_enqueued_batch, launch_worker, prepare_batch_jobs, BatchRequest},
-    WorkerLauncher, DEFAULT_MAX_IMAGES,
+    merge_slot_ids, WorkerLauncher,
 };
 use crate::{
     config::RuntimeConfig,
@@ -55,11 +55,23 @@ pub struct ReviewRequest {
     #[serde(default)]
     pub max_anlas: Option<u32>,
     #[serde(default)]
+    pub max_images: Option<usize>,
+    #[serde(default)]
     pub wait_ms: Option<u64>,
     #[serde(default)]
     pub profile: Option<String>,
     #[serde(default)]
+    pub all_staged: Option<bool>,
+    #[serde(default)]
+    pub all_locked: Option<bool>,
+    #[serde(default)]
     pub picks: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub locks: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub unlocks: Option<Vec<String>>,
+    #[serde(default)]
+    pub crop: Option<CropRect>,
     #[serde(default)]
     pub crops: Option<BTreeMap<String, CropRect>>,
     #[serde(default)]
@@ -86,6 +98,8 @@ pub struct ReviewRequest {
     pub feather_ratio: Option<f32>,
     #[serde(default)]
     pub auto_stage: Option<bool>,
+    #[serde(default)]
+    pub auto_lock: Option<bool>,
     #[serde(default)]
     pub allow_multi_hop: Option<bool>,
     #[serde(default)]
@@ -160,7 +174,10 @@ pub fn review_summary(req: &ReviewRequest) -> Result<Value> {
     } else {
         None
     };
-    let requested: BTreeSet<_> = req.slot_ids.iter().flatten().collect();
+    let merged_ids = merge_slot_ids(req.slot_id.as_deref(), req.slot_ids.as_deref());
+    let requested: Option<BTreeSet<&str>> = merged_ids
+        .as_ref()
+        .map(|ids| ids.iter().map(String::as_str).collect());
     let needle = req
         .slot_filter
         .as_deref()
@@ -171,11 +188,10 @@ pub fn review_summary(req: &ReviewRequest) -> Result<Value> {
         .slots
         .iter()
         .filter(|slot| {
-            let matches = if let Some(id) = &req.slot_id {
-                &slot.id == id
+            let matches = if let Some(ref set) = requested {
+                set.contains(slot.id.as_str())
             } else {
-                (requested.is_empty() || requested.contains(&slot.id))
-                    && (needle.is_empty() || slot.id.to_ascii_lowercase().contains(&needle))
+                needle.is_empty() || slot.id.to_ascii_lowercase().contains(&needle)
             };
             matches && impact.as_ref().is_none_or(|ids| ids.contains(&slot.id))
         })
@@ -290,11 +306,13 @@ fn reroll_request(req: &ReviewRequest, slot_ids: Vec<String>) -> BatchRequest {
         slot_ids: Some(slot_ids),
         samples_per_slot: req.samples_per_slot,
         max_anlas: req.max_anlas,
-        max_images: Some(DEFAULT_MAX_IMAGES),
+        max_images: req.max_images,
         wait_ms: req.wait_ms,
         seed: req.seed,
         slot_seeds: req.slot_seeds.clone(),
         params_override: req.params_override.clone(),
+        auto_stage: req.auto_stage,
+        auto_lock: req.auto_lock,
         ..Default::default()
     }
 }
@@ -423,6 +441,7 @@ pub fn handle_review(
                     feather_region: req.feather_region.clone(),
                     feather_ratio: req.feather_ratio,
                     auto_stage: req.auto_stage,
+                    auto_lock: req.auto_lock,
                     allow_multi_hop: req.allow_multi_hop,
                 }]
             };
@@ -453,6 +472,8 @@ pub fn handle_review(
                 "worker_started": worker_started,
             }))
         }
+        ReviewAction::Lock => handle_review_lock(ws, req, runtime, launcher),
+        ReviewAction::Unlock => handle_review_unlock(ws, req),
         ReviewAction::Reject => {
             let slot_id = req
                 .slot_id
@@ -516,11 +537,14 @@ pub fn handle_review(
             }))
         }
         ReviewAction::Reroll => {
-            let slot_id = req
-                .slot_id
-                .as_deref()
-                .ok_or_else(|| UibeniError::Manifest("reroll requires 'slot_id'".to_string()))?;
-            let batch_req = reroll_request(req, vec![slot_id.to_owned()]);
+            let target_slots = merge_slot_ids(req.slot_id.as_deref(), req.slot_ids.as_deref())
+                .filter(|ids| !ids.is_empty())
+                .ok_or_else(|| {
+                    UibeniError::Manifest(
+                        "reroll requires 'slot_id' or non-empty 'slot_ids'".to_string(),
+                    )
+                })?;
+            let batch_req = reroll_request(req, target_slots.clone());
             let mut store = AtelierStore::open(ws)?;
             let selections = store.list_selections()?;
             let Some(prepared) = prepare_batch_jobs(ws, &batch_req, &selections)? else {
@@ -531,11 +555,8 @@ pub fn handle_review(
                     "counts": store.queue_counts(None)?,
                 }));
             };
-            let inserted = store.clear_staged_and_enqueue_batch(
-                &[slot_id.to_string()],
-                &prepared.jobs,
-                true,
-            )?;
+            let inserted =
+                store.clear_staged_and_enqueue_batch(&target_slots, &prepared.jobs, true)?;
             finish_enqueued_batch(
                 ws,
                 &store,
@@ -603,6 +624,109 @@ pub fn handle_review(
     }
 }
 
+fn handle_review_lock(
+    ws: &Path,
+    req: &ReviewRequest,
+    runtime: &RuntimeConfig,
+    launcher: &WorkerLauncher,
+) -> Result<Value> {
+    let mut store = AtelierStore::open(ws)?;
+    let all_staged = req.all_staged.unwrap_or(false);
+    let target_ids = merge_slot_ids(req.slot_id.as_deref(), req.slot_ids.as_deref());
+
+    let mut locks_map = req.locks.clone().unwrap_or_default();
+    if all_staged {
+        for (slot_id, sel) in store.list_selections()? {
+            if matches!(sel.state, SelectionState::Staged { .. }) {
+                locks_map.entry(slot_id).or_default();
+            }
+        }
+    }
+    if let Some(ref ids) = target_ids {
+        let raw_cid = req.candidate_id.clone().unwrap_or_default();
+        for sid in ids {
+            locks_map
+                .entry(sid.clone())
+                .or_insert_with(|| raw_cid.clone());
+        }
+    }
+
+    let mut crops_map = req.crops.clone().unwrap_or_default();
+    if let Some(ref single_crop) = req.crop {
+        let crop_targets: Vec<String> = if let Some(ref ids) = target_ids {
+            ids.clone()
+        } else {
+            locks_map.keys().cloned().collect()
+        };
+        for sid in crop_targets {
+            crops_map.entry(sid).or_insert_with(|| single_crop.clone());
+        }
+    }
+
+    if !all_staged && locks_map.is_empty() && crops_map.is_empty() {
+        return Err(UibeniError::Manifest(
+            "lock requires 'all_staged: true', 'locks', 'slot_id', or 'slot_ids'".to_string(),
+        ));
+    }
+
+    let tx_out = store.apply_review_decision(&ReviewDecisionTxInput {
+        locks: locks_map,
+        crops: crops_map,
+        by_agent: true,
+        ..Default::default()
+    })?;
+    let worker_started = if tx_out.promoted_waiting_jobs > 0 && !store.is_paused()? {
+        launch_worker(ws, runtime, launcher)?
+    } else {
+        false
+    };
+    Ok(json!({
+        "locked_count": tx_out.locked_count,
+        "cropped_count": tx_out.cropped_count,
+        "promoted_waiting_jobs": tx_out.promoted_waiting_jobs,
+        "worker_started": worker_started,
+        "selections": tx_out.selections,
+    }))
+}
+
+fn handle_review_unlock(ws: &Path, req: &ReviewRequest) -> Result<Value> {
+    let mut store = AtelierStore::open(ws)?;
+    let all_locked = req.all_locked.unwrap_or(false);
+    let target_ids = merge_slot_ids(req.slot_id.as_deref(), req.slot_ids.as_deref());
+
+    let mut unlocks = Vec::new();
+    if all_locked {
+        for (slot_id, sel) in store.list_selections()? {
+            if matches!(sel.state, SelectionState::Locked { .. }) {
+                unlocks.push(slot_id);
+            }
+        }
+    }
+    if let Some(ids) = target_ids {
+        for sid in ids {
+            if !unlocks.iter().any(|existing| existing == &sid) {
+                unlocks.push(sid);
+            }
+        }
+    }
+
+    if !all_locked && unlocks.is_empty() {
+        return Err(UibeniError::Manifest(
+            "unlock requires 'all_locked: true', 'slot_id', or 'slot_ids'".to_string(),
+        ));
+    }
+
+    let tx_out = store.apply_review_decision(&ReviewDecisionTxInput {
+        unlocks,
+        by_agent: true,
+        ..Default::default()
+    })?;
+    Ok(json!({
+        "unlocked_count": tx_out.unlocked_count,
+        "selections": tx_out.selections,
+    }))
+}
+
 fn handle_review_decide(
     ws: &Path,
     req: &ReviewRequest,
@@ -628,8 +752,10 @@ fn handle_review_decide(
     };
 
     let tx_input = ReviewDecisionTxInput {
+        unlocks: req.unlocks.clone().unwrap_or_default(),
         rejects: req.rejects.clone().unwrap_or_default(),
         picks: req.picks.clone().unwrap_or_default(),
+        locks: req.locks.clone().unwrap_or_default(),
         crops: req.crops.clone().unwrap_or_default(),
         reroll_slots: reroll_list,
         reroll_jobs: prepared_reroll
@@ -663,6 +789,8 @@ fn handle_review_decide(
         };
         return Ok(json!({
             "staged_count": tx_out.staged_count,
+            "locked_count": tx_out.locked_count,
+            "unlocked_count": tx_out.unlocked_count,
             "cropped_count": tx_out.cropped_count,
             "rejected_count": tx_out.rejected_count,
             "promoted_waiting_jobs": tx_out.promoted_waiting_jobs,
@@ -680,6 +808,8 @@ fn handle_review_decide(
 
     Ok(json!({
         "staged_count": tx_out.staged_count,
+        "locked_count": tx_out.locked_count,
+        "unlocked_count": tx_out.unlocked_count,
         "cropped_count": tx_out.cropped_count,
         "rejected_count": tx_out.rejected_count,
         "promoted_waiting_jobs": tx_out.promoted_waiting_jobs,

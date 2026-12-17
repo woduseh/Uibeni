@@ -1,6 +1,6 @@
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::BTreeSet,
     fs,
     path::{Path, PathBuf},
 };
@@ -18,7 +18,7 @@ use uibeni_core::{
         handle_plan_cached, handle_review, BatchCommand, BatchRequest, ExplainPlanRequest,
         PlanRequest, ReviewCommand, ReviewRequest, WorkerLauncher, DEFAULT_MAX_IMAGES,
     },
-    store::{AtelierStore, CandidateRecord, CropRect},
+    store::{AtelierStore, CandidateRecord},
     worker::WorkerOptions,
     InitPreset,
 };
@@ -415,10 +415,7 @@ fn read_only_service_commands_create_no_runtime_dir() {
     handle_plan_cached(
         &PlanRequest {
             workspace_dir: ws.clone(),
-            profile: None,
-            slot_filter: None,
-            preflight: false,
-            refresh_cache: false,
+            ..Default::default()
         },
         None,
         &mut cache,
@@ -475,10 +472,8 @@ fn read_only_service_commands_create_no_runtime_dir() {
         &ExportOptions {
             include_staged: true,
             dry_run: true,
-            slot_ids: None,
-            force: false,
-            prune_orphans: false,
             write_lockfile: false,
+            ..Default::default()
         },
     )
     .unwrap();
@@ -510,18 +505,36 @@ fn safety_guardrails_defaults_and_batch_limits() {
         "http://127.0.0.1:8188".into(),
     );
 
-    let batch_err = handle_batch(
+    // Omitted max_images trusts the agent and does not cap large batches.
+    let large_ok = handle_batch(
         &BatchRequest {
             workspace_dir: ws.clone(),
             action: uibeni_core::service::BatchAction::Enqueue,
-            slot_ids: Some(vec!["Char_Home_Default".into()]),
+            slot_id: Some("Char_Home_Default".into()),
             samples_per_slot: Some(DEFAULT_MAX_IMAGES + 1),
             ..Default::default()
         },
         &rt,
         &WorkerLauncher::None,
     )
-    .expect_err("enqueue above DEFAULT_MAX_IMAGES must fail");
+    .expect("omitted max_images must allow >64 images cleanly");
+    assert_eq!(large_ok["enqueued"], json!(65));
+    assert!(large_ok["max_anlas"].is_null());
+
+    // Explicit max_images is strictly enforced.
+    let batch_err = handle_batch(
+        &BatchRequest {
+            workspace_dir: ws.clone(),
+            action: uibeni_core::service::BatchAction::Enqueue,
+            slot_ids: Some(vec!["Char_Home_Default".into()]),
+            samples_per_slot: Some(DEFAULT_MAX_IMAGES + 1),
+            max_images: Some(DEFAULT_MAX_IMAGES),
+            ..Default::default()
+        },
+        &rt,
+        &WorkerLauncher::None,
+    )
+    .expect_err("enqueue above explicit max_images must fail");
     assert!(
         matches!(
             batch_err,
@@ -539,12 +552,13 @@ fn safety_guardrails_defaults_and_batch_limits() {
     )
     .unwrap();
 
-    let budget_err = handle_batch(
+    // Omitted max_anlas allows paid runs transparently while reporting estimated_anlas.
+    let paid_ok = handle_batch(
         &BatchRequest {
             workspace_dir: ws.clone(),
             action: uibeni_core::service::BatchAction::Enqueue,
             profile: Some("profiles/paid.yaml".into()),
-            slot_ids: Some(vec!["Char_Home_Default".into()]),
+            slot_id: Some("Char_Home_Default".into()),
             samples_per_slot: Some(1),
             max_anlas: None,
             ..Default::default()
@@ -552,7 +566,24 @@ fn safety_guardrails_defaults_and_batch_limits() {
         &rt,
         &WorkerLauncher::None,
     )
-    .expect_err("default max_anlas must block paid enqueue");
+    .expect("omitted max_anlas must trust agent while reporting estimated_anlas");
+    assert!(paid_ok["estimated_anlas"].as_u64().unwrap() > 0);
+
+    // Explicit max_anlas: Some(0) strictly blocks paid enqueue.
+    let budget_err = handle_batch(
+        &BatchRequest {
+            workspace_dir: ws.clone(),
+            action: uibeni_core::service::BatchAction::Enqueue,
+            profile: Some("profiles/paid.yaml".into()),
+            slot_ids: Some(vec!["Char_Home_Default".into()]),
+            samples_per_slot: Some(1),
+            max_anlas: Some(0),
+            ..Default::default()
+        },
+        &rt,
+        &WorkerLauncher::None,
+    )
+    .expect_err("explicit max_anlas=0 must block paid enqueue");
     assert!(
         matches!(budget_err, UibeniError::BudgetExceeded { max_anlas: 0, .. }),
         "unexpected enqueue budget error: {budget_err}"
@@ -582,12 +613,13 @@ fn safety_guardrails_defaults_and_batch_limits() {
             profile: Some("profiles/nai_v5.yaml".into()),
             slot_ids: Some(vec!["Char_Home_Default".into()]),
             samples_per_slot: Some(DEFAULT_MAX_IMAGES + 1),
+            max_images: Some(DEFAULT_MAX_IMAGES),
             ..Default::default()
         },
         &rt,
         &WorkerLauncher::None,
     )
-    .expect_err("refine above DEFAULT_MAX_IMAGES must fail");
+    .expect_err("refine above explicit max_images must fail");
     assert!(matches!(
         refine_limit_err,
         UibeniError::BatchLimitExceeded {
@@ -603,50 +635,23 @@ fn safety_guardrails_defaults_and_batch_limits() {
             profile: Some("profiles/paid.yaml".into()),
             slot_ids: Some(vec!["Char_Home_Default".into()]),
             samples_per_slot: Some(1),
-            max_anlas: None,
+            max_anlas: Some(0),
             ..Default::default()
         },
         &rt,
         &WorkerLauncher::None,
     )
-    .expect_err("default max_anlas must block paid refine");
+    .expect_err("explicit max_anlas=0 must block paid refine");
     assert!(matches!(
         refine_budget_err,
         UibeniError::BudgetExceeded { max_anlas: 0, .. }
     ));
 }
 
-fn batch_command_blocks_locked_slot(cmd: &BatchCommand) -> bool {
-    match cmd {
-        BatchCommand::Enqueue { .. } | BatchCommand::Refine { .. } => true,
-        BatchCommand::Status { .. }
-        | BatchCommand::Pause { .. }
-        | BatchCommand::Resume { .. }
-        | BatchCommand::Cancel { .. }
-        | BatchCommand::Recover { .. } => false,
-    }
-}
-
-fn review_command_blocks_locked_slot(cmd: &ReviewCommand) -> bool {
-    match cmd {
-        ReviewCommand::StagePick { .. }
-        | ReviewCommand::Reject { .. }
-        | ReviewCommand::Unreject { .. }
-        | ReviewCommand::Reroll { .. }
-        | ReviewCommand::Decide { .. }
-        | ReviewCommand::Ingest { .. } => true,
-        ReviewCommand::Summary { .. }
-        | ReviewCommand::ContactSheet { .. }
-        | ReviewCommand::Lookbook { .. }
-        | ReviewCommand::StagePreview { .. }
-        | ReviewCommand::PrepareEdit { .. } => false,
-    }
-}
-
 #[test]
-fn locked_slot_blocks_all_agent_mutation_paths() {
+fn locked_slot_protects_implicit_sweeps_and_winner_while_trusting_explicit_agent_actions() {
     let dir = tempdir().unwrap();
-    init_workspace(dir.path(), "LockGuardMatrix").unwrap();
+    init_workspace(dir.path(), "LockTrustMatrix").unwrap();
     let ws = dir.path().to_string_lossy().to_string();
     let rt = RuntimeConfig::for_tests(
         "https://image.novelai.net".into(),
@@ -670,8 +675,8 @@ fn locked_slot_blocks_all_agent_mutation_paths() {
 
     let mut store = AtelierStore::open(dir.path()).unwrap();
     for (id, rel, rejected) in [
-        ("c1", ".uibeni/candidates/Char_Home_Default/c1.png", false),
-        ("c2", ".uibeni/candidates/Char_Home_Default/c2.png", true),
+        ("c1", "candidates/Char_Home_Default/c1.png", false),
+        ("c2", "candidates/Char_Home_Default/c2.png", true),
     ] {
         store
             .insert_candidate_standalone(&make_candidate(id, slot, rel, rejected, "final"))
@@ -680,139 +685,131 @@ fn locked_slot_blocks_all_agent_mutation_paths() {
     store.lock_pick(slot, "c1").unwrap();
     drop(store);
 
-    let batch_commands: Vec<BatchCommand> = vec![
-        serde_json::from_value(json!({
-            "action": "enqueue",
-            "workspace_dir": ws,
-            "slot_ids": [slot],
-            "samples_per_slot": 1
-        }))
-        .unwrap(),
-        serde_json::from_value(json!({
-            "action": "refine",
-            "workspace_dir": ws,
-            "profile": "profiles/nai_v5.yaml",
-            "slot_ids": [slot],
-            "samples_per_slot": 1
-        }))
-        .unwrap(),
-    ];
-    for cmd in batch_commands {
-        assert!(batch_command_blocks_locked_slot(&cmd));
-        let err = dispatch_batch_command(cmd, &rt, &WorkerLauncher::None)
-            .expect_err("mutating BatchCommand must reject locked slot");
-        assert!(
-            matches!(err, UibeniError::SlotLocked(ref s) if s == slot),
-            "unexpected BatchCommand error: {err}"
-        );
-    }
-
-    let ext_edit_str = ext_edit.to_string_lossy().to_string();
-    let mut picks = BTreeMap::new();
-    picks.insert(slot.to_string(), "c1".to_string());
-    let mut rejects = BTreeMap::new();
-    rejects.insert(slot.to_string(), vec!["c1".to_string()]);
-    let mut crops = BTreeMap::new();
-    crops.insert(
-        slot.to_string(),
-        CropRect {
-            x: 0.0,
-            y: 0.0,
-            w: 0.5,
-            h: 0.5,
-        },
+    // 1. Implicit bulk enqueue (slot_ids omitted) must skip locked slots.
+    let implicit_enq: BatchCommand = serde_json::from_value(json!({
+        "action": "enqueue",
+        "workspace_dir": ws,
+        "samples_per_slot": 1
+    }))
+    .unwrap();
+    let implicit_res = dispatch_batch_command(implicit_enq, &rt, &WorkerLauncher::None).unwrap();
+    assert!(
+        !implicit_res["jobs"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|j| j["slot_id"] == json!(slot)),
+        "implicit bulk enqueue must skip locked slots"
     );
 
-    let review_commands: Vec<ReviewCommand> = vec![
-        serde_json::from_value(json!({
-            "action": "stage_pick",
-            "workspace_dir": ws,
-            "slot_id": slot,
-            "candidate_id": "c1"
-        }))
-        .unwrap(),
-        serde_json::from_value(json!({
+    // 2. Implicit bulk refine (slot_ids omitted) must also skip locked slots.
+    let implicit_ref: BatchCommand = serde_json::from_value(json!({
+        "action": "refine",
+        "workspace_dir": ws,
+        "profile": "profiles/nai_v5.yaml",
+        "samples_per_slot": 1
+    }))
+    .unwrap();
+    let implicit_ref_res =
+        dispatch_batch_command(implicit_ref, &rt, &WorkerLauncher::None).unwrap();
+    assert_eq!(implicit_ref_res["enqueued"], json!(0));
+
+    // 3. Rejecting the currently locked winner candidate directly is still blocked.
+    for cmd in [
+        serde_json::from_value::<ReviewCommand>(json!({
             "action": "reject",
             "workspace_dir": ws,
             "slot_id": slot,
             "candidate_id": "c1"
         }))
         .unwrap(),
-        serde_json::from_value(json!({
-            "action": "unreject",
-            "workspace_dir": ws,
-            "slot_id": slot,
-            "candidate_id": "c2"
-        }))
-        .unwrap(),
-        serde_json::from_value(json!({
-            "action": "reroll",
-            "workspace_dir": ws,
-            "slot_id": slot,
-            "samples_per_slot": 1
-        }))
-        .unwrap(),
-        serde_json::from_value(json!({
+        serde_json::from_value::<ReviewCommand>(json!({
             "action": "decide",
             "workspace_dir": ws,
-            "picks": picks
+            "rejects": { slot: ["c1"] }
         }))
         .unwrap(),
-        serde_json::from_value(json!({
-            "action": "decide",
-            "workspace_dir": ws,
-            "rejects": rejects
-        }))
-        .unwrap(),
-        serde_json::from_value(json!({
-            "action": "decide",
-            "workspace_dir": ws,
-            "crops": crops
-        }))
-        .unwrap(),
-        serde_json::from_value(json!({
-            "action": "decide",
-            "workspace_dir": ws,
-            "reroll_slots": [slot]
-        }))
-        .unwrap(),
-        serde_json::from_value(json!({
-            "action": "ingest",
-            "workspace_dir": ws,
-            "slot_id": slot,
-            "image_path": ext_edit_str,
-            "auto_stage": true
-        }))
-        .unwrap(),
-    ];
-    for cmd in review_commands {
-        assert!(review_command_blocks_locked_slot(&cmd));
+    ] {
         let err = dispatch_review_command(cmd, &rt, &WorkerLauncher::None)
-            .expect_err("mutating ReviewCommand must reject locked slot");
-        assert!(
-            matches!(err, UibeniError::SlotLocked(ref s) if s == slot),
-            "unexpected ReviewCommand error: {err}"
-        );
+            .expect_err("rejecting locked winner without unlock/replacement must fail");
+        assert!(matches!(err, UibeniError::SlotLocked(ref s) if s == slot));
     }
 
-    let ingest_only: ReviewCommand = serde_json::from_value(json!({
+    // 4. Non-winner cleanup, unreject, crop, lock, unlock, ingest, and explicit enqueue/reroll work seamlessly.
+    let unreject_cmd: ReviewCommand = serde_json::from_value(json!({
+        "action": "unreject",
+        "workspace_dir": ws,
+        "slot_id": slot,
+        "candidate_id": "c2"
+    }))
+    .unwrap();
+    let unrej_res = dispatch_review_command(unreject_cmd, &rt, &WorkerLauncher::None).unwrap();
+    assert_eq!(unrej_res["restored_count"], json!(1));
+
+    let crop_cmd: ReviewCommand = serde_json::from_value(json!({
+        "action": "decide",
+        "workspace_dir": ws,
+        "crops": { slot: { "x": 0.1, "y": 0.1, "w": 0.8, "h": 0.8 } }
+    }))
+    .unwrap();
+    let crop_res = dispatch_review_command(crop_cmd, &rt, &WorkerLauncher::None).unwrap();
+    assert_eq!(crop_res["cropped_count"], json!(1));
+    assert_eq!(
+        crop_res["selections"][slot]["state"]["state"],
+        json!("locked")
+    );
+
+    let unlock_cmd: ReviewCommand = serde_json::from_value(json!({
+        "action": "unlock",
+        "workspace_dir": ws,
+        "slot_id": slot
+    }))
+    .unwrap();
+    let unlock_res = dispatch_review_command(unlock_cmd, &rt, &WorkerLauncher::None).unwrap();
+    assert_eq!(unlock_res["unlocked_count"], json!(1));
+    assert_eq!(
+        unlock_res["selections"][slot]["state"]["state"],
+        json!("staged")
+    );
+
+    let relock_cmd: ReviewCommand = serde_json::from_value(json!({
+        "action": "lock",
+        "workspace_dir": ws,
+        "slot_id": slot,
+        "candidate_id": "c2"
+    }))
+    .unwrap();
+    let relock_res = dispatch_review_command(relock_cmd, &rt, &WorkerLauncher::None).unwrap();
+    assert_eq!(relock_res["locked_count"], json!(1));
+    assert_eq!(
+        relock_res["selections"][slot]["state"]["candidate_id"],
+        json!("c2")
+    );
+
+    let ext_edit_str = ext_edit.to_string_lossy().to_string();
+    let ingest_lock: ReviewCommand = serde_json::from_value(json!({
         "action": "ingest",
         "workspace_dir": ws,
         "slot_id": slot,
         "image_path": ext_edit_str,
-        "auto_stage": false
+        "auto_lock": true
     }))
     .unwrap();
-    dispatch_review_command(ingest_only, &rt, &WorkerLauncher::None)
-        .expect("ingest with auto_stage=false may archive a candidate without altering lock");
+    let ing_res = dispatch_review_command(ingest_lock, &rt, &WorkerLauncher::None).unwrap();
+    assert_eq!(ing_res["items"][0]["locked"], json!(true));
+    assert_eq!(ing_res["items"][0]["selection"]["state"], json!("locked"));
+
+    let explicit_reroll: ReviewCommand = serde_json::from_value(json!({
+        "action": "reroll",
+        "workspace_dir": ws,
+        "slot_id": slot,
+        "samples_per_slot": 1
+    }))
+    .unwrap();
+    let reroll_res = dispatch_review_command(explicit_reroll, &rt, &WorkerLauncher::None).unwrap();
+    assert_eq!(reroll_res["enqueued"], json!(1));
     let ro = AtelierStore::open_read_only(dir.path()).unwrap().unwrap();
-    assert_eq!(
-        ro.get_selection(slot).unwrap().state,
-        SelectionState::Locked {
-            candidate_id: "c1".into()
-        },
-        "ingest(auto_stage=false) must preserve Locked selection untouched"
-    );
+    assert_eq!(ro.get_selection(slot).unwrap().state, SelectionState::Empty);
 }
 
 #[test]

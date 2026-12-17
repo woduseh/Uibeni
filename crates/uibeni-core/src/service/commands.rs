@@ -34,9 +34,13 @@ pub struct EnvRequest {
 pub struct ExportRequest {
     pub workspace_dir: String,
     #[serde(default)]
+    pub target_dir: Option<String>,
+    #[serde(default = "default_true")]
     pub include_staged: bool,
     #[serde(default)]
     pub dry_run: bool,
+    #[serde(default)]
+    pub slot_id: Option<String>,
     #[serde(default)]
     pub slot_ids: Option<Vec<String>>,
     #[serde(default)]
@@ -51,8 +55,10 @@ impl Default for ExportRequest {
     fn default() -> Self {
         Self {
             workspace_dir: String::new(),
-            include_staged: false,
+            target_dir: None,
+            include_staged: true,
             dry_run: false,
+            slot_id: None,
             slot_ids: None,
             force: false,
             prune_orphans: false,
@@ -127,6 +133,10 @@ pub enum PlanCommand {
         #[serde(default)]
         profile: Option<String>,
         #[serde(default)]
+        slot_id: Option<String>,
+        #[serde(default)]
+        slot_ids: Option<Vec<String>>,
+        #[serde(default)]
         slot_filter: Option<String>,
         #[serde(default)]
         preflight: bool,
@@ -135,6 +145,8 @@ pub enum PlanCommand {
         workspace_dir: String,
         #[serde(default)]
         profile: Option<String>,
+        #[serde(default)]
+        slot_id: Option<String>,
         #[serde(default)]
         slot_ids: Option<Vec<String>>,
         #[serde(default)]
@@ -152,6 +164,7 @@ service_commands! { BatchCommand, BatchAction, BatchRequest, Status;
     Enqueue {
         workspace_dir: String,
         profile: Option<String>,
+        slot_id: Option<String>,
         slot_ids: Option<Vec<String>>,
         samples_per_slot: Option<usize>,
         max_anlas: Option<u32>,
@@ -162,10 +175,12 @@ service_commands! { BatchCommand, BatchAction, BatchRequest, Status;
         slot_seeds: Option<BTreeMap<String, u64>>,
         params_override: Option<JobParamsOverride>,
         auto_stage: Option<bool>,
+        auto_lock: Option<bool>,
     },
     Refine {
         workspace_dir: String,
         profile: Option<String>,
+        slot_id: Option<String>,
         slot_ids: Option<Vec<String>>,
         samples_per_slot: Option<usize>,
         max_anlas: Option<u32>,
@@ -175,10 +190,13 @@ service_commands! { BatchCommand, BatchAction, BatchRequest, Status;
         slot_seeds: Option<BTreeMap<String, u64>>,
         params_override: Option<JobParamsOverride>,
         auto_stage: Option<bool>,
+        auto_lock: Option<bool>,
     },
     Status {
         workspace_dir: String,
         batch_id: Option<String>,
+        slot_id: Option<String>,
+        slot_ids: Option<Vec<String>>,
     },
     Pause {
         workspace_dir: String,
@@ -191,11 +209,13 @@ service_commands! { BatchCommand, BatchAction, BatchRequest, Status;
     Cancel {
         workspace_dir: String,
         batch_id: Option<String>,
+        slot_id: Option<String>,
         slot_ids: Option<Vec<String>>,
     },
     Recover {
         workspace_dir: String,
         batch_id: Option<String>,
+        slot_id: Option<String>,
         slot_ids: Option<Vec<String>>,
         acknowledge_discard: Option<bool>,
     },
@@ -254,6 +274,22 @@ service_commands! { ReviewCommand, ReviewAction, ReviewRequest, Summary;
         slot_id: String,
         candidate_id: String,
     },
+    Lock {
+        workspace_dir: String,
+        all_staged: Option<bool>,
+        slot_id: Option<String>,
+        slot_ids: Option<Vec<String>>,
+        candidate_id: Option<String>,
+        locks: Option<BTreeMap<String, String>>,
+        crop: Option<CropRect>,
+        crops: Option<BTreeMap<String, CropRect>>,
+    },
+    Unlock {
+        workspace_dir: String,
+        all_locked: Option<bool>,
+        slot_id: Option<String>,
+        slot_ids: Option<Vec<String>>,
+    },
     Reject {
         workspace_dir: String,
         slot_id: String,
@@ -268,28 +304,37 @@ service_commands! { ReviewCommand, ReviewAction, ReviewRequest, Summary;
     },
     Reroll {
         workspace_dir: String,
-        slot_id: String,
+        slot_id: Option<String>,
+        slot_ids: Option<Vec<String>>,
         profile: Option<String>,
         samples_per_slot: Option<usize>,
         max_anlas: Option<u32>,
+        max_images: Option<usize>,
         wait_ms: Option<u64>,
         seed: Option<u64>,
         slot_seeds: Option<BTreeMap<String, u64>>,
         params_override: Option<JobParamsOverride>,
+        auto_stage: Option<bool>,
+        auto_lock: Option<bool>,
     },
     Decide {
         workspace_dir: String,
         picks: Option<BTreeMap<String, String>>,
+        locks: Option<BTreeMap<String, String>>,
+        unlocks: Option<Vec<String>>,
         crops: Option<BTreeMap<String, CropRect>>,
         rejects: Option<BTreeMap<String, Vec<String>>>,
         reroll_slots: Option<Vec<String>>,
         profile: Option<String>,
         samples_per_slot: Option<usize>,
         max_anlas: Option<u32>,
+        max_images: Option<usize>,
         wait_ms: Option<u64>,
         seed: Option<u64>,
         slot_seeds: Option<BTreeMap<String, u64>>,
         params_override: Option<JobParamsOverride>,
+        auto_stage: Option<bool>,
+        auto_lock: Option<bool>,
     },
     PrepareEdit {
         workspace_dir: String,
@@ -311,6 +356,7 @@ service_commands! { ReviewCommand, ReviewAction, ReviewRequest, Summary;
         feather_region: Option<CropRect>,
         feather_ratio: Option<f32>,
         auto_stage: Option<bool>,
+        auto_lock: Option<bool>,
         allow_multi_hop: Option<bool>,
     },
 }
@@ -351,13 +397,17 @@ pub fn dispatch_plan_command(
         PlanCommand::Plan {
             workspace_dir,
             profile,
+            slot_id,
+            slot_ids,
             slot_filter,
             preflight,
         } => {
+            let merged_ids = super::merge_slot_ids(slot_id.as_deref(), slot_ids.as_deref());
             let plan = handle_plan_cached(
                 &PlanRequest {
                     workspace_dir,
                     profile,
+                    slot_ids: merged_ids,
                     slot_filter,
                     preflight,
                     refresh_cache: false,
@@ -370,15 +420,17 @@ pub fn dispatch_plan_command(
         PlanCommand::Explain {
             workspace_dir,
             profile,
+            slot_id,
             slot_ids,
             slot_filter,
             lint_tags,
         } => {
+            let merged_ids = super::merge_slot_ids(slot_id.as_deref(), slot_ids.as_deref());
             let report = handle_explain_plan_cached(
                 &ExplainPlanRequest {
                     workspace_dir,
                     profile,
-                    slot_ids,
+                    slot_ids: merged_ids,
                     slot_filter,
                     lint_tags,
                 },

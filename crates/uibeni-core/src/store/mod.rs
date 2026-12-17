@@ -118,6 +118,26 @@ impl CropRect {
     }
 }
 
+pub fn deserialize_optional_crop_rect<'de, D>(
+    deserializer: D,
+) -> std::result::Result<Option<CropRect>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum CropRectInput {
+        Object(CropRect),
+        Tuple([f64; 4]),
+    }
+
+    let opt = Option::<CropRectInput>::deserialize(deserializer)?;
+    Ok(opt.map(|input| match input {
+        CropRectInput::Object(rect) => rect,
+        CropRectInput::Tuple([x, y, w, h]) => CropRect { x, y, w, h },
+    }))
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -131,6 +151,22 @@ pub struct JobParamsOverride {
     pub denoise: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub strength: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noise: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cfg_rescale: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sampler: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noise_schedule: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub variety_plus: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub height: Option<u32>,
 }
 
 impl JobParamsOverride {
@@ -139,13 +175,21 @@ impl JobParamsOverride {
             && self.cfg.is_none()
             && self.denoise.is_none()
             && self.strength.is_none()
+            && self.noise.is_none()
+            && self.steps.is_none()
+            && self.cfg_rescale.is_none()
+            && self.sampler.is_none()
+            && self.noise_schedule.is_none()
+            && self.variety_plus.is_none()
+            && self.width.is_none()
+            && self.height.is_none()
     }
 
     pub fn validate(&self) -> Result<()> {
         if let Some(v) = self.scale {
-            if !v.is_finite() || !(0.0..=10.0).contains(&v) {
+            if !v.is_finite() || !(0.0..=30.0).contains(&v) {
                 return Err(UibeniError::Manifest(format!(
-                    "params_override.scale must be 0.0..=10.0, got {v}"
+                    "params_override.scale must be 0.0..=30.0, got {v}"
                 )));
             }
         }
@@ -167,6 +211,55 @@ impl JobParamsOverride {
             if !v.is_finite() || !(0.01..=0.99).contains(&v) {
                 return Err(UibeniError::Manifest(format!(
                     "params_override.strength must be 0.01..=0.99, got {v}"
+                )));
+            }
+        }
+        if let Some(v) = self.noise {
+            if !v.is_finite() || !(0.0..=0.99).contains(&v) {
+                return Err(UibeniError::Manifest(format!(
+                    "params_override.noise must be 0.0..=0.99, got {v}"
+                )));
+            }
+        }
+        if let Some(v) = self.steps {
+            if !(1..=150).contains(&v) {
+                return Err(UibeniError::Manifest(format!(
+                    "params_override.steps must be 1..=150, got {v}"
+                )));
+            }
+        }
+        if let Some(v) = self.cfg_rescale {
+            if !v.is_finite() || !(0.0..=1.0).contains(&v) {
+                return Err(UibeniError::Manifest(format!(
+                    "params_override.cfg_rescale must be 0.0..=1.0, got {v}"
+                )));
+            }
+        }
+        if let Some(ref s) = self.sampler {
+            if s.trim().is_empty() || s.len() > 64 || !s.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err(UibeniError::Manifest(format!(
+                    "params_override.sampler is invalid: '{s}'"
+                )));
+            }
+        }
+        if let Some(ref ns) = self.noise_schedule {
+            if ns.trim().is_empty() || ns.len() > 64 || !ns.bytes().all(|b| b.is_ascii_graphic()) {
+                return Err(UibeniError::Manifest(format!(
+                    "params_override.noise_schedule is invalid: '{ns}'"
+                )));
+            }
+        }
+        if let Some(w) = self.width {
+            if !(64..=4096).contains(&w) {
+                return Err(UibeniError::Manifest(format!(
+                    "params_override.width must be 64..=4096, got {w}"
+                )));
+            }
+        }
+        if let Some(h) = self.height {
+            if !(64..=4096).contains(&h) {
+                return Err(UibeniError::Manifest(format!(
+                    "params_override.height must be 64..=4096, got {h}"
                 )));
             }
         }
@@ -209,6 +302,8 @@ pub struct JobRecord {
     pub params_override: Option<JobParamsOverride>,
     #[serde(default)]
     pub auto_stage: bool,
+    #[serde(default)]
+    pub auto_lock: bool,
     pub remote_job_id: Option<String>,
     pub candidate_id: Option<String>,
     pub error_code: Option<String>,
@@ -238,6 +333,7 @@ pub struct NewJobInput {
     pub parent_candidate_id: Option<String>,
     pub params_override: Option<JobParamsOverride>,
     pub auto_stage: bool,
+    pub auto_lock: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -363,8 +459,10 @@ pub struct UploadCacheRecord {
 
 #[derive(Debug, Clone, Default)]
 pub struct ReviewDecisionTxInput {
+    pub unlocks: Vec<String>,
     pub rejects: BTreeMap<String, Vec<String>>,
     pub picks: BTreeMap<String, String>,
+    pub locks: BTreeMap<String, String>,
     pub crops: BTreeMap<String, CropRect>,
     pub reroll_slots: Vec<String>,
     pub reroll_jobs: Vec<NewJobInput>,
@@ -373,8 +471,10 @@ pub struct ReviewDecisionTxInput {
 
 #[derive(Debug, Clone)]
 pub struct ReviewDecisionTxOutput {
+    pub unlocked_count: usize,
     pub rejected_count: usize,
     pub staged_count: usize,
+    pub locked_count: usize,
     pub cropped_count: usize,
     pub promoted_waiting_jobs: usize,
     pub selections: BTreeMap<String, SelectionRecord>,
@@ -968,7 +1068,8 @@ pub(super) fn row_to_job(row: &rusqlite::Row<'_>) -> rusqlite::Result<JobRecord>
         stage: row.get("stage")?,
         parent_candidate_id: row.get("parent_candidate_id")?,
         params_override,
-        auto_stage: row.get("auto_stage")?,
+        auto_stage: row.get::<_, i64>("auto_stage")? >= 1,
+        auto_lock: row.get::<_, i64>("auto_stage")? >= 2,
     })
 }
 
@@ -1096,6 +1197,7 @@ mod tests {
             parent_candidate_id: None,
             params_override: None,
             auto_stage: false,
+            auto_lock: false,
         }
     }
 
@@ -1349,6 +1451,8 @@ mod tests {
 
         let cand1 = sample_candidate("cand-1", "Char_default");
         let cand2 = sample_candidate("cand-2", "Char_default");
+        crate::write_atomic(&store.runtime_dir().join(&cand1.file_rel_path), b"png1").unwrap();
+        crate::write_atomic(&store.runtime_dir().join(&cand2.file_rel_path), b"png2").unwrap();
         store.mark_job_submitting("job-anchor", None).unwrap();
         store
             .complete_job_with_candidate("job-anchor", &cand1)
@@ -1365,14 +1469,22 @@ mod tests {
         assert_eq!(next.id, "job-derived");
 
         store.lock_pick("Char_default", "cand-1").unwrap();
-        let err = store.stage_pick("Char_default", "cand-2").unwrap_err();
-        assert!(matches!(err, UibeniError::SlotLocked(ref s) if s == "Char_default"));
-
-        let rej_err = store
-            .reject_candidates("Char_default", &["cand-2".into()], true)
+        let winner_rej_err = store
+            .reject_candidates("Char_default", &["cand-1".into()], true)
             .unwrap_err();
-        assert!(matches!(rej_err, UibeniError::SlotLocked(_)));
-        assert!(store.clear_staged_for_reroll("Char_default").is_err());
+        assert!(matches!(winner_rej_err, UibeniError::SlotLocked(ref s) if s == "Char_default"));
+
+        let non_winner_rej = store
+            .reject_candidates("Char_default", &["cand-2".into()], true)
+            .unwrap();
+        assert_eq!(non_winner_rej, 1);
+        store
+            .unreject_candidates("Char_default", &["cand-2".into()], true)
+            .unwrap();
+
+        let (restaged, _) = store.stage_pick("Char_default", "cand-2").unwrap();
+        assert_eq!(restaged.state.candidate_id(), Some("cand-2"));
+        store.clear_staged_for_reroll("Char_default").unwrap();
     }
 
     #[test]
@@ -1538,11 +1650,11 @@ mod tests {
 
         let atomic_err = store
             .apply_review_decision(&ReviewDecisionTxInput {
-                rejects: BTreeMap::from([("S1".into(), vec!["#1".into()])]),
-                picks: BTreeMap::from([
-                    ("S1".into(), "#2".into()),
-                    ("S_locked".into(), "#1".into()),
+                rejects: BTreeMap::from([
+                    ("S1".into(), vec!["#1".into()]),
+                    ("S_locked".into(), vec!["#1".into()]),
                 ]),
+                picks: BTreeMap::from([("S1".into(), "#2".into())]),
                 by_agent: true,
                 ..Default::default()
             })

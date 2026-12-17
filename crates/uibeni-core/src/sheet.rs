@@ -37,7 +37,8 @@ const TILE_GUTTER: u32 = 12;
 const HEADER_HEIGHT: u32 = 40;
 const MEGA_ROW_HEADER_HEIGHT: u32 = 32;
 const MEGA_ROW_GAP: u32 = 16;
-const MEGA_MAX_COLS: u32 = 5;
+const MEGA_MAX_COLS: u32 = 8;
+const WEBP_SAFE_MAX_HEIGHT: u32 = 15_500;
 const BORDER_PX: u32 = 4;
 
 const BG_COLOR: Rgb<u8> = Rgb([16, 17, 20]);
@@ -710,9 +711,8 @@ pub fn build_mega_contact_sheets_with_options(
         options.inspect_roi.as_ref(),
     )?;
 
-    let per_sheet = max_slots_per_sheet.clamp(1, 16);
+    let per_sheet = max_slots_per_sheet.clamp(1, 64);
     let total_slots = prepared_rows.len();
-    let total_pages = total_slots.div_ceil(per_sheet);
     let key_concat = prepared_rows
         .iter()
         .map(|r| r.slot_id.as_str())
@@ -720,12 +720,50 @@ pub fn build_mega_contact_sheets_with_options(
         .join(",");
     let short_hash = sha256_hex(key_concat.as_bytes())[..8].to_string();
 
-    let chunks: Vec<(usize, &[PreparedSlotRow])> =
-        prepared_rows.chunks(per_sheet).enumerate().collect();
+    let mut page_ranges: Vec<(usize, usize)> = Vec::new();
+    let mut start = 0usize;
+    while start < total_slots {
+        let mut end = start;
+        let mut max_tile_h = 200u32;
+        let mut total_sub_rows = 0u32;
+        while end < total_slots && (end - start) < per_sheet {
+            let row = &prepared_rows[end];
+            let row_tile_h = row
+                .tiles
+                .iter()
+                .map(|t| t.image.height())
+                .max()
+                .unwrap_or(200);
+            let next_max_tile_h = max_tile_h.max(row_tile_h);
+            let next_cell_h = next_max_tile_h + BORDER_PX * 2;
+            let row_sub_rows = (row.tiles.len() as u32).div_ceil(MEGA_MAX_COLS);
+            let next_sub_rows = total_sub_rows + row_sub_rows;
+            let next_rows = (end - start + 1) as u32;
+            let est_h = HEADER_HEIGHT
+                + TILE_GUTTER
+                + next_rows * (MEGA_ROW_HEADER_HEIGHT + TILE_GUTTER + MEGA_ROW_GAP)
+                + next_sub_rows * (next_cell_h + TILE_GUTTER);
+            if end > start && est_h > WEBP_SAFE_MAX_HEIGHT {
+                break;
+            }
+            max_tile_h = next_max_tile_h;
+            total_sub_rows = next_sub_rows;
+            end += 1;
+        }
+        page_ranges.push((start, end));
+        start = end;
+    }
+
+    let total_pages = page_ranges.len();
+    let chunks: Vec<(usize, usize, &[PreparedSlotRow])> = page_ranges
+        .into_iter()
+        .enumerate()
+        .map(|(page_idx, (s, e))| (page_idx, s, &prepared_rows[s..e]))
+        .collect();
 
     let sheets: Vec<MegaSheetPage> = chunks
         .into_par_iter()
-        .map(|(page_idx, chunk)| -> Result<MegaSheetPage> {
+        .map(|(page_idx, base_row_idx, chunk)| -> Result<MegaSheetPage> {
             let tile_w = chunk
                 .iter()
                 .flat_map(|r| r.tiles.iter())
@@ -768,7 +806,6 @@ pub fn build_mega_contact_sheets_with_options(
 
             let mut cursor_y = HEADER_HEIGHT + TILE_GUTTER;
             let mut row_summaries = Vec::with_capacity(chunk.len());
-            let base_row_idx = page_idx * per_sheet;
 
             for (offset, row) in chunk.iter().enumerate() {
                 let global_row_idx = base_row_idx + offset + 1;
@@ -1054,7 +1091,7 @@ pub fn build_lookbook(workspace_dir: &Path, options: &LookbookOptions) -> Result
 
     let count = chosen.len();
     let cols = match options.columns {
-        Some(c) => c.clamp(1, 8).min((count as u32).max(1)),
+        Some(c) => c.clamp(1, 16).min((count as u32).max(1)),
         None => match count {
             0..=1 => 1,
             2 => 2,
@@ -1527,7 +1564,7 @@ pub fn build_stage_preview(
             .collect::<Result<Vec<_>>>()?;
 
         let cols = match options.columns {
-            Some(c) => c.clamp(1, 4).min((count as u32).max(1)),
+            Some(c) => c.clamp(1, 8).min((count as u32).max(1)),
             None => {
                 if count <= 1 {
                     1

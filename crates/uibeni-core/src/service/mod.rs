@@ -41,7 +41,30 @@ use serde_json::{json, Value};
 use std::{path::Path, thread};
 
 pub const DEFAULT_MAX_IMAGES: usize = 64;
-pub const MAX_WAIT_MS: u64 = 120_000;
+pub const MAX_WAIT_MS: u64 = 3_600_000;
+
+pub(crate) fn merge_slot_ids(
+    slot_id: Option<&str>,
+    slot_ids: Option<&[String]>,
+) -> Option<Vec<String>> {
+    let single = slot_id.map(str::trim).filter(|s| !s.is_empty());
+    if single.is_none() && slot_ids.is_none() {
+        return None;
+    }
+    let mut out = Vec::new();
+    if let Some(id) = single {
+        out.push(id.to_string());
+    }
+    if let Some(list) = slot_ids {
+        for raw in list {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() && !out.iter().any(|existing| existing == trimmed) {
+                out.push(trimmed.to_string());
+            }
+        }
+    }
+    Some(out)
+}
 
 #[derive(Debug, Clone)]
 pub enum WorkerLauncher {
@@ -181,12 +204,14 @@ pub fn handle_env(req: &EnvRequest, runtime: &RuntimeConfig) -> Result<Value> {
 }
 
 pub fn handle_export(req: &ExportRequest) -> Result<ExportReport> {
+    let slot_ids = merge_slot_ids(req.slot_id.as_deref(), req.slot_ids.as_deref());
     export_workspace(
         Path::new(&req.workspace_dir),
         &ExportOptions {
+            target_dir: req.target_dir.clone(),
             include_staged: req.include_staged,
             dry_run: req.dry_run,
-            slot_ids: req.slot_ids.clone(),
+            slot_ids,
             force: req.force,
             prune_orphans: req.prune_orphans,
             write_lockfile: req.write_lockfile,
@@ -690,6 +715,7 @@ rules:
                     parent_candidate_id: None,
                     params_override: None,
                     auto_stage: false,
+                    auto_lock: false,
                 },
                 NewJobInput {
                     input_hash: None,
@@ -707,6 +733,7 @@ rules:
                     parent_candidate_id: None,
                     params_override: None,
                     auto_stage: false,
+                    auto_lock: false,
                 },
             ])
             .unwrap();
@@ -1263,6 +1290,7 @@ slots:
             &PlanRequest {
                 workspace_dir: dir.path().to_string_lossy().to_string(),
                 profile: None,
+                slot_ids: None,
                 slot_filter: None,
                 preflight: true,
                 refresh_cache: false,
@@ -1366,7 +1394,7 @@ slots:
             "http://127.0.0.1:1".into(),
         );
 
-        let err = handle_batch(
+        let multi = handle_batch(
             &BatchRequest {
                 workspace_dir: ws_str.clone(),
                 action: BatchAction::Enqueue,
@@ -1378,16 +1406,18 @@ slots:
             &runtime,
             &WorkerLauncher::None,
         )
-        .unwrap_err();
-        assert!(err.to_string().contains("samples_per_slot=1"));
+        .unwrap();
+        assert_eq!(multi["enqueued"], json!(2));
+        assert_eq!(multi["jobs"][0]["auto_stage"], json!(true));
+        assert_eq!(multi["jobs"][0]["auto_lock"], json!(false));
 
         let ok = handle_batch(
             &BatchRequest {
                 workspace_dir: ws_str,
                 action: BatchAction::Enqueue,
-                slot_ids: Some(vec!["Char_Home_Default".into()]),
+                slot_id: Some("Char_Home_Default".into()),
                 samples_per_slot: Some(1),
-                auto_stage: Some(true),
+                auto_lock: Some(true),
                 ..Default::default()
             },
             &runtime,
@@ -1396,6 +1426,7 @@ slots:
         .unwrap();
         assert_eq!(ok["enqueued"], json!(1));
         assert_eq!(ok["jobs"][0]["auto_stage"], json!(true));
+        assert_eq!(ok["jobs"][0]["auto_lock"], json!(true));
     }
 
     #[test]
@@ -1460,8 +1491,15 @@ slots:
 
     #[test]
     fn tagged_commands_reject_unknown_and_wrong_action_fields() {
-        let bad_batch = serde_json::from_value::<BatchCommand>(json!({
+        let ok_batch = serde_json::from_value::<BatchCommand>(json!({
             "action": "enqueue",
+            "workspace_dir": "C:/tmp",
+            "slot_id": "Char_Home_Default"
+        }));
+        assert!(ok_batch.is_ok());
+
+        let bad_batch = serde_json::from_value::<BatchCommand>(json!({
+            "action": "pause",
             "workspace_dir": "C:/tmp",
             "slot_id": "Char_Home_Default"
         }));
