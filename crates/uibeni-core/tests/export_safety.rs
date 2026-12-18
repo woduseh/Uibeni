@@ -420,3 +420,299 @@ fn native_work_dry_run_and_migrated_doctor_skip_legacy_profiles_cleanly() {
         restored_check.errors
     );
 }
+
+#[test]
+fn overwrite_external_opt_in_replaces_externally_modified_file() {
+    let dir = atelier();
+    let ws = dir.path().join("ws");
+    let asset = dir.path().join("bot/assets/A.png");
+    manifest(&ws, ONE);
+    stage(&ws, "A", 40);
+    export_workspace(&ws, &opts()).unwrap();
+
+    let mut edited = fs::read(&asset).unwrap();
+    edited[0] ^= 1;
+    fs::write(&asset, &edited).unwrap();
+
+    // Default refuses external overwrite.
+    let err = export_workspace(&ws, &opts()).unwrap_err();
+    assert!(err.to_string().contains("overwrite_external=true"));
+
+    // Explicit opt-in replaces the file cleanly and updates ledger.
+    let report = export_workspace(
+        &ws,
+        &ExportOptions {
+            overwrite_external: true,
+            ..opts()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.exported_count, 1);
+    assert_eq!(report.items[0].status, "updated");
+    assert_ne!(fs::read(&asset).unwrap(), edited);
+    assert!(report.items[0].abs_path.is_some());
+}
+
+#[test]
+fn targetless_export_stages_uimori_uploads_and_emits_base64_data_uri() {
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+
+    let server = tiny_http::Server::http("127.0.0.1:0").unwrap();
+    let base_url = format!("http://{}", server.server_addr());
+    let upload_hits = Arc::new(AtomicUsize::new(0));
+    let hits_clone = Arc::clone(&upload_hits);
+
+    let handle = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let Ok(mut req) = server.recv() else {
+                break;
+            };
+            let url = req.url().to_string();
+            let method = req.method().as_str().to_string();
+            match (method.as_str(), url.as_str()) {
+                ("GET", "/api/session") => {
+                    let resp = tiny_http::Response::from_string(
+                        r#"{"authenticated":true,"authRequired":false}"#,
+                    )
+                    .with_header(
+                        tiny_http::Header::from_bytes(b"Content-Type", b"application/json")
+                            .unwrap(),
+                    );
+                    let _ = req.respond(resp);
+                }
+                ("POST", u) if u.starts_with("/api/uploads") => {
+                    hits_clone.fetch_add(1, Ordering::SeqCst);
+                    let mut body = Vec::new();
+                    req.as_reader().read_to_end(&mut body).unwrap();
+                    assert!(
+                        !body.is_empty(),
+                        "upload body must carry encoded image bytes"
+                    );
+                    let resp = tiny_http::Response::from_string(format!(
+                        r#"{{"uploadId":"up_stage_01","bytes":{},"sha256":"abc"}}"#,
+                        body.len()
+                    ))
+                    .with_header(
+                        tiny_http::Header::from_bytes(b"Content-Type", b"application/json")
+                            .unwrap(),
+                    );
+                    let _ = req.respond(resp);
+                }
+                _ => {
+                    let _ = req.respond(
+                        tiny_http::Response::from_string("unexpected").with_status_code(404),
+                    );
+                }
+            }
+        }
+    });
+
+    let dir = atelier();
+    let ws = dir.path().join("ws");
+    // Manifest intentionally omits `target:` completely.
+    fs::write(
+        ws.join("uibeni.yaml"),
+        r#"version: 1
+name: TargetlessNative
+slots:
+  - id: Hero_Portrait
+    role: inline
+    output_path: "images/hero_portrait.webp"
+    visual:
+      role: portrait
+      entity_id: hero
+      expression: calm
+      use: explicit
+      theme_asset_name: "Hero Portrait"
+      allowed_use: both
+      set_as_portrait: true
+      framing:
+        focalX: 0.5
+        focalY: 0.25
+        scale: 1.2
+      alt: "Hero portrait"
+"#,
+    )
+    .unwrap();
+    stage(&ws, "Hero_Portrait", 120);
+
+    let report = export_workspace(
+        &ws,
+        &ExportOptions {
+            include_staged: true,
+            stage_uimori_uploads: true,
+            uimori_url: Some(base_url.clone()),
+            include_base64: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    handle.join().unwrap();
+    assert_eq!(upload_hits.load(Ordering::SeqCst), 1);
+    assert_eq!(report.exported_count, 1);
+    assert_eq!(report.uimori_staged_count, 1);
+    assert_eq!(report.uimori_staged_url.as_deref(), Some(base_url.as_str()));
+    let item = &report.items[0];
+    assert_eq!(item.status, "staged_upload");
+    assert_eq!(item.uimori_upload_id.as_deref(), Some("up_stage_01"));
+    assert_eq!(item.mime, "image/webp");
+    assert_eq!(item.allowed_use, "both");
+    assert!(item.set_as_portrait);
+    assert_eq!(item.theme_asset_name.as_deref(), Some("hero-portrait"));
+    assert_eq!(
+        item.theme_css_var.as_deref(),
+        Some("var(--theme-image-hero-portrait)")
+    );
+    assert!(item
+        .base64_data_uri
+        .as_deref()
+        .is_some_and(|s| s.starts_with("data:image/webp;base64,")));
+    let vis = report
+        .catalog
+        .uimori_visual_assets
+        .get("hero_portrait")
+        .expect("compiled NativeVisualAsset");
+    assert_eq!(vis.role, "portrait");
+    assert_eq!(vis.entity_id.as_deref(), Some("hero"));
+    assert_eq!(vis.expression.as_deref(), Some("calm"));
+    assert_eq!(vis.use_mode.as_deref(), Some("explicit"));
+    assert_eq!(vis.framing.as_ref().and_then(|f| f.focal_y), Some(0.25));
+}
+
+#[test]
+fn uimori_v063_assets_yaml_story_ui_aliases_freeform_gender_and_axis_crop() {
+    let dir = atelier();
+    let ws = dir.path().join("ws");
+    let work = dir.path().join("bot");
+    fs::create_dir_all(&work).unwrap();
+    // assets.yaml alone marks a Uimori v0.63 Native Work directory.
+    fs::write(work.join("assets.yaml"), "images: []\n").unwrap();
+
+    let extra_chars = (1..=260)
+        .map(|i| {
+            format!(
+                "  - id: npc_{i}\n    name: NPC {i}\n    gender: \"non-binary construct\"\n    appearance: \"construct {i}\"\n    asset_aliases:\n      smile: \"Hero_Smile\"\n"
+            )
+        })
+        .collect::<String>();
+    fs::write(
+        ws.join("uibeni.yaml"),
+        format!(
+            r#"version: 1
+name: NativeV063
+target:
+  work_dir: "../bot"
+axes:
+  character:
+    - id: aria
+      fields:
+        name: "Aria"
+        appearance: "silver hair"
+        reference_crop: "0.1,0.05,0.8,0.7"
+  outfit:
+    - id: casual
+      fields:
+        label: "Casual"
+        prompt: "white hoodie"
+        reference_crop: "[0.05, 0.1, 0.9, 0.8]"
+  emotion:
+    - id: smile
+      fields:
+        prompt: "gentle smile"
+characters:
+{extra_chars}
+rules:
+  - id_template: "{{{{character.id}}}}_{{{{outfit.id}}}}_{{{{emotion.id}}}}"
+    role: inline
+    matrix:
+      character: all
+      outfit: all
+      emotion: all
+    output_template: "images/{{{{character.id}}}}_{{{{outfit.id}}}}_{{{{emotion.id}}}}.webp"
+    visual:
+      role: cutout
+      entity_id: "{{{{character.id}}}}"
+      outfit_id: "{{{{outfit.id}}}}"
+      expression: "{{{{emotion.id}}}}"
+      aliases: ["{{{{character.id}}}} {{{{emotion.id}}}}"]
+      tags: ["{{{{outfit.id}}}}", "sprite"]
+      use: cue
+      alt: "{{{{character.name}}}} {{{{emotion.id}}}}"
+"#
+        ),
+    )
+    .unwrap();
+    stage(&ws, "aria_casual_smile", 90);
+
+    let report = export_workspace(&ws, &opts()).unwrap();
+    assert_eq!(report.exported_count, 1);
+    assert!(report.illustration_profiles_path.is_none());
+    assert!(!work.join("illustration-profiles.json").exists());
+    // Native Work accepts >256 characters + freeform gender + storyUi.assetAliases.
+    assert_eq!(report.catalog.uimori_entity_projections.len(), 260);
+    assert_eq!(
+        report.catalog.uimori_entity_projections[0]
+            .illustration
+            .gender
+            .as_deref(),
+        Some("non-binary construct")
+    );
+    let story_ui = report.catalog.uimori_entity_projections[0]
+        .story_ui
+        .as_ref()
+        .expect("storyUi projection");
+    assert_eq!(story_ui.asset_aliases.len(), 1);
+    assert_eq!(story_ui.asset_aliases[0].alias, "smile");
+    assert_eq!(story_ui.asset_aliases[0].image_id, "Hero_Smile");
+    // Template-interpolated visual asset.
+    let vis = report
+        .catalog
+        .uimori_visual_assets
+        .get("aria_casual_smile")
+        .expect("visual asset");
+    assert_eq!(vis.role, "cutout");
+    assert_eq!(vis.entity_id.as_deref(), Some("aria"));
+    assert_eq!(vis.outfit_id.as_deref(), Some("casual"));
+    assert_eq!(vis.expression.as_deref(), Some("smile"));
+    assert_eq!(vis.aliases, vec!["aria smile"]);
+    assert_eq!(vis.tags, vec!["casual", "sprite"]);
+    assert_eq!(vis.alt.as_deref(), Some("Aria smile"));
+
+    // Legacy fallback mode (axis-based characters without manifest.characters) parses reference_crop from axis fields.
+    fs::write(
+        ws.join("uibeni.yaml"),
+        r#"version: 1
+name: AxisCropCheck
+target:
+  work_dir: "../bot"
+axes:
+  character:
+    - id: aria
+      fields:
+        name: "Aria"
+        appearance: "silver hair"
+        reference_image_id: "aria_casual_smile"
+        reference_crop: "0.1,0.05,0.8,0.7"
+  outfit:
+    - id: casual
+      fields:
+        label: "Casual"
+        prompt: "white hoodie"
+        reference_image_id: "aria_casual_smile"
+        reference_crop: "[0.05, 0.1, 0.9, 0.8]"
+slots:
+  - id: aria_casual_smile
+    role: inline
+    output_path: "images/aria_casual_smile.webp"
+"#,
+    )
+    .unwrap();
+    let axis_report = export_workspace(&ws, &opts()).unwrap();
+    let proj = &axis_report.catalog.uimori_entity_projections[0];
+    assert!(proj.reference_crop.is_some());
+    assert!(proj.illustration.outfits[0].reference_crop.is_some());
+}

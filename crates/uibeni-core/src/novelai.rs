@@ -1168,6 +1168,7 @@ mod tests {
             max_dimension: None,
             when_to_use: None,
             seed: None,
+            visual: None,
             axis_values: BTreeMap::new(),
             vars: BTreeMap::new(),
             depends_on: vec![],

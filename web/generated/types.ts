@@ -8,7 +8,7 @@ export type JobStatus = "queued" | "waiting_anchor" | "submitting" | "running" |
 
 export type CropRect = { x: number, y: number, w: number, h: number, };
 
-export type JobParamsOverride = { scale?: number | null, cfg?: number | null, denoise?: number | null, strength?: number | null, noise?: number | null, steps?: number | null, cfg_rescale?: number | null, sampler?: string | null, noise_schedule?: string | null, variety_plus?: boolean | null, width?: number | null, height?: number | null, };
+export type JobParamsOverride = { scale?: number | null, cfg?: number | null, denoise?: number | null, strength?: number | null, noise?: number | null, steps?: number | null, cfg_rescale?: number | null, sampler?: string | null, noise_schedule?: string | null, variety_plus?: boolean | null, width?: number | null, height?: number | null, model?: string | null, effort?: string | null, };
 
 export type QueueCounts = { queued: number, waiting_anchor: number, submitting: number, running: number, cancelling: number, completed: number, failed: number, cancelled: number, uncertain: number, };
 
@@ -30,9 +30,13 @@ export type StudioQueueSummary = { paused: boolean, lease: WorkerLeaseInfo | nul
 
 export type StudioSnapshot = { workspace_dir: string, workspace_name: string, default_profile: string | null, target_bot_dir: string | null, studio_rev: number, axes?: { [key in string]: Array<string> }, total_slots: number, anchor_slots: number, empty_slots: number, staged_slots: number, locked_slots: number, uncertain_slots: number, estimated_anlas_total: number, queue: StudioQueueSummary, slots: Array<StudioSlotView>, };
 
-export type ExportedAssetItem = { slot_id: string, role: SlotRole, selection_state: string, candidate_id: string, output_rel_path: string, asset_stem: string, format: string, width: number, height: number, bytes: number, has_alpha: boolean, sha256?: string | null, status: string, };
+export type ExportedAssetItem = { slot_id: string, role: SlotRole, selection_state: string, candidate_id: string, output_rel_path: string, abs_path?: string | null, asset_stem: string, uimori_asset_id: string, format: string, mime: string, width: number, height: number, bytes: number, has_alpha: boolean, allowed_use: string, set_as_portrait?: boolean, theme_asset_name?: string | null, theme_css_var?: string | null, uimori_visual_asset?: UimoriVisualAsset | null, uimori_upload_id?: string | null, base64_data_uri?: string | null, sha256?: string | null, status: string, };
 
-export type CatalogInlineAsset = { slot_id: string, asset_stem: string, output_rel_path: string, img_tag: string, uimori_cue: string, has_alpha: boolean, when_to_use?: string | null, axis_values?: { [key in string]: string }, vars: { [key in string]: string }, };
+export type CatalogInlineAsset = { slot_id: string, asset_stem: string, uimori_asset_id: string, output_rel_path: string, mime: string, img_tag: string, uimori_cue: string, has_alpha: boolean, theme_asset_name?: string | null, theme_css_var?: string | null, uimori_visual_asset?: UimoriVisualAsset | null, when_to_use?: string | null, axis_values?: { [key in string]: string }, vars: { [key in string]: string }, };
+
+export type UimoriVisualFraming = { focalX?: number | null, focalY?: number | null, scale?: number | null, };
+
+export type UimoriVisualAsset = { role: string, entityId?: string | null, locationId?: string | null, outfitId?: string | null, expression?: string | null, event?: string | null, aliases?: Array<string>, tags?: Array<string>, use?: string | null, framing?: UimoriVisualFraming | null, alt?: string | null, };
 
 export type UimoriOutfitParts = { head?: string | null, top?: string | null, bottom?: string | null, legs?: string | null, feet?: string | null, };
 
@@ -44,11 +48,15 @@ export type UimoriEntityOutfitProjection = { id: string, name: string, promptMd:
 
 export type UimoriEntityIllustrationProjection = { gender?: string | null, appearanceMd: string, referenceImageId?: string | null, outfits?: Array<UimoriEntityOutfitProjection>, activeOutfitId?: string | null, };
 
-export type UimoriEntityProjectionEntry = { entityId: string, name: string, referenceCrop?: CropRect | null, illustration: UimoriEntityIllustrationProjection, };
+export type UimoriEntityAssetAlias = { alias: string, imageId: string, };
 
-export type SlotCatalog = { workspace_name: string, inline_assets: Array<CatalogInlineAsset>, icon_asset: string | null, missing_slots: Array<string>, axes_summary: { [key in string]: Array<string> }, illustration_profiles?: Array<UimoriAppearanceProfile>, uimori_entity_projections?: Array<UimoriEntityProjectionEntry>, uifumi_lorebook_block: string, };
+export type UimoriEntityStoryUiProjection = { assetAliases?: Array<UimoriEntityAssetAlias>, };
 
-export type ExportReport = { dry_run: boolean, include_staged: boolean, target_bot_dir: string, exported_count: number, unchanged_count: number, skipped_empty_count: number, skipped_staged_count: number, illustration_profiles_path?: string | null, lockfile_path?: string | null, orphaned_outputs?: Array<string>, pruned_orphans?: Array<string>, warnings?: Array<string>, items: Array<ExportedAssetItem>, catalog: SlotCatalog, };
+export type UimoriEntityProjectionEntry = { entityId: string, name: string, referenceCrop?: CropRect | null, illustration: UimoriEntityIllustrationProjection, storyUi?: UimoriEntityStoryUiProjection | null, };
+
+export type SlotCatalog = { workspace_name: string, inline_assets: Array<CatalogInlineAsset>, icon_asset: string | null, missing_slots: Array<string>, axes_summary: { [key in string]: Array<string> }, illustration_profiles?: Array<UimoriAppearanceProfile>, uimori_entity_projections?: Array<UimoriEntityProjectionEntry>, uimori_visual_assets?: { [key in string]: UimoriVisualAsset }, uifumi_lorebook_block: string, };
+
+export type ExportReport = { dry_run: boolean, include_staged: boolean, target_bot_dir: string, exported_count: number, unchanged_count: number, skipped_empty_count: number, skipped_staged_count: number, illustration_profiles_path?: string | null, lockfile_path?: string | null, uimori_staged_url?: string | null, uimori_staged_count: number, orphaned_outputs?: Array<string>, pruned_orphans?: Array<string>, warnings?: Array<string>, items: Array<ExportedAssetItem>, catalog: SlotCatalog, };
 
 export type GcReport = { dry_run: boolean, removed_rejected_files: number, removed_orphan_thumbs: number, removed_temp_sheets: number, freed_bytes: number, };
 

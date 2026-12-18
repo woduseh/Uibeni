@@ -28,6 +28,9 @@ impl AtelierStore {
         for slot_id in &input.unlocks {
             affected_slots.insert(slot_id.as_str());
         }
+        for slot_id in &input.unstages {
+            affected_slots.insert(slot_id.as_str());
+        }
         for slot_id in input.rejects.keys() {
             affected_slots.insert(slot_id.as_str());
         }
@@ -45,6 +48,7 @@ impl AtelierStore {
         }
 
         let unlock_set: BTreeSet<&str> = input.unlocks.iter().map(String::as_str).collect();
+        let unstage_set: BTreeSet<&str> = input.unstages.iter().map(String::as_str).collect();
         let reroll_set: BTreeSet<&str> = input.reroll_slots.iter().map(String::as_str).collect();
 
         let mut initial_selections: BTreeMap<String, SelectionRecord> = BTreeMap::new();
@@ -65,8 +69,20 @@ impl AtelierStore {
                 )));
             }
         }
+        for slot_id in &input.unstages {
+            if input.picks.contains_key(slot_id) {
+                return Err(UibeniError::Manifest(format!(
+                    "slot '{slot_id}' cannot appear in both 'picks' and 'unstages'"
+                )));
+            }
+            if input.locks.contains_key(slot_id) {
+                return Err(UibeniError::Manifest(format!(
+                    "slot '{slot_id}' cannot appear in both 'locks' and 'unstages'"
+                )));
+            }
+        }
 
-        for rect in input.crops.values() {
+        for rect in input.crops.values().flatten() {
             rect.validate()?;
         }
 
@@ -89,6 +105,7 @@ impl AtelierStore {
                 continue;
             }
             let releasing_or_replacing_lock = unlock_set.contains(slot_id.as_str())
+                || unstage_set.contains(slot_id.as_str())
                 || reroll_set.contains(slot_id.as_str())
                 || input.picks.contains_key(slot_id)
                 || input.locks.contains_key(slot_id);
@@ -240,6 +257,22 @@ impl AtelierStore {
             }
         }
 
+        let mut unstaged_count = 0usize;
+        for slot_id in &unstage_set {
+            let current = get_selection_in_tx(&tx, slot_id)?;
+            if matches!(
+                current.state,
+                SelectionState::Staged { .. } | SelectionState::Locked { .. }
+            ) {
+                tx.execute(
+                    "UPDATE selections SET state = 'empty', candidate_id = NULL, updated_by = ?1, updated_at = ?2
+                     WHERE slot_id = ?3",
+                    params![actor, now, slot_id],
+                )?;
+                unstaged_count += 1;
+            }
+        }
+
         let mut rejected_count = 0usize;
         for (slot_id, cids) in &resolved_rejects {
             let current_after_unlock = get_selection_in_tx(&tx, slot_id)?;
@@ -304,9 +337,9 @@ impl AtelierStore {
         }
 
         let mut cropped_count = 0usize;
-        for (slot_id, rect) in &input.crops {
+        for (slot_id, rect_opt) in &input.crops {
             let current = get_selection_in_tx(&tx, slot_id)?;
-            let crop_json = serde_json::to_string(rect)?;
+            let crop_json = rect_opt.as_ref().map(serde_json::to_string).transpose()?;
             let (state_str, cand_id) = match &current.state {
                 SelectionState::Empty => ("empty", None),
                 SelectionState::Staged { candidate_id } => ("staged", Some(candidate_id.as_str())),
@@ -348,6 +381,7 @@ impl AtelierStore {
             reconcile_waiting_and_queued_in_tx(&tx, now)?;
 
         if unlocked_count > 0
+            || unstaged_count > 0
             || rejected_count > 0
             || staged_count > 0
             || locked_count > 0
@@ -363,6 +397,7 @@ impl AtelierStore {
         for slot_id in input
             .unlocks
             .iter()
+            .chain(input.unstages.iter())
             .chain(resolved_picks.keys())
             .chain(resolved_locks.keys())
             .chain(input.crops.keys())
@@ -375,6 +410,7 @@ impl AtelierStore {
         tx.commit()?;
         Ok(ReviewDecisionTxOutput {
             unlocked_count,
+            unstaged_count,
             rejected_count,
             staged_count,
             locked_count,

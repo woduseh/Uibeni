@@ -19,8 +19,8 @@ pub use plan::{
     ExplainPlanRequest, ExplainedSlotSpec, PlanRequest,
 };
 pub use review::{
-    handle_review, resolve_candidate_id_or_badge, resolve_rejected_id_or_badge, review_summary,
-    ReviewRequest,
+    handle_review, resolve_candidate_id_or_badge, resolve_rejected_id_or_badge, review_inspect,
+    review_summary, ReviewRequest,
 };
 pub use studio::{
     gc_workspace, handle_list_rejected, handle_studio_snapshot, handle_studio_snapshot_cached,
@@ -35,6 +35,7 @@ use crate::{
     error::{Result, UibeniError},
     export::{export_workspace, ExportOptions, ExportReport},
     novelai::NovelAiClient,
+    uimori::{resolve_uimori_token, resolve_uimori_url, UimoriUploadClient},
     worker::WorkerOptions,
 };
 use serde_json::{json, Value};
@@ -131,6 +132,14 @@ fn probe_comfyui_status(comfy_url: &str, runtime: &RuntimeConfig) -> Value {
     }
 }
 
+fn probe_uimori_status(uimori_url: Option<&str>, token_env: Option<&str>) -> Result<Value> {
+    let url = resolve_uimori_url(uimori_url)?;
+    let (token, resolved_env) = resolve_uimori_token(token_env)?;
+    let mut client = UimoriUploadClient::new(&url, 2_500, 10_000)?;
+    let status = client.probe_status(token.as_deref(), &resolved_env);
+    Ok(serde_json::to_value(status)?)
+}
+
 pub fn handle_env(req: &EnvRequest, runtime: &RuntimeConfig) -> Result<Value> {
     let comfy_url = match req.comfyui_url.as_deref() {
         Some(raw) if !raw.trim().is_empty() => validate_http_base_url(raw)?,
@@ -146,13 +155,20 @@ pub fn handle_env(req: &EnvRequest, runtime: &RuntimeConfig) -> Result<Value> {
                 .filter(|s| !s.is_empty())
                 .map(str::to_ascii_lowercase)
                 .unwrap_or_else(|| "all".to_string());
-            let (probe_nai, probe_comfy) = match target.as_str() {
-                "all" => (true, true),
-                "novelai" => (true, false),
-                "comfyui" => (false, true),
+            let (probe_nai, probe_comfy, probe_uimori) = match target.as_str() {
+                "all" => (
+                    true,
+                    true,
+                    req.uimori_url
+                        .as_deref()
+                        .is_some_and(|s| !s.trim().is_empty()),
+                ),
+                "novelai" => (true, false, false),
+                "comfyui" => (false, true, false),
+                "uimori" => (false, false, true),
                 other => {
                     return Err(UibeniError::Manifest(format!(
-                        "unsupported uibeni_env target '{other}' (expected 'all', 'novelai', or 'comfyui')"
+                        "unsupported uibeni_env target '{other}' (expected 'all', 'novelai', 'comfyui', or 'uimori')"
                     )));
                 }
             };
@@ -186,13 +202,20 @@ pub fn handle_env(req: &EnvRequest, runtime: &RuntimeConfig) -> Result<Value> {
                     json!({ "skipped": true }),
                     probe_comfyui_status(&comfy_url, runtime),
                 ),
-                (false, false) => unreachable!(),
+                (false, false) => (json!({ "skipped": true }), json!({ "skipped": true })),
             };
 
-            Ok(json!({
+            let mut out = json!({
                 "novelai": nai_json,
                 "comfyui": comfy_json,
-            }))
+            });
+            if probe_uimori {
+                out["uimori"] = probe_uimori_status(
+                    req.uimori_url.as_deref(),
+                    req.uimori_token_env.as_deref(),
+                )?;
+            }
+            Ok(out)
         }
         EnvAction::InspectComfyui => {
             let comfy_client =
@@ -213,8 +236,13 @@ pub fn handle_export(req: &ExportRequest) -> Result<ExportReport> {
             dry_run: req.dry_run,
             slot_ids,
             force: req.force,
+            overwrite_external: req.overwrite_external,
             prune_orphans: req.prune_orphans,
             write_lockfile: req.write_lockfile,
+            stage_uimori_uploads: req.stage_uimori_uploads,
+            uimori_url: req.uimori_url.clone(),
+            uimori_token_env: req.uimori_token_env.clone(),
+            include_base64: req.include_base64,
         },
     )
 }
@@ -419,8 +447,7 @@ mod tests {
             &EnvRequest {
                 action: EnvAction::Status,
                 target: Some("novelai".into()),
-                comfyui_url: None,
-                node_classes: None,
+                ..Default::default()
             },
             &runtime,
         )
@@ -434,8 +461,7 @@ mod tests {
             &EnvRequest {
                 action: EnvAction::Status,
                 target: Some("comfyui".into()),
-                comfyui_url: None,
-                node_classes: None,
+                ..Default::default()
             },
             &runtime,
         )
@@ -449,8 +475,7 @@ mod tests {
             &EnvRequest {
                 action: EnvAction::Status,
                 target: Some("unknown".into()),
-                comfyui_url: None,
-                node_classes: None,
+                ..Default::default()
             },
             &runtime,
         )

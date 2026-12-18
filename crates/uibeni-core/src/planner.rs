@@ -3,6 +3,7 @@ use crate::{
     manifest::{
         validate_identifier, validate_manifest, AxisItem, AxisSelector, CharacterManifestSpec,
         CustomSlot, ExportFormat, SelectionState, SlotRole, SlotRule, StudioManifest,
+        UimoriVisualSpec,
     },
     presets::select_visible_outfit,
 };
@@ -19,7 +20,7 @@ pub struct PreflightIssue {
     pub message: String,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ResolvedSlot {
     pub id: String,
     pub role: SlotRole,
@@ -36,6 +37,8 @@ pub struct ResolvedSlot {
     pub when_to_use: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub visual: Option<UimoriVisualSpec>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub axis_values: BTreeMap<String, String>,
     pub vars: BTreeMap<String, String>,
@@ -50,7 +53,7 @@ pub struct ResolvedSlot {
     pub estimated_anlas: u32,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SlotPlanSummary {
     pub workspace_name: String,
     pub default_profile: Option<String>,
@@ -133,6 +136,7 @@ pub fn resolve_slot_plan(manifest: &StudioManifest) -> Result<SlotPlanSummary> {
                 slot_seed = Some(s);
             }
             let mut raw_vars = rule.vars.clone();
+            let mut raw_visual = rule.visual.clone();
 
             for ov in &rule.overrides {
                 if override_matches(&combo, &ov.when) {
@@ -157,8 +161,18 @@ pub fn resolve_slot_plan(manifest: &StudioManifest) -> Result<SlotPlanSummary> {
                     for (k, v) in &ov.vars {
                         raw_vars.insert(k.clone(), v.clone());
                     }
+                    if let Some(ref ov_vis) = ov.visual {
+                        raw_visual
+                            .get_or_insert_with(UimoriVisualSpec::default)
+                            .merge_from(ov_vis);
+                    }
                 }
             }
+
+            let visual = raw_visual
+                .as_ref()
+                .map(|vis| render_visual_spec(vis, &combo, &manifest.characters))
+                .transpose()?;
 
             let output_rel_path = resolve_output_path(
                 manifest,
@@ -195,6 +209,7 @@ pub fn resolve_slot_plan(manifest: &StudioManifest) -> Result<SlotPlanSummary> {
                     max_dimension: slot_max_dimension,
                     when_to_use,
                     seed: slot_seed,
+                    visual,
                     axis_values,
                     vars,
                     depends_on: deps,
@@ -538,6 +553,12 @@ fn expand_custom_slot(manifest: &StudioManifest, custom: &CustomSlot) -> Result<
         .filter(|s| !s.is_empty())
         .map(String::from);
 
+    let visual = custom
+        .visual
+        .as_ref()
+        .map(|vis| render_visual_spec(vis, &empty_combo, &manifest.characters))
+        .transpose()?;
+
     Ok(ResolvedSlot {
         id: slot_id,
         role: custom.role,
@@ -554,6 +575,7 @@ fn expand_custom_slot(manifest: &StudioManifest, custom: &CustomSlot) -> Result<
         max_dimension: custom.max_dimension,
         when_to_use,
         seed: custom.seed,
+        visual,
         axis_values: BTreeMap::new(),
         vars,
         depends_on,
@@ -675,6 +697,62 @@ fn render_placeholders(
 
     output.push_str(rest);
     Ok(output)
+}
+
+fn render_optional_visual_field(
+    raw: Option<&str>,
+    combo: &BTreeMap<String, &AxisItem>,
+    characters: &[CharacterManifestSpec],
+) -> Result<Option<String>> {
+    let Some(tpl) = raw else {
+        return Ok(None);
+    };
+    let rendered = render_template(tpl, combo, characters)?;
+    let trimmed = rendered.trim();
+    Ok((!trimmed.is_empty()).then(|| trimmed.to_string()))
+}
+
+fn render_visual_spec(
+    vis: &UimoriVisualSpec,
+    combo: &BTreeMap<String, &AxisItem>,
+    characters: &[CharacterManifestSpec],
+) -> Result<UimoriVisualSpec> {
+    let mut aliases = Vec::with_capacity(vis.aliases.len());
+    for raw in &vis.aliases {
+        let rendered = render_template(raw, combo, characters)?;
+        let trimmed = rendered.trim();
+        if !trimmed.is_empty() && !aliases.iter().any(|a| a == trimmed) {
+            aliases.push(trimmed.to_string());
+        }
+    }
+    let mut tags = Vec::with_capacity(vis.tags.len());
+    for raw in &vis.tags {
+        let rendered = render_template(raw, combo, characters)?;
+        let trimmed = rendered.trim();
+        if !trimmed.is_empty() && !tags.iter().any(|t| t == trimmed) {
+            tags.push(trimmed.to_string());
+        }
+    }
+    Ok(UimoriVisualSpec {
+        role: render_optional_visual_field(vis.role.as_deref(), combo, characters)?,
+        entity_id: render_optional_visual_field(vis.entity_id.as_deref(), combo, characters)?,
+        location_id: render_optional_visual_field(vis.location_id.as_deref(), combo, characters)?,
+        outfit_id: render_optional_visual_field(vis.outfit_id.as_deref(), combo, characters)?,
+        expression: render_optional_visual_field(vis.expression.as_deref(), combo, characters)?,
+        event: render_optional_visual_field(vis.event.as_deref(), combo, characters)?,
+        aliases,
+        tags,
+        use_mode: render_optional_visual_field(vis.use_mode.as_deref(), combo, characters)?,
+        framing: vis.framing.clone(),
+        alt: render_optional_visual_field(vis.alt.as_deref(), combo, characters)?,
+        allowed_use: render_optional_visual_field(vis.allowed_use.as_deref(), combo, characters)?,
+        set_as_portrait: vis.set_as_portrait,
+        theme_asset_name: render_optional_visual_field(
+            vis.theme_asset_name.as_deref(),
+            combo,
+            characters,
+        )?,
+    })
 }
 
 fn render_template(

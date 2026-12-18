@@ -19,6 +19,10 @@ export type {
   StudioQueueSummary,
   StudioSlotView,
   StudioSnapshot,
+  UimoriEntityAssetAlias,
+  UimoriEntityStoryUiProjection,
+  UimoriVisualAsset,
+  UimoriVisualFraming,
   WorkerLeaseInfo,
 } from './generated/types';
 

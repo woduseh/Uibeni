@@ -167,6 +167,10 @@ pub struct JobParamsOverride {
     pub width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub effort: Option<String>,
 }
 
 impl JobParamsOverride {
@@ -183,6 +187,8 @@ impl JobParamsOverride {
             && self.variety_plus.is_none()
             && self.width.is_none()
             && self.height.is_none()
+            && self.model.is_none()
+            && self.effort.is_none()
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -260,6 +266,32 @@ impl JobParamsOverride {
             if !(64..=4096).contains(&h) {
                 return Err(UibeniError::Manifest(format!(
                     "params_override.height must be 64..=4096, got {h}"
+                )));
+            }
+        }
+        if let Some(ref model) = self.model {
+            let trimmed = model.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 128
+                || !trimmed.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+                })
+            {
+                return Err(UibeniError::Manifest(format!(
+                    "params_override.model is invalid: '{model}'"
+                )));
+            }
+        }
+        if let Some(ref effort) = self.effort {
+            let trimmed = effort.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 32
+                || !trimmed
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+            {
+                return Err(UibeniError::Manifest(format!(
+                    "params_override.effort is invalid: '{effort}'"
                 )));
             }
         }
@@ -460,10 +492,11 @@ pub struct UploadCacheRecord {
 #[derive(Debug, Clone, Default)]
 pub struct ReviewDecisionTxInput {
     pub unlocks: Vec<String>,
+    pub unstages: Vec<String>,
     pub rejects: BTreeMap<String, Vec<String>>,
     pub picks: BTreeMap<String, String>,
     pub locks: BTreeMap<String, String>,
-    pub crops: BTreeMap<String, CropRect>,
+    pub crops: BTreeMap<String, Option<CropRect>>,
     pub reroll_slots: Vec<String>,
     pub reroll_jobs: Vec<NewJobInput>,
     pub by_agent: bool,
@@ -472,6 +505,7 @@ pub struct ReviewDecisionTxInput {
 #[derive(Debug, Clone)]
 pub struct ReviewDecisionTxOutput {
     pub unlocked_count: usize,
+    pub unstaged_count: usize,
     pub rejected_count: usize,
     pub staged_count: usize,
     pub locked_count: usize,

@@ -26,6 +26,10 @@ pub struct EnvRequest {
     #[serde(default)]
     pub comfyui_url: Option<String>,
     #[serde(default)]
+    pub uimori_url: Option<String>,
+    #[serde(default)]
+    pub uimori_token_env: Option<String>,
+    #[serde(default)]
     pub node_classes: Option<Vec<String>>,
 }
 
@@ -46,9 +50,19 @@ pub struct ExportRequest {
     #[serde(default)]
     pub force: bool,
     #[serde(default)]
+    pub overwrite_external: bool,
+    #[serde(default)]
     pub prune_orphans: bool,
     #[serde(default = "default_true")]
     pub write_lockfile: bool,
+    #[serde(default)]
+    pub stage_uimori_uploads: bool,
+    #[serde(default)]
+    pub uimori_url: Option<String>,
+    #[serde(default)]
+    pub uimori_token_env: Option<String>,
+    #[serde(default)]
+    pub include_base64: bool,
 }
 
 impl Default for ExportRequest {
@@ -61,8 +75,13 @@ impl Default for ExportRequest {
             slot_id: None,
             slot_ids: None,
             force: false,
+            overwrite_external: false,
             prune_orphans: false,
             write_lockfile: true,
+            stage_uimori_uploads: false,
+            uimori_url: None,
+            uimori_token_env: None,
+            include_base64: false,
         }
     }
 }
@@ -118,6 +137,8 @@ service_commands! { EnvCommand, EnvAction, EnvRequest, Status;
     Status {
         target: Option<String>,
         comfyui_url: Option<String>,
+        uimori_url: Option<String>,
+        uimori_token_env: Option<String>,
     },
     InspectComfyui {
         comfyui_url: Option<String>,
@@ -128,6 +149,20 @@ service_commands! { EnvCommand, EnvAction, EnvRequest, Status;
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PlanCommand {
+    Init {
+        workspace_dir: String,
+        #[serde(default)]
+        name: Option<String>,
+        #[serde(default)]
+        target_dir: Option<String>,
+        #[serde(default)]
+        preset: Option<String>,
+        #[serde(default)]
+        from_image: Option<String>,
+    },
+    Doctor {
+        workspace_dir: String,
+    },
     Plan {
         workspace_dir: String,
         #[serde(default)]
@@ -197,6 +232,8 @@ service_commands! { BatchCommand, BatchAction, BatchRequest, Status;
         batch_id: Option<String>,
         slot_id: Option<String>,
         slot_ids: Option<Vec<String>>,
+        status: Option<String>,
+        limit: Option<usize>,
     },
     Pause {
         workspace_dir: String,
@@ -282,13 +319,31 @@ service_commands! { ReviewCommand, ReviewAction, ReviewRequest, Summary;
         candidate_id: Option<String>,
         locks: Option<BTreeMap<String, String>>,
         crop: Option<CropRect>,
-        crops: Option<BTreeMap<String, CropRect>>,
+        clear_crop: Option<bool>,
+        crops: Option<BTreeMap<String, Option<CropRect>>>,
     },
     Unlock {
         workspace_dir: String,
         all_locked: Option<bool>,
         slot_id: Option<String>,
         slot_ids: Option<Vec<String>>,
+    },
+    Unstage {
+        workspace_dir: String,
+        all_staged: Option<bool>,
+        slot_id: Option<String>,
+        slot_ids: Option<Vec<String>>,
+    },
+    Inspect {
+        workspace_dir: String,
+        slot_id: Option<String>,
+        slot_ids: Option<Vec<String>>,
+        candidate_id: Option<String>,
+        inline_image: Option<bool>,
+    },
+    Gc {
+        workspace_dir: String,
+        dry_run: Option<bool>,
     },
     Reject {
         workspace_dir: String,
@@ -322,7 +377,8 @@ service_commands! { ReviewCommand, ReviewAction, ReviewRequest, Summary;
         picks: Option<BTreeMap<String, String>>,
         locks: Option<BTreeMap<String, String>>,
         unlocks: Option<Vec<String>>,
-        crops: Option<BTreeMap<String, CropRect>>,
+        unstages: Option<Vec<String>>,
+        crops: Option<BTreeMap<String, Option<CropRect>>>,
         rejects: Option<BTreeMap<String, Vec<String>>>,
         reroll_slots: Option<Vec<String>>,
         profile: Option<String>,
@@ -383,6 +439,74 @@ pub fn dispatch_plan_command(
     cache: &mut AtelierCache,
 ) -> Result<Value> {
     match cmd {
+        PlanCommand::Init {
+            workspace_dir,
+            name,
+            target_dir,
+            preset,
+            from_image,
+        } => {
+            let ws_trim = workspace_dir.trim();
+            if ws_trim.is_empty() {
+                return Err(UibeniError::Manifest(
+                    "init requires non-empty 'workspace_dir'".to_string(),
+                ));
+            }
+            let ws_path = Path::new(ws_trim);
+            let effective_name = name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(String::from)
+                .or_else(|| {
+                    ws_path
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .map(String::from)
+                })
+                .unwrap_or_else(|| "uibeni-atelier".to_string());
+            let parsed_preset = preset
+                .as_deref()
+                .map(crate::InitPreset::parse)
+                .transpose()?;
+            if let Some(img_raw) = from_image
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                let report = crate::init_workspace_from_image(
+                    ws_path,
+                    &effective_name,
+                    target_dir.as_deref(),
+                    parsed_preset,
+                    Path::new(img_raw),
+                )?;
+                Ok(serde_json::json!({
+                    "workspace_dir": crate::paths::clean_display_path(ws_path),
+                    "manifest_path": crate::paths::path_to_clean_string(&report.manifest_path),
+                    "copied_ref_rel_path": report.copied_ref_rel_path,
+                    "imported_profile_rel_path": report.imported_profile_rel_path,
+                    "metadata": report.metadata,
+                }))
+            } else {
+                let manifest_path = crate::init_workspace_with_options(
+                    ws_path,
+                    &effective_name,
+                    target_dir.as_deref(),
+                    parsed_preset.unwrap_or_default(),
+                )?;
+                Ok(serde_json::json!({
+                    "workspace_dir": crate::paths::clean_display_path(ws_path),
+                    "manifest_path": crate::paths::path_to_clean_string(&manifest_path),
+                }))
+            }
+        }
+        PlanCommand::Doctor { workspace_dir } => {
+            let report = crate::doctor::inspect_workspace(Path::new(&workspace_dir))?;
+            Ok(serde_json::to_value(report)?)
+        }
         PlanCommand::ListPresets {} => Ok(crate::presets::preset_catalog_json()),
         PlanCommand::InspectMeta { image_path } => {
             let trimmed = image_path.trim();
