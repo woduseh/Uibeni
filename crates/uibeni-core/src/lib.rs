@@ -19,6 +19,7 @@ pub mod rpc;
 pub mod service;
 pub mod sheet;
 pub mod store;
+pub mod uimori;
 pub mod worker;
 
 #[cfg(test)]

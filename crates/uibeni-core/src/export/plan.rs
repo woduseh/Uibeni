@@ -1,12 +1,13 @@
 use super::{
-    compute_export_input_hash, encoded_image_has_alpha, output_ledger_key,
-    process_and_encode_image,
+    build_uimori_visual_metadata, compute_export_input_hash, encoded_image_has_alpha,
+    output_ledger_key, process_and_encode_image,
     publish::{read_optional, FileChange},
     sha256_hex, validate_export_output_path, CatalogInlineAsset, ExportOptions, ExportedAssetItem,
     LockedSlotProvenance, Result, UibeniError,
 };
 use crate::{
     manifest::{ExportTarget, SelectionState, SlotRole},
+    paths::path_to_clean_string,
     planner::ResolvedSlot,
     store::{now_epoch_ms, AtelierStore, CandidateRecord, CropRect, ExportLedgerEntry},
 };
@@ -37,6 +38,7 @@ pub(super) struct Asset {
     pub ledger: ExportLedgerEntry,
     pub provenance: LockedSlotProvenance,
     pub change: Option<FileChange>,
+    pub encoded_bytes: Option<Vec<u8>>,
 }
 
 pub(super) fn plan_export<'a>(
@@ -122,6 +124,8 @@ pub(super) struct Destination<'a> {
     pub ledger: &'a BTreeMap<String, ExportLedgerEntry>,
     pub runtime: &'a Path,
     pub options: &'a ExportOptions,
+    pub has_local_target: bool,
+    pub referenced_image_ids: &'a BTreeSet<String>,
 }
 
 impl Destination<'_> {
@@ -137,9 +141,17 @@ impl Destination<'_> {
         let max_dimension = slot.max_dimension.or(self.target.max_dimension);
         let input_hash =
             compute_export_input_hash(&cand.sha256, crop.as_ref(), max_dimension, &output, format)?;
-        let prev = self.ledger.get(&output_ledger_key(&output));
+        let prev = if self.has_local_target {
+            self.ledger.get(&output_ledger_key(&output))
+        } else {
+            None
+        };
         let path = self.dir.join(&output);
-        let existing_bytes = read_optional(&path)?;
+        let existing_bytes = if self.has_local_target {
+            read_optional(&path)?
+        } else {
+            None
+        };
         let current = existing_bytes.as_deref().map(sha256_hex);
         let managed = prev.and_then(|e| e.output_sha256.as_ref());
         let matches_ledger = current.is_some() && current.as_ref() == managed;
@@ -147,18 +159,29 @@ impl Destination<'_> {
         let cache_hit = prev.filter(|e| {
             !self.options.force && !renamed && matches_ledger && e.input_hash == input_hash
         });
+        let need_payload_bytes = (self.options.stage_uimori_uploads && !self.options.dry_run)
+            || self.options.include_base64;
         let mut change = None;
-        let (width, height, bytes, format, output_sha256, has_alpha) = if let Some(hit) = cache_hit
+        let (width, height, bytes, format, output_sha256, has_alpha, encoded_bytes) = if let Some(
+            hit,
+        ) =
+            cache_hit
         {
+            let has_alpha = existing_bytes
+                .as_deref()
+                .is_some_and(encoded_image_has_alpha);
             (
                 hit.width,
                 hit.height,
                 hit.bytes,
                 hit.format.clone(),
                 hit.output_sha256.clone(),
-                existing_bytes
-                    .as_deref()
-                    .is_some_and(encoded_image_has_alpha),
+                has_alpha,
+                if need_payload_bytes {
+                    existing_bytes
+                } else {
+                    None
+                },
             )
         } else {
             let source = self.runtime.join(&cand.file_rel_path);
@@ -180,39 +203,79 @@ impl Destination<'_> {
             let bytes = encoded.len();
             let digest = sha256_hex(&encoded);
             let same_bytes = current.as_ref() == Some(&digest);
-            if renamed || !same_bytes {
-                if !same_bytes && current.is_some() && !matches_ledger {
+            let payload_clone = need_payload_bytes.then(|| encoded.clone());
+            if self.has_local_target && (renamed || !same_bytes) {
+                if !same_bytes
+                    && current.is_some()
+                    && !matches_ledger
+                    && !self.options.overwrite_external
+                {
                     return Err(UibeniError::Export(format!(
-                        "'{}' 파일이 외부에서 수정됐거나 이전 배포본임을 확인할 수 없어요. 원본을 다른 곳으로 옮긴 뒤 다시 배포해 주세요.",path.display()
-                    )));
+                            "'{}' 파일이 외부에서 수정됐거나 이전 배포본임을 확인할 수 없어요. 원본을 다른 곳으로 옮기거나 overwrite_external=true로 다시 배포해 주세요.",
+                            path.display()
+                        )));
                 }
                 change = Some(FileChange {
-                    path,
+                    path: path.clone(),
                     expected_hash: current,
                     contents: Some(encoded),
                 });
             }
-            (width, height, bytes, format, Some(digest), has_alpha)
+            (
+                width,
+                height,
+                bytes,
+                format,
+                Some(digest),
+                has_alpha,
+                payload_clone,
+            )
         };
-        let status = if change.is_none() {
+        let status = if !self.has_local_target {
+            if self.options.stage_uimori_uploads && !self.options.dry_run {
+                "staged_upload"
+            } else {
+                "virtual"
+            }
+        } else if change.is_none() {
             "unchanged"
         } else if prev.is_some() {
             "updated"
         } else {
             "added"
         };
+        let mime = if format == "png" || output.to_ascii_lowercase().ends_with(".png") {
+            "image/png".to_string()
+        } else {
+            "image/webp".to_string()
+        };
+        let abs_path =
+            (self.has_local_target && !self.options.dry_run).then(|| path_to_clean_string(&path));
         let asset_stem = Path::new(&output)
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or(&slot.id)
             .to_string();
+        let (
+            uimori_asset_id,
+            allowed_use,
+            set_as_portrait,
+            theme_asset_name,
+            theme_css_var,
+            uimori_visual_asset,
+        ) = build_uimori_visual_metadata(slot, &asset_stem, has_alpha, self.referenced_image_ids);
         let inline = (slot.role == SlotRole::Inline).then(|| CatalogInlineAsset {
             slot_id: slot.id.clone(),
             asset_stem: asset_stem.clone(),
+            uimori_asset_id: uimori_asset_id.clone(),
             output_rel_path: output.clone(),
+            mime: mime.clone(),
             img_tag: format!("<img src=\"{asset_stem}\">"),
-            uimori_cue: format!("{{{{img::{asset_stem}}}}}"),
+            uimori_cue: format!("{{{{img::{uimori_asset_id}}}}}"),
             has_alpha,
+            theme_asset_name: theme_asset_name.clone(),
+            theme_css_var: theme_css_var.clone(),
+            uimori_visual_asset: uimori_visual_asset.clone(),
             when_to_use: slot.when_to_use.clone(),
             axis_values: slot.axis_values.clone(),
             vars: slot.vars.clone(),
@@ -223,12 +286,22 @@ impl Destination<'_> {
             selection_state: state.into(),
             candidate_id: cand.id.clone(),
             output_rel_path: output.clone(),
+            abs_path,
             asset_stem,
+            uimori_asset_id,
             format: format.clone(),
+            mime,
             width,
             height,
             bytes,
             has_alpha,
+            allowed_use,
+            set_as_portrait,
+            theme_asset_name,
+            theme_css_var,
+            uimori_visual_asset,
+            uimori_upload_id: None,
+            base64_data_uri: None,
             sha256: output_sha256.clone(),
             status: status.into(),
         };
@@ -270,6 +343,7 @@ impl Destination<'_> {
             ledger,
             provenance,
             change,
+            encoded_bytes,
         })
     }
 }

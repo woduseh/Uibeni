@@ -65,6 +65,10 @@ pub struct BatchRequest {
     pub auto_stage: Option<bool>,
     #[serde(default)]
     pub auto_lock: Option<bool>,
+    #[serde(default)]
+    pub status: Option<String>,
+    #[serde(default)]
+    pub limit: Option<usize>,
 }
 
 fn counts_from_jobs(jobs: &[JobRecord]) -> QueueCounts {
@@ -94,6 +98,25 @@ pub fn handle_batch(
     match req.action {
         BatchAction::Enqueue | BatchAction::Refine => batch_enqueue(ws, req, runtime, launcher),
         BatchAction::Status => {
+            if req.limit == Some(0) {
+                return Err(UibeniError::Manifest(
+                    "status limit must be positive".to_string(),
+                ));
+            }
+            let status_filter = req
+                .status
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_ascii_lowercase);
+            let parsed_single_status = match status_filter.as_deref() {
+                None | Some("active") => None,
+                Some(raw) => Some(JobStatus::parse(raw).map_err(|_| {
+                    UibeniError::Manifest(format!(
+                        "unsupported batch status filter '{raw}' (expected active|queued|waiting_anchor|submitting|running|cancelling|completed|failed|cancelled|uncertain)"
+                    ))
+                })?),
+            };
             let effective_slots = merge_slot_ids(req.slot_id.as_deref(), req.slot_ids.as_deref());
             if let Some(store) = AtelierStore::open_read_only(ws)? {
                 let mut jobs = store.list_jobs(req.batch_id.as_deref(), None)?;
@@ -105,11 +128,40 @@ pub fn handle_batch(
                 } else {
                     store.queue_counts(req.batch_id.as_deref())?
                 };
+                if status_filter.as_deref() == Some("active") {
+                    jobs.retain(|j| {
+                        matches!(
+                            j.status,
+                            JobStatus::Queued
+                                | JobStatus::WaitingAnchor
+                                | JobStatus::Submitting
+                                | JobStatus::Running
+                                | JobStatus::Cancelling
+                        )
+                    });
+                } else if let Some(wanted) = parsed_single_status {
+                    jobs.retain(|j| j.status == wanted);
+                }
+                let total_jobs = jobs.len();
+                let truncated = if let Some(limit) = req.limit {
+                    if jobs.len() > limit {
+                        let start = jobs.len() - limit;
+                        jobs.drain(..start);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
                 Ok(json!({
                     "paused": store.is_paused()?,
                     "lease": store.read_lease()?,
                     "live_progress": read_live_progress(ws),
                     "counts": counts,
+                    "status_filter": status_filter,
+                    "total_jobs": total_jobs,
+                    "truncated": truncated,
                     "jobs": jobs,
                 }))
             } else {
@@ -118,6 +170,9 @@ pub fn handle_batch(
                     "lease": Value::Null,
                     "live_progress": read_live_progress(ws),
                     "counts": QueueCounts::default(),
+                    "status_filter": status_filter,
+                    "total_jobs": 0,
+                    "truncated": false,
                     "jobs": [],
                 }))
             }

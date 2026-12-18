@@ -49,6 +49,7 @@ try {
   });
   const { validateIllustrationAppearanceProfiles } = await server.ssrLoadModule('/core/illustration-profiles.ts');
   const { validateEntityProjectionConfig } = await server.ssrLoadModule('/core/narrative-entities.ts');
+  const { validateNativeVisualDefinition, WORK_LOOK_NAME_PATTERN } = await server.ssrLoadModule('/core/native-work.ts');
   assert.deepEqual(validateIllustrationAppearanceProfiles(profiles), profiles);
 
   assert.equal(report.catalog.inline_assets[0].uimori_cue, `{{img::${report.items[0].asset_stem}}}`);
@@ -61,6 +62,7 @@ try {
 
   mkdirSync(nativeWork, { recursive: true });
   writeFileSync(join(nativeWork, 'work.yaml'), 'version: 1\nslug: atelier-native\n', 'utf8');
+  writeFileSync(join(nativeWork, 'assets.yaml'), 'images: []\n', 'utf8');
   run('init', nativeAtelier, '--name', 'AtelierNative', '--target', '../native-work');
   const outfits20 = Array.from({ length: 20 }, (_, i) => {
     const num = String(i + 1).padStart(2, '0');
@@ -68,7 +70,7 @@ try {
   }).join('\n');
   writeFileSync(
     join(nativeAtelier, 'uibeni.yaml'),
-    `version: 1\nname: AtelierNative\ntarget:\n  work_dir: "../native-work"\ncharacters:\n  - id: char\n    name: Char\n    gender: girl\n    appearance: "silver hair, amber eyes"\n    reference_image_id: Char_Home_Default\n    reference_crop: [0.05, 0.02, 0.9, 0.7]\n    active_outfit: outfit_18\n    outfits:\n${outfits20}\nslots:\n  - id: Char_Home_Default\n    role: inline\n    output_path: assets/other/image/Char_Home_Default.webp\n`,
+    `version: 1\nname: AtelierNative\ntarget:\n  work_dir: "../native-work"\ncharacters:\n  - id: char\n    name: Char\n    gender: "automaton girl"\n    appearance: "silver hair, amber eyes"\n    reference_image_id: Char_Home_Default\n    reference_crop: [0.05, 0.02, 0.9, 0.7]\n    active_outfit: outfit_18\n    asset_aliases:\n      home_default: Char_Home_Default\n    outfits:\n${outfits20}\nslots:\n  - id: Char_Home_Default\n    role: inline\n    output_path: images/Char_Home_Default.webp\n    visual:\n      role: portrait\n      entity_id: char\n      outfit_id: outfit_18\n      expression: calm\n      aliases: ["char default"]\n      tags: ["portrait", "main"]\n      use: explicit\n      theme_asset_name: "Char Home Default"\n      allowed_use: both\n      set_as_portrait: true\n      framing:\n        focalX: 0.5\n        focalY: 0.25\n        scale: 1.15\n      alt: "Char default portrait"\n`,
     'utf8',
   );
   run('ingest', nativeAtelier, 'Char_Home_Default', sampleImg, '--stage');
@@ -80,19 +82,39 @@ try {
   assert.equal(existsSync(join(nativeWork, 'illustration-profiles.json')), false);
   assert.equal(existsSync(join(nativeWork, nativeDry.items[0].output_rel_path)), false);
 
-  const nativeReport = JSON.parse(run('export', nativeAtelier, '--include-staged'));
+  const nativeReport = JSON.parse(run('export', nativeAtelier, '--include-staged', '--include-base64'));
   assert.equal(nativeReport.exported_count, 1);
   assert.equal(nativeReport.illustration_profiles_path ?? null, null);
   assert.ok(nativeReport.warnings?.some((w) => w.includes('work.yaml') && w.includes('illustration-profiles.json')));
   assert.equal(existsSync(join(nativeWork, 'illustration-profiles.json')), false);
   assert.equal(existsSync(join(nativeWork, nativeReport.items[0].output_rel_path)), true);
+  assert.equal(nativeReport.items[0].mime, 'image/webp');
+  assert.equal(nativeReport.items[0].allowed_use, 'both');
+  assert.equal(nativeReport.items[0].set_as_portrait, true);
+  assert.match(nativeReport.items[0].theme_asset_name, WORK_LOOK_NAME_PATTERN);
+  assert.equal(nativeReport.items[0].theme_css_var, `var(--theme-image-${nativeReport.items[0].theme_asset_name})`);
+  assert.ok(nativeReport.items[0].base64_data_uri?.startsWith('data:image/webp;base64,'));
+  assert.ok(nativeReport.items[0].abs_path);
+
+  const nativeImageIds = new Set(nativeReport.items.map((item) => item.uimori_asset_id));
+  const validatedVisuals = validateNativeVisualDefinition(
+    { assets: nativeReport.catalog.uimori_visual_assets },
+    nativeImageIds,
+  );
+  assert.deepEqual(validatedVisuals.assets, nativeReport.catalog.uimori_visual_assets);
+
   assert.equal(nativeReport.catalog.uimori_entity_projections[0].illustration.outfits.length, 20);
   const validatedNativeProj = validateEntityProjectionConfig({
     illustration: nativeReport.catalog.uimori_entity_projections[0].illustration,
+    storyUi: nativeReport.catalog.uimori_entity_projections[0].storyUi,
   });
   assert.deepEqual(
     validatedNativeProj.illustration,
     nativeReport.catalog.uimori_entity_projections[0].illustration,
+  );
+  assert.deepEqual(
+    validatedNativeProj.storyUi,
+    nativeReport.catalog.uimori_entity_projections[0].storyUi,
   );
   assert.deepEqual(
     validateIllustrationAppearanceProfiles(nativeReport.catalog.illustration_profiles),
@@ -101,7 +123,7 @@ try {
   const nativeDoctor = JSON.parse(run('doctor', nativeAtelier, '--json'));
   assert.equal(nativeDoctor.verified_outputs, 1);
   assert.deepEqual(nativeDoctor.errors, []);
-  console.log('Uibeni → Uifumi CHARX / Uimori v0.62 Native Work · 이미지, 50복장 엔티티 프로젝션, referenceCrop 검증 통과');
+  console.log('Uibeni → Uifumi CHARX / Uimori v0.63 Native Work · visuals.assets, theme-asset, storyUi.assetAliases, 50복장 엔티티 프로젝션 검증 통과');
 } finally {
   await server?.close();
   rmSync(fixture, { recursive: true, force: true });

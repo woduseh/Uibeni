@@ -37,7 +37,7 @@ pub enum UibeniError {
     #[error("database error: {0}")]
     Database(String),
 
-    #[error("slot '{0}' is locked by user and cannot be modified by agent")]
+    #[error("slot '{0}' is locked (unlock or supply a replacement pick/lock to modify)")]
     SlotLocked(String),
 
     #[error(

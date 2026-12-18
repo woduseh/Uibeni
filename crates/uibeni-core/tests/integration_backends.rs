@@ -171,9 +171,7 @@ reference_images:
     let env_status = handle_env(
         &EnvRequest {
             action: uibeni_core::service::EnvAction::Status,
-            target: None,
-            comfyui_url: None,
-            node_classes: None,
+            ..Default::default()
         },
         &runtime,
     )
@@ -245,12 +243,12 @@ reference_images:
             )])),
             crops: Some(std::collections::BTreeMap::from([(
                 "Hina_default".into(),
-                uibeni_core::store::CropRect {
+                Some(uibeni_core::store::CropRect {
                     x: 0.0,
                     y: 0.05,
                     w: 1.0,
                     h: 0.8,
-                },
+                }),
             )])),
             ..Default::default()
         },
@@ -1016,9 +1014,8 @@ rules:
     let inspected = handle_env(
         &EnvRequest {
             action: uibeni_core::service::EnvAction::InspectComfyui,
-            target: None,
-            comfyui_url: None,
             node_classes: Some(vec!["KSampler".into(), "MissingNode".into()]),
+            ..Default::default()
         },
         &runtime,
     )

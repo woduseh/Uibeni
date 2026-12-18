@@ -71,9 +71,15 @@ pub struct ReviewRequest {
     #[serde(default)]
     pub unlocks: Option<Vec<String>>,
     #[serde(default)]
+    pub unstages: Option<Vec<String>>,
+    #[serde(default)]
     pub crop: Option<CropRect>,
     #[serde(default)]
-    pub crops: Option<BTreeMap<String, CropRect>>,
+    pub clear_crop: Option<bool>,
+    #[serde(default)]
+    pub crops: Option<BTreeMap<String, Option<CropRect>>>,
+    #[serde(default)]
+    pub dry_run: Option<bool>,
     #[serde(default)]
     pub rejects: Option<BTreeMap<String, Vec<String>>>,
     #[serde(default)]
@@ -474,6 +480,12 @@ pub fn handle_review(
         }
         ReviewAction::Lock => handle_review_lock(ws, req, runtime, launcher),
         ReviewAction::Unlock => handle_review_unlock(ws, req),
+        ReviewAction::Unstage => handle_review_unstage(ws, req),
+        ReviewAction::Inspect => review_inspect(req),
+        ReviewAction::Gc => {
+            let report = super::gc_workspace(ws, req.dry_run.unwrap_or(false))?;
+            Ok(serde_json::to_value(report)?)
+        }
         ReviewAction::Reject => {
             let slot_id = req
                 .slot_id
@@ -652,14 +664,25 @@ fn handle_review_lock(
     }
 
     let mut crops_map = req.crops.clone().unwrap_or_default();
-    if let Some(ref single_crop) = req.crop {
+    if req.clear_crop.unwrap_or(false) {
         let crop_targets: Vec<String> = if let Some(ref ids) = target_ids {
             ids.clone()
         } else {
             locks_map.keys().cloned().collect()
         };
         for sid in crop_targets {
-            crops_map.entry(sid).or_insert_with(|| single_crop.clone());
+            crops_map.entry(sid).or_insert(None);
+        }
+    } else if let Some(ref single_crop) = req.crop {
+        let crop_targets: Vec<String> = if let Some(ref ids) = target_ids {
+            ids.clone()
+        } else {
+            locks_map.keys().cloned().collect()
+        };
+        for sid in crop_targets {
+            crops_map
+                .entry(sid)
+                .or_insert_with(|| Some(single_crop.clone()));
         }
     }
 
@@ -727,6 +750,131 @@ fn handle_review_unlock(ws: &Path, req: &ReviewRequest) -> Result<Value> {
     }))
 }
 
+fn handle_review_unstage(ws: &Path, req: &ReviewRequest) -> Result<Value> {
+    let mut store = AtelierStore::open(ws)?;
+    let all_staged = req.all_staged.unwrap_or(false);
+    let target_ids = merge_slot_ids(req.slot_id.as_deref(), req.slot_ids.as_deref());
+
+    let mut unstages = Vec::new();
+    if all_staged {
+        for (slot_id, sel) in store.list_selections()? {
+            if matches!(sel.state, SelectionState::Staged { .. }) {
+                unstages.push(slot_id);
+            }
+        }
+    }
+    if let Some(ids) = target_ids {
+        for sid in ids {
+            if !unstages.iter().any(|existing| existing == &sid) {
+                unstages.push(sid);
+            }
+        }
+    }
+
+    if !all_staged && unstages.is_empty() {
+        return Err(UibeniError::Manifest(
+            "unstage requires 'all_staged: true', 'slot_id', or 'slot_ids'".to_string(),
+        ));
+    }
+
+    let tx_out = store.apply_review_decision(&ReviewDecisionTxInput {
+        unstages,
+        by_agent: true,
+        ..Default::default()
+    })?;
+    Ok(json!({
+        "unstaged_count": tx_out.unstaged_count,
+        "selections": tx_out.selections,
+    }))
+}
+
+pub fn review_inspect(req: &ReviewRequest) -> Result<Value> {
+    let ws = Path::new(&req.workspace_dir);
+    let manifest = load_manifest(ws)?;
+    let plan = resolve_slot_plan(&manifest)?;
+    let target_ids = merge_slot_ids(req.slot_id.as_deref(), req.slot_ids.as_deref())
+        .filter(|ids| !ids.is_empty())
+        .ok_or_else(|| {
+            UibeniError::Manifest("inspect requires 'slot_id' or non-empty 'slot_ids'".to_string())
+        })?;
+    let planned_ids: BTreeSet<&str> = plan.slots.iter().map(|s| s.id.as_str()).collect();
+    for sid in &target_ids {
+        if !planned_ids.contains(sid.as_str()) {
+            return Err(UibeniError::NotFound(format!(
+                "slot '{sid}' not found in manifest"
+            )));
+        }
+    }
+    let rt_clean_path = PathBuf::from(clean_display_path(ws)).join(UIBENI_RUNTIME_DIR);
+    let store = AtelierStore::open_read_only(ws)?;
+    let mut items = Vec::with_capacity(target_ids.len());
+
+    for sid in &target_ids {
+        let Some(ref store) = store else {
+            return Err(UibeniError::NotFound(format!(
+                "slot '{sid}' has no candidates yet"
+            )));
+        };
+        let sel = store.get_selection(sid)?;
+        let active = store.list_candidates(sid, false)?;
+        let chosen = if let Some(raw_cid) = req
+            .candidate_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let resolved = resolve_candidate_id_or_badge(store, sid, raw_cid)?;
+            store
+                .get_candidate(&resolved)?
+                .ok_or_else(|| UibeniError::NotFound(format!("candidate '{resolved}' not found")))?
+        } else if let Some(sel_cid) = sel.state.candidate_id() {
+            active
+                .iter()
+                .find(|c| c.id == sel_cid)
+                .cloned()
+                .or_else(|| store.get_candidate(sel_cid).ok().flatten())
+                .ok_or_else(|| {
+                    UibeniError::NotFound(format!(
+                        "selected candidate '{sel_cid}' for slot '{sid}' not found"
+                    ))
+                })?
+        } else {
+            active.last().cloned().ok_or_else(|| {
+                UibeniError::NotFound(format!("slot '{sid}' has no active candidates"))
+            })?
+        };
+        let badge = active
+            .iter()
+            .position(|c| c.id == chosen.id)
+            .map(|idx| format!("#{}", idx + 1));
+        let file_path = join_clean_path(&rt_clean_path, &chosen.file_rel_path);
+        items.push(json!({
+            "slot_id": sid,
+            "selection": sel.state,
+            "crop": sel.crop,
+            "candidate_id": chosen.id,
+            "badge": badge,
+            "file_path": file_path,
+            "width": chosen.width,
+            "height": chosen.height,
+            "seed": chosen.seed,
+            "backend": chosen.backend,
+            "profile_path": chosen.profile_path,
+            "stage": chosen.stage,
+            "generation_hop": chosen.generation_hop,
+            "parent_candidate_id": chosen.parent_candidate_id,
+            "rejected": chosen.rejected,
+            "recipe": chosen.recipe,
+        }));
+    }
+
+    Ok(json!({
+        "workspace_name": manifest.name,
+        "count": items.len(),
+        "items": items,
+    }))
+}
+
 fn handle_review_decide(
     ws: &Path,
     req: &ReviewRequest,
@@ -753,6 +901,7 @@ fn handle_review_decide(
 
     let tx_input = ReviewDecisionTxInput {
         unlocks: req.unlocks.clone().unwrap_or_default(),
+        unstages: req.unstages.clone().unwrap_or_default(),
         rejects: req.rejects.clone().unwrap_or_default(),
         picks: req.picks.clone().unwrap_or_default(),
         locks: req.locks.clone().unwrap_or_default(),
@@ -791,6 +940,7 @@ fn handle_review_decide(
             "staged_count": tx_out.staged_count,
             "locked_count": tx_out.locked_count,
             "unlocked_count": tx_out.unlocked_count,
+            "unstaged_count": tx_out.unstaged_count,
             "cropped_count": tx_out.cropped_count,
             "rejected_count": tx_out.rejected_count,
             "promoted_waiting_jobs": tx_out.promoted_waiting_jobs,
@@ -810,6 +960,7 @@ fn handle_review_decide(
         "staged_count": tx_out.staged_count,
         "locked_count": tx_out.locked_count,
         "unlocked_count": tx_out.unlocked_count,
+        "unstaged_count": tx_out.unstaged_count,
         "cropped_count": tx_out.cropped_count,
         "rejected_count": tx_out.rejected_count,
         "promoted_waiting_jobs": tx_out.promoted_waiting_jobs,

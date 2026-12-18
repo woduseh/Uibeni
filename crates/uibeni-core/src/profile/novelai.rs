@@ -17,14 +17,22 @@ use crate::{
 };
 
 pub fn novelai_is_v5_precise_reference_model(model: &str) -> bool {
-    matches!(
-        model.trim(),
-        "nai-diffusion-5-full" | "nai-diffusion-5-curated" | NOVELAI_MEDIUM_EFFORT_MODEL
-    )
+    let trimmed = model.trim();
+    if trimmed == NOVELAI_MEDIUM_EFFORT_MODEL || trimmed.ends_with("-medium-effort") {
+        return false;
+    }
+    if let Some(rest) = trimmed.strip_prefix("nai-diffusion-") {
+        let major_part = rest.split('-').next().unwrap_or("");
+        if let Ok(major) = major_part.parse::<u32>() {
+            return major >= 5;
+        }
+    }
+    false
 }
 
 pub fn novelai_supports_precise_reference(model: &str) -> bool {
-    model.starts_with("nai-diffusion-4-5") || novelai_is_v5_precise_reference_model(model)
+    let trimmed = model.trim();
+    trimmed.starts_with("nai-diffusion-4-5") || novelai_is_v5_precise_reference_model(trimmed)
 }
 
 pub fn novelai_is_medium_effort(model: &str, effort: Option<&str>) -> bool {
@@ -170,14 +178,9 @@ pub(super) fn validate_novelai_profile(nai: &NovelAiProfile) -> Result<()> {
                 effort
             )));
         }
-        if eff == "medium"
-            && !matches!(
-                nai.model.trim(),
-                "nai-diffusion-5-full" | NOVELAI_MEDIUM_EFFORT_MODEL
-            )
-        {
+        if eff == "medium" && !novelai_is_v5_precise_reference_model(&nai.model) {
             return Err(UibeniError::Profile(format!(
-                "NovelAI effort 'medium' requires model 'nai-diffusion-5-full', got '{}'",
+                "NovelAI effort 'medium' requires a NovelAI V5+ model, got '{}'",
                 nai.model
             )));
         }
@@ -457,6 +460,24 @@ pub fn apply_novelai_params_override(
     if let Some(vp) = ov.variety_plus {
         spec.variety_plus = vp;
     }
+    if let Some(ref model) = ov.model {
+        let trimmed = model.trim();
+        if !trimmed.is_empty() {
+            spec.model = trimmed.to_string();
+        }
+    }
+    if let Some(ref effort) = ov.effort {
+        let trimmed = effort.trim();
+        if !trimmed.is_empty() {
+            if trimmed == "medium" && !novelai_is_v5_precise_reference_model(&spec.model) {
+                return Err(UibeniError::Profile(format!(
+                    "NovelAI effort 'medium' requires a NovelAI V5+ model, got '{}'",
+                    spec.model
+                )));
+            }
+            spec.effort = Some(trimmed.to_string());
+        }
+    }
     if let Some(strength) = ov.strength.or(ov.denoise) {
         if let Some(ref mut i2i) = spec.img2img {
             i2i.strength = strength.clamp(0.01, 0.99);
@@ -499,4 +520,86 @@ pub fn lint_novelai_spec(slot_id: &str, spec: &ResolvedNovelAiSpec) -> Vec<Promp
         ));
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn v5_precise_reference_model_is_forward_compatible_for_v5_and_v6_plus() {
+        assert!(novelai_is_v5_precise_reference_model(
+            "nai-diffusion-5-full"
+        ));
+        assert!(novelai_is_v5_precise_reference_model(
+            "nai-diffusion-5-curated"
+        ));
+        assert!(novelai_is_v5_precise_reference_model(
+            "nai-diffusion-5-inpainting"
+        ));
+        assert!(novelai_is_v5_precise_reference_model(
+            "nai-diffusion-6-full"
+        ));
+        assert!(!novelai_is_v5_precise_reference_model(
+            NOVELAI_MEDIUM_EFFORT_MODEL
+        ));
+        assert!(!novelai_supports_precise_reference(
+            NOVELAI_MEDIUM_EFFORT_MODEL
+        ));
+        assert!(!novelai_is_v5_precise_reference_model(
+            "nai-diffusion-4-5-full"
+        ));
+        assert!(!novelai_is_v5_precise_reference_model("nai-diffusion-3"));
+        assert!(novelai_supports_precise_reference("nai-diffusion-4-5-full"));
+        assert!(novelai_supports_precise_reference("nai-diffusion-6-full"));
+    }
+
+    #[test]
+    fn params_override_applies_model_and_effort_with_validation() {
+        let mut spec = ResolvedNovelAiSpec {
+            model: "nai-diffusion-5-full".to_string(),
+            effort: None,
+            width: 832,
+            height: 1216,
+            steps: 28,
+            scale: 5.0,
+            cfg_rescale: 0.0,
+            sampler: "k_euler_ancestral".to_string(),
+            noise_schedule: "karras".to_string(),
+            variety_plus: false,
+            quality_toggle: true,
+            uc_preset: 0,
+            timeout_ms: 90_000,
+            jitter_min_ms: 2_000,
+            jitter_max_ms: 4_000,
+            base_caption: "1girl".to_string(),
+            negative_prompt: String::new(),
+            characters: Vec::new(),
+            references: Vec::new(),
+            img2img: None,
+            estimated_anlas: 0,
+        };
+        apply_novelai_params_override(
+            &mut spec,
+            &JobParamsOverride {
+                model: Some("nai-diffusion-6-full".to_string()),
+                effort: Some("medium".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(spec.model, "nai-diffusion-6-full");
+        assert_eq!(spec.effort.as_deref(), Some("medium"));
+
+        let err = apply_novelai_params_override(
+            &mut spec,
+            &JobParamsOverride {
+                model: Some("nai-diffusion-4-5-full".to_string()),
+                effort: Some("medium".to_string()),
+                ..Default::default()
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("V5+"));
+    }
 }

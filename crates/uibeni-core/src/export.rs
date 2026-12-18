@@ -4,15 +4,19 @@ use crate::{
     from_yaml_str,
     imgops::{fit_dimensions, resize_rgb_fast, resize_rgba_fast, ResizeQuality},
     manifest::{
-        is_valid_uimori_ref_image_id, load_manifest, sanitize_workspace_rel_path, AxisItem,
-        ExportFormat, ExportTarget, OutfitManifestSpec, SlotRole, StudioManifest,
-        MAX_ILLUSTRATION_PROFILES, MAX_LEGACY_CHARACTER_OUTFITS, MAX_NATIVE_CHARACTER_OUTFITS,
+        is_valid_uimori_ref_image_id, load_manifest, normalize_uimori_asset_slug,
+        normalize_uimori_theme_asset_name, parse_crop_rect_str, sanitize_workspace_rel_path,
+        AxisItem, ExportFormat, ExportTarget, OutfitManifestSpec, SlotRole, StudioManifest,
+        UimoriVisualFraming, MAX_ILLUSTRATION_PROFILES, MAX_LEGACY_CHARACTER_OUTFITS,
+        MAX_NATIVE_CHARACTER_OUTFITS, UIMORI_ALLOWED_USES, UIMORI_VISUAL_ROLES, UIMORI_VISUAL_USES,
     },
     paths::path_to_clean_string,
     planner::{resolve_slot_plan, ResolvedSlot},
     store::{runtime_dir, AtelierStore, CropRect, ExportLedgerEntry},
+    uimori::{resolve_uimori_token, resolve_uimori_url, UimoriUploadClient},
     write_atomic,
 };
+use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use image::{DynamicImage, GenericImageView, ImageFormat};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -43,9 +47,19 @@ pub struct ExportOptions {
     #[serde(default)]
     pub force: bool,
     #[serde(default)]
+    pub overwrite_external: bool,
+    #[serde(default)]
     pub prune_orphans: bool,
     #[serde(default = "default_true")]
     pub write_lockfile: bool,
+    #[serde(default)]
+    pub stage_uimori_uploads: bool,
+    #[serde(default)]
+    pub uimori_url: Option<String>,
+    #[serde(default)]
+    pub uimori_token_env: Option<String>,
+    #[serde(default)]
+    pub include_base64: bool,
 }
 
 impl Default for ExportOptions {
@@ -56,8 +70,13 @@ impl Default for ExportOptions {
             dry_run: false,
             slot_ids: None,
             force: false,
+            overwrite_external: false,
             prune_orphans: false,
             write_lockfile: true,
+            stage_uimori_uploads: false,
+            uimori_url: None,
+            uimori_token_env: None,
+            include_base64: false,
         }
     }
 }
@@ -93,6 +112,34 @@ pub struct AtelierLockfile {
     pub slots: BTreeMap<String, LockedSlotProvenance>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
+pub struct UimoriVisualAsset {
+    pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entity_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub location_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outfit_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expression: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub event: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
+    #[serde(rename = "use", default, skip_serializing_if = "Option::is_none")]
+    pub use_mode: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub framing: Option<UimoriVisualFraming>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alt: Option<String>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[cfg_attr(test, derive(ts_rs::TS))]
 #[cfg_attr(test, ts(export_to = "generated/types.ts"))]
@@ -102,13 +149,33 @@ pub struct ExportedAssetItem {
     pub selection_state: String,
     pub candidate_id: String,
     pub output_rel_path: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub abs_path: Option<String>,
     pub asset_stem: String,
+    #[serde(default)]
+    pub uimori_asset_id: String,
     pub format: String,
+    #[serde(default)]
+    pub mime: String,
     pub width: u32,
     pub height: u32,
     pub bytes: usize,
     #[serde(default)]
     pub has_alpha: bool,
+    #[serde(default)]
+    pub allowed_use: String,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub set_as_portrait: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_asset_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_css_var: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uimori_visual_asset: Option<UimoriVisualAsset>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uimori_upload_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base64_data_uri: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sha256: Option<String>,
     #[serde(default)]
@@ -121,12 +188,22 @@ pub struct ExportedAssetItem {
 pub struct CatalogInlineAsset {
     pub slot_id: String,
     pub asset_stem: String,
+    #[serde(default)]
+    pub uimori_asset_id: String,
     pub output_rel_path: String,
+    #[serde(default)]
+    pub mime: String,
     pub img_tag: String,
     #[serde(default)]
     pub uimori_cue: String,
     #[serde(default)]
     pub has_alpha: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_asset_name: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub theme_css_var: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uimori_visual_asset: Option<UimoriVisualAsset>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub when_to_use: Option<String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
@@ -216,6 +293,24 @@ pub struct UimoriEntityIllustrationProjection {
     pub active_outfit_id: Option<String>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
+pub struct UimoriEntityAssetAlias {
+    pub alias: String,
+    pub image_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+#[cfg_attr(test, derive(ts_rs::TS))]
+#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
+pub struct UimoriEntityStoryUiProjection {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub asset_aliases: Vec<UimoriEntityAssetAlias>,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 #[cfg_attr(test, derive(ts_rs::TS))]
@@ -226,6 +321,8 @@ pub struct UimoriEntityProjectionEntry {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reference_crop: Option<CropRect>,
     pub illustration: UimoriEntityIllustrationProjection,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub story_ui: Option<UimoriEntityStoryUiProjection>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -242,6 +339,8 @@ pub struct SlotCatalog {
     pub illustration_profiles: Vec<UimoriAppearanceProfile>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub uimori_entity_projections: Vec<UimoriEntityProjectionEntry>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub uimori_visual_assets: BTreeMap<String, UimoriVisualAsset>,
     #[serde(default)]
     pub uifumi_lorebook_block: String,
 }
@@ -262,6 +361,10 @@ pub struct ExportReport {
     pub illustration_profiles_path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lockfile_path: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub uimori_staged_url: Option<String>,
+    #[serde(default)]
+    pub uimori_staged_count: usize,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub orphaned_outputs: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -352,6 +455,7 @@ pub(crate) fn external_profile_owner(dir: &Path) -> Result<Option<ExternalProfil
     }
     if dir.join("work.yaml").try_exists()?
         || dir.join("visuals.yaml").try_exists()?
+        || dir.join("assets.yaml").try_exists()?
         || dir.join(".uimori-native-link.json").try_exists()?
     {
         return Ok(Some(ExternalProfileOwner::NativeWork));
@@ -375,43 +479,86 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    let resolved_target = match (&manifest.target, override_dir) {
+    let (resolved_target, has_local_target) = match (&manifest.target, override_dir) {
         (Some(base), Some(ov)) => {
             let mut cloned = base.clone();
             cloned.uifumi_bot_dir = ov.to_string();
-            cloned
+            (cloned, true)
         }
-        (Some(base), None) => base.clone(),
-        (None, Some(ov)) => ExportTarget {
-            uifumi_bot_dir: ov.to_string(),
-            assets_subdir: "assets/other/image".to_string(),
-            icon_path: None,
-            format: ExportFormat::default(),
-            max_dimension: None,
-        },
+        (Some(base), None) => (base.clone(), true),
+        (None, Some(ov)) => (
+            ExportTarget {
+                uifumi_bot_dir: ov.to_string(),
+                assets_subdir: "assets/other/image".to_string(),
+                icon_path: None,
+                format: ExportFormat::default(),
+                max_dimension: None,
+            },
+            true,
+        ),
+        (None, None)
+            if options.stage_uimori_uploads || options.include_base64 || options.dry_run =>
+        {
+            (
+                ExportTarget {
+                    uifumi_bot_dir: String::new(),
+                    assets_subdir: "assets/other/image".to_string(),
+                    icon_path: None,
+                    format: ExportFormat::default(),
+                    max_dimension: None,
+                },
+                false,
+            )
+        }
         (None, None) => {
             return Err(UibeniError::Export(
-                "uibeni.yaml has no 'target' section configured (and no 'target_dir' override provided)"
+                "uibeni.yaml has no 'target' section configured (pass 'target_dir', 'stage_uimori_uploads: true', 'include_base64: true', or 'dry_run: true')"
                     .to_string(),
             ));
         }
     };
     let target = &resolved_target;
-    let target_bot_dir = resolve_target_dir(workspace_dir, &target.uifumi_bot_dir);
-    let key = normalize_target_ledger_key(&target_bot_dir);
-    let plan = resolve_slot_plan(&manifest)?;
-    let mut store = if options.dry_run {
-        AtelierStore::open_read_only(workspace_dir)?
+    let target_bot_dir = if has_local_target {
+        resolve_target_dir(workspace_dir, &target.uifumi_bot_dir)
     } else {
+        PathBuf::new()
+    };
+    let key = if has_local_target {
+        normalize_target_ledger_key(&target_bot_dir)
+    } else {
+        String::new()
+    };
+    let plan = resolve_slot_plan(&manifest)?;
+    let write_local = has_local_target && !options.dry_run;
+    let mut store = if write_local {
         Some(AtelierStore::open(workspace_dir)?)
+    } else {
+        AtelierStore::open_read_only(workspace_dir)?
     };
     let pending = plan_export(&plan.slots, store.as_ref(), options)?;
-    let raw_ledger = store
-        .as_ref()
-        .map(|s| s.load_export_ledger(&key))
-        .transpose()?
-        .unwrap_or_default();
+    let raw_ledger = if has_local_target {
+        store
+            .as_ref()
+            .map(|s| s.load_export_ledger(&key))
+            .transpose()?
+            .unwrap_or_default()
+    } else {
+        BTreeMap::new()
+    };
     let ledger = index_ledger(&raw_ledger);
+    let illustration_profiles = compile_uimori_appearance_profiles(&manifest);
+    let uimori_entity_projections = compile_uimori_entity_projections(&manifest);
+    let mut referenced_image_ids = BTreeSet::new();
+    for entry in &uimori_entity_projections {
+        if let Some(ref rid) = entry.illustration.reference_image_id {
+            referenced_image_ids.insert(rid.clone());
+        }
+        for outfit in &entry.illustration.outfits {
+            if let Some(ref rid) = outfit.reference_image_id {
+                referenced_image_ids.insert(rid.clone());
+            }
+        }
+    }
     let dest = Destination {
         target,
         dir: &target_bot_dir,
@@ -419,16 +566,47 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
         ledger: &ledger,
         runtime: &runtime_dir(workspace_dir),
         options,
+        has_local_target,
+        referenced_image_ids: &referenced_image_ids,
     };
-    let prepared = pending
+    let mut prepared = pending
         .jobs
         .into_par_iter()
         .map(|job| dest.prepare(job))
         .collect::<Result<Vec<_>>>()?;
 
+    let mut uimori_staged_url = None;
+    let mut uimori_staged_count = 0usize;
+    if options.stage_uimori_uploads && !options.dry_run && !prepared.is_empty() {
+        let base_url = resolve_uimori_url(options.uimori_url.as_deref())?;
+        let (token, token_env) = resolve_uimori_token(options.uimori_token_env.as_deref())?;
+        let mut client = UimoriUploadClient::new(&base_url, 5_000, 120_000)?;
+        client.ensure_authenticated(token.as_deref(), &token_env)?;
+        for asset in &mut prepared {
+            if let Some(ref bytes) = asset.encoded_bytes {
+                let receipt = client.stage_upload(bytes)?;
+                asset.item.uimori_upload_id = Some(receipt.upload_id);
+                uimori_staged_count += 1;
+            }
+        }
+        uimori_staged_url = Some(client.base_url().to_string());
+    }
+    if options.include_base64 {
+        for asset in &mut prepared {
+            if let Some(ref bytes) = asset.encoded_bytes {
+                asset.item.base64_data_uri = Some(format!(
+                    "data:{};base64,{}",
+                    asset.item.mime,
+                    B64.encode(bytes)
+                ));
+            }
+        }
+    }
+
     let mut changes = Changes::default();
     let mut items = Vec::with_capacity(prepared.len());
     let mut inline_assets = Vec::new();
+    let mut uimori_visual_assets = BTreeMap::new();
     let mut icon_asset = None;
     let mut exported_provenances = BTreeMap::new();
     let mut published_paths = BTreeMap::new();
@@ -439,83 +617,98 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
         if let Some(inline) = asset.inline {
             inline_assets.push(inline);
         }
+        if let Some(ref visual) = asset.item.uimori_visual_asset {
+            uimori_visual_assets.insert(asset.item.uimori_asset_id.clone(), visual.clone());
+        }
         if asset.item.role == SlotRole::Icon {
             icon_asset = Some(asset.item.output_rel_path.clone());
         }
-        let path = asset.item.output_rel_path.clone();
-        published_paths.insert(output_ledger_key(&path), path.clone());
-        let previous = raw_ledger.get(&path);
-        if !previous.is_some_and(|prev| {
-            prev.input_hash == asset.ledger.input_hash
-                && prev.output_sha256 == asset.ledger.output_sha256
-                && prev.candidate_id == asset.ledger.candidate_id
-                && prev.slot_id == asset.ledger.slot_id
-        }) {
-            changes.upserts.push(asset.ledger);
+        if has_local_target {
+            let path = asset.item.output_rel_path.clone();
+            published_paths.insert(output_ledger_key(&path), path.clone());
+            let previous = raw_ledger.get(&path);
+            if !previous.is_some_and(|prev| {
+                prev.input_hash == asset.ledger.input_hash
+                    && prev.output_sha256 == asset.ledger.output_sha256
+                    && prev.candidate_id == asset.ledger.candidate_id
+                    && prev.slot_id == asset.ledger.slot_id
+            }) {
+                changes.upserts.push(asset.ledger);
+            }
         }
         exported_provenances.insert(asset.item.slot_id.clone(), asset.provenance);
         items.push(asset.item);
     }
 
-    for path in raw_ledger.keys() {
-        if published_paths
-            .get(&output_ledger_key(path))
-            .is_some_and(|new| new != path)
-        {
-            changes.obsolete.push(path.clone());
-        }
-    }
-    let (orphaned_outputs, pruned_orphans) = changes.plan_orphans(&dest, &pending.outputs)?;
-    let illustration_profiles = compile_uimori_appearance_profiles(&manifest);
-    let uimori_entity_projections = compile_uimori_entity_projections(&manifest);
-    let profile_owner = store
-        .as_ref()
-        .map(|s| s.export_profile_sha256(&key))
-        .transpose()?
-        .flatten();
-    let illustration_profiles_path = changes.plan_profiles(
-        &target_bot_dir,
-        &illustration_profiles,
-        profile_owner.as_deref(),
-        options.slot_ids.is_some(),
-        items.is_empty(),
-    )?;
-    let lockfile_path = if options.write_lockfile {
-        changes.plan_lockfile(
-            workspace_dir,
-            &target_bot_dir,
-            &manifest.name,
-            &plan.slots,
-            exported_provenances,
-            options,
-        )?
-    } else {
-        None
-    };
-    if !options.dry_run {
-        let store = store.as_mut().expect("non-dry runs have an open store");
-        publish(changes.files, || {
-            store.apply_export_ledger_changes(
-                &key,
-                &changes.upserts,
-                &changes.obsolete,
-                changes.profile_digest.as_deref(),
-            )
-        })?;
-    }
+    let (orphaned_outputs, pruned_orphans, illustration_profiles_path, lockfile_path) =
+        if has_local_target {
+            for path in raw_ledger.keys() {
+                if published_paths
+                    .get(&output_ledger_key(path))
+                    .is_some_and(|new| new != path)
+                {
+                    changes.obsolete.push(path.clone());
+                }
+            }
+            let (orphans, pruned) = changes.plan_orphans(&dest, &pending.outputs)?;
+            let profile_owner = store
+                .as_ref()
+                .map(|s| s.export_profile_sha256(&key))
+                .transpose()?
+                .flatten();
+            let profiles_path = changes.plan_profiles(
+                &target_bot_dir,
+                &illustration_profiles,
+                profile_owner.as_deref(),
+                options.slot_ids.is_some(),
+                items.is_empty(),
+            )?;
+            let lock_path = if options.write_lockfile {
+                changes.plan_lockfile(
+                    workspace_dir,
+                    &target_bot_dir,
+                    &manifest.name,
+                    &plan.slots,
+                    exported_provenances,
+                    options,
+                )?
+            } else {
+                None
+            };
+            if !options.dry_run {
+                let store = store.as_mut().expect("non-dry runs have an open store");
+                publish(changes.files, || {
+                    store.apply_export_ledger_changes(
+                        &key,
+                        &changes.upserts,
+                        &changes.obsolete,
+                        changes.profile_digest.as_deref(),
+                    )
+                })?;
+            }
+            (orphans, pruned, profiles_path, lock_path)
+        } else {
+            (Vec::new(), Vec::new(), None, None)
+        };
 
     let axes_summary = build_axes_summary(&manifest.axes, &inline_assets);
     let uifumi_lorebook_block = build_uifumi_lorebook_block(&inline_assets, &axes_summary);
     Ok(ExportReport {
         dry_run: options.dry_run,
         include_staged: options.include_staged,
-        target_bot_dir: path_to_clean_string(&target_bot_dir),
+        target_bot_dir: if has_local_target {
+            path_to_clean_string(&target_bot_dir)
+        } else {
+            String::new()
+        },
         exported_count: items.len(),
         unchanged_count: items.iter().filter(|i| i.status == "unchanged").count(),
         skipped_empty_count: pending.missing_slots.len() - pending.skipped_staged,
         skipped_staged_count: pending.skipped_staged,
         illustration_profiles_path,
         lockfile_path,
+        uimori_staged_url,
+        uimori_staged_count,
         orphaned_outputs,
         pruned_orphans,
         warnings: changes.warnings,
@@ -528,6 +721,7 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
             axes_summary,
             illustration_profiles,
             uimori_entity_projections,
+            uimori_visual_assets,
             uifumi_lorebook_block,
         },
     })
@@ -777,13 +971,20 @@ fn axis_item_to_uimori_outfit(item: &AxisItem) -> UimoriOutfitSlot {
         .unwrap_or_else(|| item.id.clone());
     let reference_image_id = non_empty_trimmed(f.get("reference_image_id").map(String::as_str), 64)
         .filter(|id| is_valid_uimori_ref_image_id(id));
+    let reference_crop = reference_image_id
+        .is_some()
+        .then(|| {
+            f.get("reference_crop")
+                .and_then(|raw| parse_crop_rect_str(raw))
+        })
+        .flatten();
     UimoriOutfitSlot {
         id: item.id.chars().take(100).collect(),
         label,
         prompt,
         parts,
         reference_image_id,
-        reference_crop: None,
+        reference_crop,
     }
 }
 
@@ -837,12 +1038,19 @@ fn axis_item_to_entity_outfit(item: &AxisItem) -> UimoriEntityOutfitProjection {
         .unwrap_or_else(|| item.id.clone());
     let reference_image_id = non_empty_trimmed(f.get("reference_image_id").map(String::as_str), 64)
         .filter(|id| is_valid_uimori_ref_image_id(id));
+    let reference_crop = reference_image_id
+        .is_some()
+        .then(|| {
+            f.get("reference_crop")
+                .and_then(|raw| parse_crop_rect_str(raw))
+        })
+        .flatten();
     UimoriEntityOutfitProjection {
         id: item.id.chars().take(64).collect(),
         name,
         prompt_md,
         reference_image_id,
-        reference_crop: None,
+        reference_crop,
     }
 }
 
@@ -909,10 +1117,17 @@ pub fn compile_uimori_appearance_profiles(
                 .is_some()
                 .then(|| ch.reference_crop.clone())
                 .flatten();
+            let legacy_gender = non_empty_trimmed(ch.gender.as_deref(), 100).map(|g| {
+                if matches!(g.as_str(), "girl" | "boy" | "other") {
+                    g
+                } else {
+                    "other".to_string()
+                }
+            });
             profiles.push(UimoriAppearanceProfile {
                 id: ch.id.chars().take(100).collect(),
                 name: ch.name.trim().chars().take(200).collect(),
-                gender: non_empty_trimmed(ch.gender.as_deref(), 16),
+                gender: legacy_gender,
                 appearance: ch.appearance.trim().chars().take(4000).collect(),
                 reference_image_id,
                 reference_crop,
@@ -950,6 +1165,14 @@ pub fn compile_uimori_appearance_profiles(
                 64,
             )
             .filter(|id| is_valid_uimori_ref_image_id(id));
+            let reference_crop = reference_image_id
+                .is_some()
+                .then(|| {
+                    item.fields
+                        .get("reference_crop")
+                        .and_then(|raw| parse_crop_rect_str(raw))
+                })
+                .flatten();
             let active_outfit_id = shared_outfits.first().map(|o| o.id.clone());
             profiles.push(UimoriAppearanceProfile {
                 id: item.id.chars().take(100).collect(),
@@ -957,7 +1180,7 @@ pub fn compile_uimori_appearance_profiles(
                 gender,
                 appearance,
                 reference_image_id,
-                reference_crop: None,
+                reference_crop,
                 outfits: shared_outfits.clone(),
                 active_outfit_id,
             });
@@ -1001,17 +1224,33 @@ pub fn compile_uimori_entity_projections(
                 .is_some()
                 .then(|| ch.reference_crop.clone())
                 .flatten();
+            let asset_aliases: Vec<UimoriEntityAssetAlias> = ch
+                .asset_aliases
+                .iter()
+                .filter_map(|(alias, image_id)| {
+                    let a = non_empty_trimmed(Some(alias.as_str()), 120)?;
+                    let id = non_empty_trimmed(Some(image_id.as_str()), 64)
+                        .filter(|v| is_valid_uimori_ref_image_id(v))?;
+                    Some(UimoriEntityAssetAlias {
+                        alias: a,
+                        image_id: id,
+                    })
+                })
+                .collect();
+            let story_ui = (!asset_aliases.is_empty())
+                .then_some(UimoriEntityStoryUiProjection { asset_aliases });
             projections.push(UimoriEntityProjectionEntry {
                 entity_id: ch.id.chars().take(64).collect(),
                 name: ch.name.trim().chars().take(200).collect(),
                 reference_crop,
                 illustration: UimoriEntityIllustrationProjection {
-                    gender: non_empty_trimmed(ch.gender.as_deref(), 16),
+                    gender: non_empty_trimmed(ch.gender.as_deref(), 100),
                     appearance_md: ch.appearance.trim().chars().take(16_000).collect(),
                     reference_image_id,
                     outfits,
                     active_outfit_id,
                 },
+                story_ui,
             });
         }
         return projections;
@@ -1037,18 +1276,25 @@ pub fn compile_uimori_entity_projections(
             };
             let name = non_empty_trimmed(item.fields.get("name").map(String::as_str), 200)
                 .unwrap_or_else(|| item.id.clone());
-            let gender = non_empty_trimmed(item.fields.get("gender").map(String::as_str), 16)
-                .filter(|g| matches!(g.as_str(), "girl" | "boy" | "other"));
+            let gender = non_empty_trimmed(item.fields.get("gender").map(String::as_str), 100);
             let reference_image_id = non_empty_trimmed(
                 item.fields.get("reference_image_id").map(String::as_str),
                 64,
             )
             .filter(|id| is_valid_uimori_ref_image_id(id));
+            let reference_crop = reference_image_id
+                .is_some()
+                .then(|| {
+                    item.fields
+                        .get("reference_crop")
+                        .and_then(|raw| parse_crop_rect_str(raw))
+                })
+                .flatten();
             let active_outfit_id = shared_outfits.first().map(|o| o.id.clone());
             projections.push(UimoriEntityProjectionEntry {
                 entity_id: item.id.chars().take(64).collect(),
                 name,
-                reference_crop: None,
+                reference_crop,
                 illustration: UimoriEntityIllustrationProjection {
                     gender,
                     appearance_md,
@@ -1056,6 +1302,7 @@ pub fn compile_uimori_entity_projections(
                     outfits: shared_outfits.clone(),
                     active_outfit_id,
                 },
+                story_ui: None,
             });
         }
     }
@@ -1145,9 +1392,9 @@ pub(crate) fn resolve_target_dir(workspace_dir: &Path, raw: &str) -> PathBuf {
 
 pub(crate) fn validate_export_output_path(output_rel_path: &str) -> Result<String> {
     let norm = sanitize_workspace_rel_path(output_rel_path)?;
-    if !norm.starts_with("assets/") && !norm.starts_with("refs/") {
+    if norm.split('/').any(|seg| seg.starts_with('.')) {
         return Err(UibeniError::Export(format!(
-            "refusing to write outside assets/ or refs/: '{norm}'"
+            "refusing to write into hidden directory or dotfile: '{norm}'"
         )));
     }
     let lower = norm.to_ascii_lowercase();
@@ -1157,6 +1404,151 @@ pub(crate) fn validate_export_output_path(output_rel_path: &str) -> Result<Strin
         )));
     }
     Ok(norm)
+}
+
+pub(crate) fn build_uimori_visual_metadata(
+    slot: &ResolvedSlot,
+    asset_stem: &str,
+    has_alpha: bool,
+    referenced_image_ids: &BTreeSet<String>,
+) -> (
+    String,
+    String,
+    bool,
+    Option<String>,
+    Option<String>,
+    Option<UimoriVisualAsset>,
+) {
+    let uimori_asset_id = normalize_uimori_asset_slug(asset_stem);
+    let vis = slot.visual.as_ref();
+
+    let allowed_use = vis
+        .and_then(|v| v.allowed_use.as_deref())
+        .map(str::trim)
+        .filter(|v| UIMORI_ALLOWED_USES.contains(v))
+        .map(String::from)
+        .unwrap_or_else(|| {
+            if slot.role == SlotRole::Icon {
+                "profile".to_string()
+            } else if referenced_image_ids.contains(asset_stem)
+                || referenced_image_ids.contains(&uimori_asset_id)
+            {
+                "both".to_string()
+            } else {
+                "inline".to_string()
+            }
+        });
+
+    let set_as_portrait = vis
+        .and_then(|v| v.set_as_portrait)
+        .unwrap_or(slot.role == SlotRole::Icon);
+
+    let theme_name_raw = vis
+        .and_then(|v| v.theme_asset_name.as_deref())
+        .unwrap_or(asset_stem);
+    let theme_asset_name = Some(normalize_uimori_theme_asset_name(theme_name_raw));
+    let theme_css_var = theme_asset_name
+        .as_ref()
+        .map(|name| format!("var(--theme-image-{name})"));
+
+    let uimori_visual_asset = if slot.role == SlotRole::Reference && vis.is_none() {
+        None
+    } else {
+        let role = vis
+            .and_then(|v| v.role.as_deref())
+            .map(str::trim)
+            .filter(|r| UIMORI_VISUAL_ROLES.contains(r))
+            .map(String::from)
+            .unwrap_or_else(|| match slot.role {
+                SlotRole::Icon => "icon".to_string(),
+                _ if has_alpha => "cutout".to_string(),
+                _ => "illustration".to_string(),
+            });
+        let entity_id = vis
+            .and_then(|v| v.entity_id.as_deref())
+            .or_else(|| slot.axis_values.get("entity").map(String::as_str))
+            .or_else(|| slot.axis_values.get("character").map(String::as_str))
+            .map(str::trim)
+            .filter(|v| is_valid_uimori_ref_image_id(v))
+            .map(String::from);
+        let location_id = vis
+            .and_then(|v| v.location_id.as_deref())
+            .or_else(|| slot.axis_values.get("location").map(String::as_str))
+            .map(str::trim)
+            .filter(|v| is_valid_uimori_ref_image_id(v))
+            .map(String::from);
+        let outfit_id = vis
+            .and_then(|v| v.outfit_id.as_deref())
+            .or_else(|| slot.axis_values.get("outfit").map(String::as_str))
+            .map(str::trim)
+            .filter(|v| is_valid_uimori_ref_image_id(v))
+            .map(String::from);
+        let expression = vis
+            .and_then(|v| v.expression.as_deref())
+            .or_else(|| slot.axis_values.get("expression").map(String::as_str))
+            .or_else(|| slot.axis_values.get("emotion").map(String::as_str))
+            .and_then(|s| non_empty_trimmed(Some(s), 80));
+        let event = vis
+            .and_then(|v| v.event.as_deref())
+            .and_then(|s| non_empty_trimmed(Some(s), 120));
+        let aliases: Vec<String> = vis
+            .map(|v| {
+                let mut seen = BTreeSet::new();
+                v.aliases
+                    .iter()
+                    .filter_map(|a| non_empty_trimmed(Some(a.as_str()), 120))
+                    .filter(|a| seen.insert(a.clone()))
+                    .take(32)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let tags: Vec<String> = vis
+            .map(|v| {
+                let mut seen = BTreeSet::new();
+                v.tags
+                    .iter()
+                    .filter_map(|t| non_empty_trimmed(Some(t.as_str()), 80))
+                    .filter(|t| seen.insert(t.clone()))
+                    .take(32)
+                    .collect()
+            })
+            .unwrap_or_default();
+        let use_mode = vis
+            .and_then(|v| v.use_mode.as_deref())
+            .map(str::trim)
+            .filter(|u| UIMORI_VISUAL_USES.contains(u))
+            .map(String::from);
+        let framing = vis
+            .and_then(|v| v.framing.as_ref())
+            .filter(|f| !f.is_empty() && f.validate().is_ok())
+            .cloned();
+        let alt = vis
+            .and_then(|v| v.alt.as_deref())
+            .or(slot.when_to_use.as_deref())
+            .and_then(|s| non_empty_trimmed(Some(s), 300));
+        Some(UimoriVisualAsset {
+            role,
+            entity_id,
+            location_id,
+            outfit_id,
+            expression,
+            event,
+            aliases,
+            tags,
+            use_mode,
+            framing,
+            alt,
+        })
+    };
+
+    (
+        uimori_asset_id,
+        allowed_use,
+        set_as_portrait,
+        theme_asset_name,
+        theme_css_var,
+        uimori_visual_asset,
+    )
 }
 
 pub fn process_and_encode_image(

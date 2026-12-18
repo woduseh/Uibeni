@@ -458,7 +458,7 @@ fn read_only_service_commands_create_no_runtime_dir() {
 
     let _ = handle_review(
         &ReviewRequest {
-            workspace_dir: ws,
+            workspace_dir: ws.clone(),
             action: uibeni_core::service::ReviewAction::PrepareEdit,
             slot_id: Some("Char_Home_Default".into()),
             ..Default::default()
@@ -466,6 +466,38 @@ fn read_only_service_commands_create_no_runtime_dir() {
         &rt,
         &WorkerLauncher::None,
     );
+
+    let _ = handle_review(
+        &ReviewRequest {
+            workspace_dir: ws.clone(),
+            action: uibeni_core::service::ReviewAction::Inspect,
+            slot_id: Some("Char_Home_Default".into()),
+            ..Default::default()
+        },
+        &rt,
+        &WorkerLauncher::None,
+    );
+
+    handle_review(
+        &ReviewRequest {
+            workspace_dir: ws.clone(),
+            action: uibeni_core::service::ReviewAction::Gc,
+            dry_run: Some(true),
+            ..Default::default()
+        },
+        &rt,
+        &WorkerLauncher::None,
+    )
+    .unwrap();
+
+    uibeni_core::service::dispatch_plan_command(
+        uibeni_core::service::PlanCommand::Doctor {
+            workspace_dir: ws.clone(),
+        },
+        None,
+        &mut cache,
+    )
+    .unwrap();
 
     export_workspace(
         dir.path(),
@@ -838,7 +870,7 @@ fn profiles_reject_unknown_yaml_fields() {
 }
 
 #[test]
-fn export_refuses_uifumi_files_and_paths_outside_assets_or_refs() {
+fn export_refuses_uifumi_files_and_unsafe_paths_while_allowing_custom_image_dirs() {
     let dir = tempdir().unwrap();
     let bot_dir = dir.path().join("bot");
     fs::create_dir_all(&bot_dir).unwrap();
@@ -849,7 +881,8 @@ fn export_refuses_uifumi_files_and_paths_outside_assets_or_refs() {
         "character.charx",
         "lorebook.json",
         "../escape.webp",
-        "custom/sprite.webp",
+        ".git/hook.webp",
+        ".uibeni/escape.webp",
         "assets/other/image/slot.cbs",
     ] {
         let ws = tempdir().unwrap();
@@ -893,6 +926,38 @@ slots:
             "expected error for `{bad_output}`"
         );
     }
+
+    // Custom clean relative image paths inside target_dir (e.g., Native Work images/) are allowed.
+    let ws_ok = tempdir().unwrap();
+    let target_str = bot_dir.to_string_lossy().replace('\\', "/");
+    fs::write(
+        ws_ok.path().join("uibeni.yaml"),
+        format!(
+            r#"version: 1
+name: "CustomImageDir"
+target:
+  work_dir: "{target_str}"
+slots:
+  - id: HeroBg
+    role: inline
+    output_path: "images/hero_bg.webp"
+"#
+        ),
+    )
+    .unwrap();
+    let png = make_tiny_png(32, 32);
+    let cand_path = ws_ok.path().join(".uibeni/candidates/HeroBg/c1.png");
+    fs::create_dir_all(cand_path.parent().unwrap()).unwrap();
+    fs::write(&cand_path, &png).unwrap();
+    let mut cand = make_candidate("c1", "HeroBg", "candidates/HeroBg/c1.png", false, "final");
+    cand.sha256 = uibeni_core::comfyui::sha256_hex(&png);
+    let mut store = AtelierStore::open(ws_ok.path()).unwrap();
+    store.insert_candidate_standalone(&cand).unwrap();
+    store.lock_pick("HeroBg", "c1").unwrap();
+    drop(store);
+    let report = export_workspace(ws_ok.path(), &ExportOptions::default()).unwrap();
+    assert_eq!(report.exported_count, 1);
+    assert!(bot_dir.join("images/hero_bg.webp").is_file());
 
     assert_eq!(fs::read(&charx_path).unwrap(), b"untouched-charx");
 }
