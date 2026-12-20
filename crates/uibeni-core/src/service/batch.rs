@@ -8,16 +8,16 @@ use crate::{
     manifest::{load_manifest, SelectionState},
     planner::{resolve_slot_plan, selected_slot_indices},
     profile::{
-        apply_novelai_params_override, compile_slot, finish_selected_graph, load_profile,
+        compile_slot_with_override, finish_selected_graph, load_profile,
         resolve_comfyui_output_node, resolve_slot_profile_path, resolve_slot_refine_profile_path,
-        ImageBindingRef, NativeSpec, RenderProfile,
+        ImageBindingRef, RenderProfile,
     },
     store::{
         AtelierStore, JobParamsOverride, JobRecord, JobStatus, NewJobInput, QueueCounts,
         SelectionRecord,
     },
     worker::{
-        ensure_worker_spawned, random_seed_u64, read_live_progress, run_worker_until_idle,
+        ensure_worker_spawned, random_seed_u64, run_worker_until_idle,
         save_comfy_outputs_and_complete,
     },
 };
@@ -61,6 +61,10 @@ pub struct BatchRequest {
     pub slot_seeds: Option<BTreeMap<String, u64>>,
     #[serde(default)]
     pub params_override: Option<JobParamsOverride>,
+    #[serde(default)]
+    pub vars_override: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub bindings_override: Option<BTreeMap<String, Value>>,
     #[serde(default)]
     pub auto_stage: Option<bool>,
     #[serde(default)]
@@ -157,7 +161,6 @@ pub fn handle_batch(
                 Ok(json!({
                     "paused": store.is_paused()?,
                     "lease": store.read_lease()?,
-                    "live_progress": read_live_progress(ws),
                     "counts": counts,
                     "status_filter": status_filter,
                     "total_jobs": total_jobs,
@@ -168,7 +171,6 @@ pub fn handle_batch(
                 Ok(json!({
                     "paused": false,
                     "lease": Value::Null,
-                    "live_progress": read_live_progress(ws),
                     "counts": QueueCounts::default(),
                     "status_filter": status_filter,
                     "total_jobs": 0,
@@ -249,15 +251,27 @@ pub fn handle_batch(
     }
 }
 
-fn normalize_params_override(raw: Option<&JobParamsOverride>) -> Result<Option<JobParamsOverride>> {
-    let Some(ov) = raw else {
-        return Ok(None);
-    };
+fn normalize_params_override(
+    raw: Option<&JobParamsOverride>,
+    vars_override: Option<&BTreeMap<String, String>>,
+    bindings_override: Option<&BTreeMap<String, Value>>,
+) -> Result<Option<JobParamsOverride>> {
+    let mut ov = raw.cloned().unwrap_or_default();
+    if let Some(vars) = vars_override {
+        for (k, v) in vars {
+            ov.vars.insert(k.clone(), v.clone());
+        }
+    }
+    if let Some(bindings) = bindings_override {
+        for (k, v) in bindings {
+            ov.bindings.insert(k.clone(), v.clone());
+        }
+    }
     if ov.is_empty() {
         return Ok(None);
     }
     ov.validate()?;
-    Ok(Some(ov.clone()))
+    Ok(Some(ov))
 }
 
 fn resolve_job_base_seed(
@@ -329,7 +343,11 @@ pub(super) fn prepare_batch_jobs(
         }
     }
 
-    let params_override = normalize_params_override(req.params_override.as_ref())?;
+    let params_override = normalize_params_override(
+        req.params_override.as_ref(),
+        req.vars_override.as_ref(),
+        req.bindings_override.as_ref(),
+    )?;
     let batch_id = format!("batch_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
     let mut cache = WorkspaceCacheEntry::default();
     let mut new_jobs = Vec::with_capacity(total_images);
@@ -349,29 +367,20 @@ pub(super) fn prepare_batch_jobs(
         let slot = &mut plan.slots[idx];
         let profile_path = if refine {
             let primary = if req.profile.as_deref().is_none_or(|s| s.trim().is_empty())
-                && slot.refine_profile.is_none()
-                && slot.profile.is_some()
+                && (slot.profile.is_some() || manifest.default_profile.is_some())
             {
                 let path = resolve_slot_profile_path(&manifest, slot, None)?;
                 Some(cache.get_or_load_profile(ws, &path)?)
             } else {
                 None
             };
-            resolve_slot_refine_profile_path(
-                &manifest,
-                slot,
-                primary.as_ref(),
-                req.profile.as_deref(),
-            )?
+            resolve_slot_refine_profile_path(slot, primary.as_ref(), req.profile.as_deref())?
         } else {
             resolve_slot_profile_path(&manifest, slot, req.profile.as_deref())?
         };
         let profile = cache.get_or_load_profile(ws, &profile_path)?;
-        let mut spec = compile_slot(ws, &mut cache, &profile, slot)?;
-        if let (NativeSpec::Novelai(ref mut nai), Some(ref ov)) = (&mut spec, &params_override) {
-            apply_novelai_params_override(nai, ov)?;
-            slot.estimated_anlas = nai.estimated_anlas;
-        }
+        let spec =
+            compile_slot_with_override(ws, &mut cache, &profile, slot, params_override.as_ref())?;
         let parent_candidate_id = if refine {
             selections[&slot.id].state.candidate_id().map(str::to_owned)
         } else {
@@ -534,7 +543,7 @@ fn batch_enqueue(
         }));
     };
 
-    let inserted = store.clear_staged_and_enqueue_batch(&[], &prepared.jobs, true)?;
+    let inserted = store.clear_staged_and_enqueue_batch(&[], &prepared.jobs)?;
     finish_enqueued_batch(
         ws,
         &store,

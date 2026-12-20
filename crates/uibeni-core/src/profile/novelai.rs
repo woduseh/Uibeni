@@ -16,18 +16,21 @@ use crate::{
     store::JobParamsOverride,
 };
 
+pub fn novelai_major_version(model: &str) -> Option<u32> {
+    let rest = model.trim().strip_prefix("nai-diffusion-")?;
+    let major_part = rest.split('-').next().unwrap_or("");
+    major_part.parse::<u32>().ok()
+}
+
 pub fn novelai_is_v5_precise_reference_model(model: &str) -> bool {
     let trimmed = model.trim();
-    if trimmed == NOVELAI_MEDIUM_EFFORT_MODEL || trimmed.ends_with("-medium-effort") {
+    if trimmed == NOVELAI_MEDIUM_EFFORT_MODEL
+        || trimmed.ends_with("-medium-effort")
+        || trimmed.ends_with("-medium")
+    {
         return false;
     }
-    if let Some(rest) = trimmed.strip_prefix("nai-diffusion-") {
-        let major_part = rest.split('-').next().unwrap_or("");
-        if let Ok(major) = major_part.parse::<u32>() {
-            return major >= 5;
-        }
-    }
-    false
+    novelai_major_version(trimmed).is_some_and(|major| major >= 5)
 }
 
 pub fn novelai_supports_precise_reference(model: &str) -> bool {
@@ -38,14 +41,17 @@ pub fn novelai_supports_precise_reference(model: &str) -> bool {
 pub fn novelai_is_medium_effort(model: &str, effort: Option<&str>) -> bool {
     let trimmed = model.trim();
     trimmed == NOVELAI_MEDIUM_EFFORT_MODEL
-        || (trimmed == "nai-diffusion-5-full" && effort == Some("medium"))
+        || trimmed.ends_with("-medium")
+        || trimmed.ends_with("-medium-effort")
+        || (novelai_is_v5_precise_reference_model(trimmed) && effort == Some("medium"))
 }
 
 pub fn novelai_effective_model(model: &str, effort: Option<&str>) -> String {
-    if novelai_is_medium_effort(model, effort) {
-        NOVELAI_MEDIUM_EFFORT_MODEL.to_string()
+    let trimmed = model.trim();
+    if novelai_is_v5_precise_reference_model(trimmed) && effort == Some("medium") {
+        format!("{trimmed}-medium")
     } else {
-        model.trim().to_string()
+        trimmed.to_string()
     }
 }
 
@@ -412,6 +418,7 @@ pub fn resolve_novelai_spec(
         characters,
         references,
         img2img,
+        extra_params: nai.extra_params.clone(),
         estimated_anlas,
     })
 }
@@ -488,6 +495,13 @@ pub fn apply_novelai_params_override(
             i2i.noise = noise.clamp(0.0, 0.99);
         }
     }
+    for (k, v) in &ov.extra_params {
+        if v.is_null() {
+            spec.extra_params.remove(k);
+        } else {
+            spec.extra_params.insert(k.clone(), v.clone());
+        }
+    }
     let effective_model = novelai_effective_model(&spec.model, spec.effort.as_deref());
     let effective_steps = if novelai_is_medium_effort(&spec.model, spec.effort.as_deref()) {
         14
@@ -525,6 +539,7 @@ pub fn lint_novelai_spec(slot_id: &str, spec: &ResolvedNovelAiSpec) -> Vec<Promp
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeMap;
 
     #[test]
     fn v5_precise_reference_model_is_forward_compatible_for_v5_and_v6_plus() {
@@ -577,6 +592,7 @@ mod tests {
             characters: Vec::new(),
             references: Vec::new(),
             img2img: None,
+            extra_params: BTreeMap::new(),
             estimated_anlas: 0,
         };
         apply_novelai_params_override(

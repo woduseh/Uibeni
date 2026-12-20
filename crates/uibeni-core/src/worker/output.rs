@@ -1,7 +1,7 @@
 use crate::{
     comfyui::{sha256_hex, ComfyImageOutput},
     error::{Result, UibeniError},
-    imgops::{ensure_thumbnail_and_metrics_from_image, ensure_thumbnail_from_bytes},
+    imgops::{ensure_thumbnail_and_metrics_from_bytes, ensure_thumbnail_and_metrics_from_image},
     manifest::validate_identifier,
     novelai::NovelAiImageOutput,
     store::{now_epoch_ms, AtelierStore, CandidateRecord, JobRecord},
@@ -52,8 +52,10 @@ fn persist_original(
             Err(_) => (None, None),
         }
     } else {
-        let _ = ensure_thumbnail_from_bytes(runtime, &sha, image.bytes);
-        (None, None)
+        match ensure_thumbnail_and_metrics_from_bytes(runtime, &sha, image.bytes) {
+            Ok((_, dh, sh)) => (Some(dh), Some(sh)),
+            Err(_) => (None, None),
+        }
     };
     Ok(CandidateRecord {
         id: candidate_id,

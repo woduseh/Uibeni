@@ -10,10 +10,9 @@ rules:
     vars:
       cast_tags: "1girl, solo"
       framing_tags: "{{emotion.framing}}"
-      scene_prose: "{{outfit.scene}}"
-      char_tags: "{{char.heroine.appearance}}, @visible_outfit(outfit, {{emotion.framing}}), {{emotion.tags}}"
+      scene_prose: "{{outfit.scene_prose}}"
+      char_tags: "long dark hair, amber eyes, {{outfit.outfit_tags}}, {{emotion.tags}}"
       char_prose: "{{emotion.pose_hint}}"
-      emotion_neg: "{{emotion.neg}}"
 
 slots:
   - id: Icon_Main
@@ -21,4 +20,4 @@ slots:
     profile: profiles/nai_v5_icon.yaml
     vars:
       framing_tags: "no humans, centered composition, emblem still life, depth of field"
-      scene_prose: "A ribbon-tied school notebook and a warm teacup resting on a sunlit wooden desk by the window, soft bokeh, delicate specular highlights."
+      scene_prose: "A ribbon-tied notebook and a warm teacup resting on a sunlit wooden desk by the window, soft bokeh, delicate specular highlights."

@@ -10,10 +10,7 @@ use crate::{
     manifest::{load_manifest, SelectionState},
     paths::{clean_display_path, join_clean_path},
     planner::resolve_slot_plan,
-    sheet::{
-        build_contact_sheet_with_options, build_lookbook, build_mega_contact_sheets_with_options,
-        build_stage_preview, ContactSheetOptions, LookbookOptions, StagePreviewOptions,
-    },
+    sheet::{build_contact_sheet, build_mega_contact_sheets},
     store::{
         AtelierStore, CropRect, JobParamsOverride, QueueCounts, ReviewDecisionTxInput,
         UIBENI_RUNTIME_DIR,
@@ -99,19 +96,13 @@ pub struct ReviewRequest {
     #[serde(default)]
     pub match_anchor_canvas: Option<bool>,
     #[serde(default)]
-    pub feather_region: Option<CropRect>,
-    #[serde(default)]
-    pub feather_ratio: Option<f32>,
+    pub canvas_fit: Option<String>,
     #[serde(default)]
     pub auto_stage: Option<bool>,
     #[serde(default)]
     pub auto_lock: Option<bool>,
     #[serde(default)]
-    pub allow_multi_hop: Option<bool>,
-    #[serde(default)]
     pub ingests: Option<Vec<IngestItem>>,
-    #[serde(default)]
-    pub inspect_roi: Option<CropRect>,
     #[serde(default)]
     pub inline_image: Option<bool>,
     #[serde(default)]
@@ -121,23 +112,9 @@ pub struct ReviewRequest {
     #[serde(default)]
     pub params_override: Option<JobParamsOverride>,
     #[serde(default)]
-    pub columns: Option<u32>,
+    pub vars_override: Option<BTreeMap<String, String>>,
     #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub output_path: Option<String>,
-    #[serde(default)]
-    pub copy_originals_dir: Option<String>,
-    #[serde(default)]
-    pub bg_path: Option<String>,
-    #[serde(default)]
-    pub sprite_paths: Option<Vec<String>>,
-    #[serde(default)]
-    pub labels: Option<Vec<String>>,
-    #[serde(default)]
-    pub mode: Option<String>,
-    #[serde(default)]
-    pub dialogue_bar: Option<bool>,
+    pub bindings_override: Option<BTreeMap<String, Value>>,
 }
 
 fn affected_slots(
@@ -162,7 +139,7 @@ fn affected_slots(
 }
 
 pub fn review_summary(req: &ReviewRequest) -> Result<Value> {
-    use super::changes::{load_ledger, ChangeIndex, PublishState};
+    use super::changes::{load_ledgers, ChangeIndex, PublishState};
     let ws = Path::new(&req.workspace_dir);
     let manifest = load_manifest(ws)?;
     let mut plan = resolve_slot_plan(&manifest)?;
@@ -204,7 +181,7 @@ pub fn review_summary(req: &ReviewRequest) -> Result<Value> {
         .collect();
     let rt_clean_path = PathBuf::from(clean_display_path(ws)).join(UIBENI_RUNTIME_DIR);
     let store = AtelierStore::open_read_only(ws)?;
-    let ledger = load_ledger(ws, manifest.target.as_ref(), store.as_ref())?;
+    let ledgers = load_ledgers(ws, &manifest, store.as_ref())?;
     let (selections, counts, last_errors, candidates) = if let Some(store) = &store {
         let include_rejected = req.include_rejected.unwrap_or(false);
         let candidates = if slots.len() == plan.slots.len() || changed_only {
@@ -239,7 +216,7 @@ pub fn review_summary(req: &ReviewRequest) -> Result<Value> {
             BTreeMap::new(),
         )
     };
-    let changes = ChangeIndex::new(manifest.target.as_ref(), &ledger, &selections, &candidates);
+    let changes = ChangeIndex::new(ws, &manifest, &ledgers, &selections, &candidates);
     let mut rows = Vec::new();
     let mut total = 0;
     for slot in slots {
@@ -250,8 +227,8 @@ pub fn review_summary(req: &ReviewRequest) -> Result<Value> {
         let publish = changes.publish_state(slot)?;
         let anchor_changed = changes.anchor_changed(&slot.id);
         if changed_only
-            && publish != PublishState::Changed
-            && !(publish == PublishState::Unpublished && selection.candidate_id().is_some())
+            && publish != Some(PublishState::Changed)
+            && !(publish == Some(PublishState::Unpublished) && selection.candidate_id().is_some())
             && anchor_changed != Some(true)
         {
             continue;
@@ -317,6 +294,8 @@ fn reroll_request(req: &ReviewRequest, slot_ids: Vec<String>) -> BatchRequest {
         seed: req.seed,
         slot_seeds: req.slot_seeds.clone(),
         params_override: req.params_override.clone(),
+        vars_override: req.vars_override.clone(),
+        bindings_override: req.bindings_override.clone(),
         auto_stage: req.auto_stage,
         auto_lock: req.auto_lock,
         ..Default::default()
@@ -333,10 +312,6 @@ pub fn handle_review(
         ReviewAction::Summary => review_summary(req),
         ReviewAction::ContactSheet => {
             let include_rejected = req.include_rejected.unwrap_or(false);
-            let sheet_opts = ContactSheetOptions {
-                include_rejected,
-                inspect_roi: req.inspect_roi.clone(),
-            };
             if let Some(slot_id) = req
                 .slot_id
                 .as_deref()
@@ -344,7 +319,7 @@ pub fn handle_review(
                 .filter(|s| !s.is_empty())
             {
                 if req.slot_ids.as_ref().map(|v| v.is_empty()).unwrap_or(true) {
-                    let report = build_contact_sheet_with_options(ws, slot_id, &sheet_opts)?;
+                    let report = build_contact_sheet(ws, slot_id, include_rejected)?;
                     return Ok(serde_json::to_value(report)?);
                 }
             }
@@ -402,12 +377,8 @@ pub fn handle_review(
             };
 
             let max_per_sheet = req.max_slots_per_sheet.unwrap_or(8);
-            let report = build_mega_contact_sheets_with_options(
-                ws,
-                &target_ids,
-                max_per_sheet,
-                &sheet_opts,
-            )?;
+            let report =
+                build_mega_contact_sheets(ws, &target_ids, max_per_sheet, include_rejected)?;
             Ok(serde_json::to_value(report)?)
         }
         ReviewAction::Decide => handle_review_decide(ws, req, runtime, launcher),
@@ -444,11 +415,9 @@ pub fn handle_review(
                     instruction: req.instruction.clone(),
                     backend: req.backend.clone(),
                     match_anchor_canvas: req.match_anchor_canvas,
-                    feather_region: req.feather_region.clone(),
-                    feather_ratio: req.feather_ratio,
+                    canvas_fit: req.canvas_fit.clone(),
                     auto_stage: req.auto_stage,
                     auto_lock: req.auto_lock,
-                    allow_multi_hop: req.allow_multi_hop,
                 }]
             };
             let (mut report, should_start) = ingest_candidates(ws, &items)?;
@@ -465,8 +434,10 @@ pub fn handle_review(
                 UibeniError::Manifest("stage_pick requires 'candidate_id'".to_string())
             })?;
             let mut store = AtelierStore::open(ws)?;
+            let prev_studio_rev = store.studio_rev()?;
             let resolved_cid = resolve_candidate_id_or_badge(&store, slot_id, raw_cid)?;
             let (selection, promoted) = store.stage_pick(slot_id, &resolved_cid)?;
+            let studio_rev = store.studio_rev()?;
             let worker_started = if promoted > 0 && !store.is_paused()? {
                 launch_worker(ws, runtime, launcher)?
             } else {
@@ -476,6 +447,8 @@ pub fn handle_review(
                 "selection": selection,
                 "promoted_waiting_jobs": promoted,
                 "worker_started": worker_started,
+                "prev_studio_rev": prev_studio_rev,
+                "studio_rev": studio_rev,
             }))
         }
         ReviewAction::Lock => handle_review_lock(ws, req, runtime, launcher),
@@ -509,7 +482,7 @@ pub fn handle_review(
             for raw in &ids {
                 resolved.push(resolve_candidate_id_or_badge(&store, slot_id, raw)?);
             }
-            let rejected = store.reject_candidates(slot_id, &resolved, true)?;
+            let rejected = store.reject_candidates(slot_id, &resolved)?;
             let studio_rev = store.studio_rev()?;
             Ok(json!({
                 "slot_id": slot_id,
@@ -537,15 +510,19 @@ pub fn handle_review(
                 ));
             }
             let mut store = AtelierStore::open(ws)?;
+            let prev_studio_rev = store.studio_rev()?;
             let mut resolved = Vec::with_capacity(ids.len());
             for raw in &ids {
                 resolved.push(resolve_rejected_id_or_badge(&store, slot_id, raw)?);
             }
-            let restored = store.unreject_candidates(slot_id, &resolved, true)?;
+            let restored = store.unreject_candidates(slot_id, &resolved)?;
+            let studio_rev = store.studio_rev()?;
             Ok(json!({
                 "slot_id": slot_id,
                 "restored_count": restored,
                 "selection": store.get_selection(slot_id)?,
+                "prev_studio_rev": prev_studio_rev,
+                "studio_rev": studio_rev,
             }))
         }
         ReviewAction::Reroll => {
@@ -567,8 +544,7 @@ pub fn handle_review(
                     "counts": store.queue_counts(None)?,
                 }));
             };
-            let inserted =
-                store.clear_staged_and_enqueue_batch(&target_slots, &prepared.jobs, true)?;
+            let inserted = store.clear_staged_and_enqueue_batch(&target_slots, &prepared.jobs)?;
             finish_enqueued_batch(
                 ws,
                 &store,
@@ -578,60 +554,6 @@ pub fn handle_review(
                 runtime,
                 launcher,
             )
-        }
-        ReviewAction::Lookbook => {
-            let effective_slot_ids = req.slot_ids.clone().or_else(|| {
-                req.slot_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| vec![s.to_string()])
-            });
-            let report = build_lookbook(
-                ws,
-                &LookbookOptions {
-                    slot_ids: effective_slot_ids,
-                    slot_filter: req.slot_filter.clone(),
-                    columns: req.columns,
-                    title: req.title.clone(),
-                    output_path: req.output_path.clone(),
-                    copy_originals_dir: req.copy_originals_dir.clone(),
-                },
-            )?;
-            Ok(serde_json::to_value(report)?)
-        }
-        ReviewAction::StagePreview => {
-            let bg_path = req
-                .bg_path
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    UibeniError::Manifest("stage_preview requires 'bg_path'".to_string())
-                })?
-                .to_string();
-            let effective_slot_ids = req.slot_ids.clone().or_else(|| {
-                req.slot_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| vec![s.to_string()])
-            });
-            let report = build_stage_preview(
-                ws,
-                &StagePreviewOptions {
-                    bg_path,
-                    slot_ids: effective_slot_ids,
-                    sprite_paths: req.sprite_paths.clone(),
-                    labels: req.labels.clone(),
-                    mode: req.mode.clone(),
-                    dialogue_bar: req.dialogue_bar,
-                    columns: req.columns,
-                    title: req.title.clone(),
-                    output_path: req.output_path.clone(),
-                },
-            )?;
-            Ok(serde_json::to_value(report)?)
         }
     }
 }
@@ -692,12 +614,13 @@ fn handle_review_lock(
         ));
     }
 
+    let prev_studio_rev = store.studio_rev()?;
     let tx_out = store.apply_review_decision(&ReviewDecisionTxInput {
         locks: locks_map,
         crops: crops_map,
-        by_agent: true,
         ..Default::default()
     })?;
+    let studio_rev = store.studio_rev()?;
     let worker_started = if tx_out.promoted_waiting_jobs > 0 && !store.is_paused()? {
         launch_worker(ws, runtime, launcher)?
     } else {
@@ -709,6 +632,8 @@ fn handle_review_lock(
         "promoted_waiting_jobs": tx_out.promoted_waiting_jobs,
         "worker_started": worker_started,
         "selections": tx_out.selections,
+        "prev_studio_rev": prev_studio_rev,
+        "studio_rev": studio_rev,
     }))
 }
 
@@ -739,14 +664,17 @@ fn handle_review_unlock(ws: &Path, req: &ReviewRequest) -> Result<Value> {
         ));
     }
 
+    let prev_studio_rev = store.studio_rev()?;
     let tx_out = store.apply_review_decision(&ReviewDecisionTxInput {
         unlocks,
-        by_agent: true,
         ..Default::default()
     })?;
+    let studio_rev = store.studio_rev()?;
     Ok(json!({
         "unlocked_count": tx_out.unlocked_count,
         "selections": tx_out.selections,
+        "prev_studio_rev": prev_studio_rev,
+        "studio_rev": studio_rev,
     }))
 }
 
@@ -777,14 +705,17 @@ fn handle_review_unstage(ws: &Path, req: &ReviewRequest) -> Result<Value> {
         ));
     }
 
+    let prev_studio_rev = store.studio_rev()?;
     let tx_out = store.apply_review_decision(&ReviewDecisionTxInput {
         unstages,
-        by_agent: true,
         ..Default::default()
     })?;
+    let studio_rev = store.studio_rev()?;
     Ok(json!({
         "unstaged_count": tx_out.unstaged_count,
         "selections": tx_out.selections,
+        "prev_studio_rev": prev_studio_rev,
+        "studio_rev": studio_rev,
     }))
 }
 
@@ -899,6 +830,7 @@ fn handle_review_decide(
         None
     };
 
+    let prev_studio_rev = store.studio_rev()?;
     let tx_input = ReviewDecisionTxInput {
         unlocks: req.unlocks.clone().unwrap_or_default(),
         unstages: req.unstages.clone().unwrap_or_default(),
@@ -911,9 +843,9 @@ fn handle_review_decide(
             .as_ref()
             .map(|p| p.jobs.clone())
             .unwrap_or_default(),
-        by_agent: true,
     };
     let tx_out = store.apply_review_decision(&tx_input)?;
+    let studio_rev = store.studio_rev()?;
 
     if let Some(ref prepared) = prepared_reroll {
         let reroll_batch = finish_enqueued_batch(
@@ -947,6 +879,8 @@ fn handle_review_decide(
             "worker_started": worker_started,
             "reroll_batch": reroll_batch,
             "selections": tx_out.selections,
+            "prev_studio_rev": prev_studio_rev,
+            "studio_rev": studio_rev,
         }));
     }
 
@@ -967,6 +901,8 @@ fn handle_review_decide(
         "worker_started": worker_started,
         "reroll_batch": Value::Null,
         "selections": tx_out.selections,
+        "prev_studio_rev": prev_studio_rev,
+        "studio_rev": studio_rev,
     }))
 }
 

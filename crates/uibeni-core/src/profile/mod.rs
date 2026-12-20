@@ -4,19 +4,21 @@ pub mod novelai;
 pub mod prompt;
 
 pub use comfyui::{
-    apply_resolved_json_bindings, compile_ui_workflow_to_api,
+    apply_comfy_params_override, apply_resolved_json_bindings, compile_ui_workflow_to_api,
     extract_comfy_workflow_preflight_checks, lint_comfyui_spec, load_comfy_workflow,
     parse_comfy_binding_path, parse_comfy_node_selector, parse_comfy_workflow_json,
     resolve_comfy_node_selector, resolve_comfyui_output_node, resolve_comfyui_spec,
     resolve_comfyui_spec_with_workflow,
 };
 pub use inputs::resolve_profile_graph;
-pub(crate) use inputs::{compile_slot, finish_selected_graph, NativeSpec};
+pub(crate) use inputs::{
+    compile_slot, compile_slot_with_override, finish_selected_graph, NativeSpec,
+};
 pub use novelai::{
     apply_novelai_params_override, estimate_novelai_anlas, lint_novelai_spec,
     novelai_effective_model, novelai_is_medium_effort, novelai_is_v5_precise_reference_model,
-    novelai_supports_precise_reference, novelai_variety_sigma, resolve_novelai_reference_caption,
-    resolve_novelai_spec,
+    novelai_major_version, novelai_supports_precise_reference, novelai_variety_sigma,
+    resolve_novelai_reference_caption, resolve_novelai_spec,
 };
 pub use prompt::{
     extract_and_apply_inline_negatives, lint_prompt_pair, merge_negative_prompts,
@@ -28,7 +30,7 @@ use crate::{
     error::{Result, UibeniError},
     manifest::{sanitize_workspace_rel_path, validate_identifier, StudioManifest},
     planner::{extract_winner_refs, ResolvedSlot},
-    store::CropRect,
+    store::{deserialize_optional_crop_rect, CropRect, JobParamsOverride},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -129,26 +131,6 @@ pub struct NovelAiCharacterSpec {
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-enum CropRectInput {
-    Object(CropRect),
-    Tuple([f64; 4]),
-}
-
-fn deserialize_optional_crop_rect<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Option<CropRect>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let opt = Option::<CropRectInput>::deserialize(deserializer)?;
-    Ok(opt.map(|input| match input {
-        CropRectInput::Object(rect) => rect,
-        CropRectInput::Tuple([x, y, w, h]) => CropRect { x, y, w, h },
-    }))
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct NovelAiReferenceSpec {
     pub source: String,
@@ -242,6 +224,8 @@ pub struct NovelAiProfile {
     pub img2img: Option<NovelAiImg2ImgSpec>,
     #[serde(default)]
     pub refine_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_params: BTreeMap<String, Value>,
 }
 
 fn default_nai_model() -> String {
@@ -380,6 +364,8 @@ pub struct ResolvedNovelAiSpec {
     pub characters: Vec<ResolvedNovelAiCharacter>,
     pub references: Vec<ResolvedNovelAiRef>,
     pub img2img: Option<ResolvedNovelAiImg2Img>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_params: BTreeMap<String, Value>,
     pub estimated_anlas: u32,
 }
 
@@ -412,6 +398,8 @@ pub struct ResolvedComfyUiSpec {
     pub poll_interval_ms: u64,
     pub workflow_template: BTreeMap<String, Value>,
     pub bindings: Vec<ResolvedComfyBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params_override: Option<Box<JobParamsOverride>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -441,7 +429,6 @@ pub fn resolve_slot_profile_path(
 }
 
 pub fn resolve_slot_refine_profile_path(
-    manifest: &StudioManifest,
     slot: &ResolvedSlot,
     primary_profile: Option<&RenderProfile>,
     override_profile: Option<&str>,
@@ -449,12 +436,10 @@ pub fn resolve_slot_refine_profile_path(
     let raw = override_profile
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or(slot.refine_profile.as_deref())
         .or_else(|| primary_profile.and_then(RenderProfile::refine_profile))
-        .or(manifest.default_refine_profile.as_deref())
         .ok_or_else(|| {
             UibeniError::Profile(format!(
-                "slot '{}' has no refine_profile configured (pass 'profile' or set refine_profile/default_refine_profile)",
+                "slot '{}' has no refine_profile configured (pass 'profile' or set refine_profile on its primary profile)",
                 slot.id
             ))
         })?;
@@ -632,7 +617,13 @@ pub(super) fn parse_seed_directive(raw: &str) -> Option<i64> {
 pub fn estimate_slot_anlas(profile: &RenderProfile, slot: &ResolvedSlot) -> Result<u32> {
     match profile {
         RenderProfile::Comfyui(_) => Ok(0),
-        RenderProfile::Novelai(nai) => Ok(resolve_novelai_spec(nai, slot)?.estimated_anlas),
+        RenderProfile::Novelai(nai) => {
+            let mut spec = resolve_novelai_spec(nai, slot)?;
+            if let Some(ref params) = slot.params {
+                apply_novelai_params_override(&mut spec, params)?;
+            }
+            Ok(spec.estimated_anlas)
+        }
     }
 }
 
@@ -1091,13 +1082,15 @@ bindings:
             id: "Riha_default".into(),
             role: crate::manifest::SlotRole::Inline,
             profile: Some("profiles/ui.yaml".into()),
-            refine_profile: None,
+            group: None,
+            target: None,
+            export: true,
             output_rel_path: "assets/other/image/Riha_default.webp".into(),
             export_format: None,
             max_dimension: None,
             when_to_use: None,
             seed: None,
-            visual: None,
+            params: None,
             axis_values: BTreeMap::new(),
             vars: ui_vars,
             depends_on: vec![],
@@ -1172,13 +1165,15 @@ bindings:
             id: "Char_default".into(),
             role: crate::manifest::SlotRole::Inline,
             profile: Some("profiles/dual.yaml".into()),
-            refine_profile: None,
+            group: None,
+            target: None,
+            export: true,
             output_rel_path: "assets/other/image/Char_default.webp".into(),
             export_format: None,
             max_dimension: None,
             when_to_use: None,
             seed: None,
-            visual: None,
+            params: None,
             axis_values: BTreeMap::new(),
             vars: vars_anchor,
             depends_on: vec![],
@@ -1255,13 +1250,15 @@ bindings:
             id: "Hero_Angry".into(),
             role: crate::manifest::SlotRole::Inline,
             profile: Some("profiles/paired.yaml".into()),
-            refine_profile: None,
+            group: None,
+            target: None,
+            export: true,
             output_rel_path: "assets/other/image/Hero_Angry.webp".into(),
             export_format: None,
             max_dimension: None,
             when_to_use: None,
             seed: None,
-            visual: None,
+            params: None,
             axis_values: BTreeMap::new(),
             vars,
             depends_on: vec![],
@@ -1435,13 +1432,15 @@ characters:
             id: "Solo_Cut".into(),
             role: crate::manifest::SlotRole::Inline,
             profile: None,
-            refine_profile: None,
+            group: None,
+            target: None,
+            export: true,
             output_rel_path: "assets/other/image/Solo_Cut.webp".into(),
             export_format: None,
             max_dimension: None,
             when_to_use: None,
             seed: None,
-            visual: None,
+            params: None,
             axis_values: BTreeMap::new(),
             vars: solo_vars,
             depends_on: vec![],

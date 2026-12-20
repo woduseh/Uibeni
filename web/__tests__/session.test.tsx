@@ -230,39 +230,8 @@ describe('Studio session writes and snapshots', () => {
     expect(result.current.workspaceDir).toBe('draft');
   });
 
-  it('keeps progress out of the board snapshot and ignores an old view during navigation', async () => {
+  it('ignores an old view and stale workspace change notifications during navigation', async () => {
     const { result, client, getHandlers, beta, slot } = await openSession();
-    const snapshot = result.current.snapshot;
-    act(() =>
-      getHandlers().onProgress?.({
-        workspaceDir: 'alpha',
-        progress: {
-          job_id: 'j1',
-          slot_id: 'hero',
-          backend: 'novelai',
-          node: null,
-          step: 1,
-          max_steps: 2,
-          updated_at: 1,
-        },
-      }),
-    );
-    expect(result.current.snapshot).toBe(snapshot);
-    expect(result.current.liveProgressBySlot.hero.step).toBe(1);
-    act(() =>
-      getHandlers().onJob?.({
-        workspaceDir: 'alpha',
-        job: { job_id: 'older', slot_id: 'hero', status: 'completed' },
-      }),
-    );
-    expect(result.current.liveProgressBySlot.hero.step).toBe(1);
-    act(() =>
-      getHandlers().onJob?.({
-        workspaceDir: 'alpha',
-        job: { slot_id: 'hero', status: 'completed' },
-      }),
-    );
-    expect(result.current.liveProgressBySlot).toEqual({});
     const load = deferred<StudioSnapshot>();
     vi.mocked(client.loadSnapshot).mockReturnValueOnce(load.promise);
     await act(async () => {
@@ -317,14 +286,14 @@ describe('Studio session writes and snapshots', () => {
     expect(result.current.toasts[0].message).toContain('잠금');
   });
 
-  it('useAtelierSession resets maxAnlas on workspace switch, isolates multi-lane progress, and rejects non-winner on locked slot', async () => {
+  it('useAtelierSession resets maxAnlas on workspace switch, patches ready thumbnails, and rejects non-winner on locked slot', async () => {
     const snapA = makeSnapshot('C:/atelier/alpha', 'Alpha', [
       makeSlot('Char_Home_Default', {
         axis_values: { emotion: 'Default', outfit: 'Home' },
         is_anchor: true,
         active_job_status: 'running',
         selection: { state: 'locked', candidate_id: 'c1' },
-        candidates: [makeCandidate('c1', '#1'), makeCandidate('c2', '#2')],
+        candidates: [makeCandidate('c1', '#1', { thumb_path: null }), makeCandidate('c2', '#2')],
       }),
       makeSlot('Char_Home_Smile', {
         axis_values: { emotion: 'Smile', outfit: 'Home' },
@@ -353,9 +322,7 @@ describe('Studio session writes and snapshots', () => {
         <div>
           <span data-testid="ws-name">{s.snapshot?.workspace_name ?? 'none'}</span>
           <span data-testid="max-anlas">{s.maxAnlas}</span>
-          <span data-testid="progress-keys">
-            {Object.keys(s.liveProgressBySlot).sort().join(',')}
-          </span>
+          <span data-testid="c1-thumb">{lockedSlot?.candidates[0]?.thumb_path ?? 'missing'}</span>
           <span data-testid="error-msg">{s.errorMessage ?? ''}</span>
           <button type="button" onClick={() => s.setMaxAnlas(50)}>
             raise-anlas
@@ -401,44 +368,14 @@ describe('Studio session writes and snapshots', () => {
     });
 
     act(() => {
-      const h = getHandlers();
-      h.onProgress?.({
+      getHandlers().onThumbsReady?.({
         workspaceDir: 'C:/atelier/alpha',
-        progress: {
-          job_id: 'j1',
-          slot_id: 'Char_Home_Default',
-          backend: 'novelai',
-          node: 'generate',
-          step: 1,
-          max_steps: 2,
-          updated_at: Date.now(),
-        },
-      });
-      h.onProgress?.({
-        workspaceDir: 'C:/atelier/alpha',
-        progress: {
-          job_id: 'j2',
-          slot_id: 'Char_Home_Smile',
-          backend: 'comfyui',
-          node: 'KSampler',
-          step: 7,
-          max_steps: 20,
-          updated_at: Date.now(),
-        },
+        thumbs: [{ sha256: 'sha_c1', thumbPath: 'C:/atelier/alpha/.uibeni/thumbs/sha_c1.webp' }],
       });
     });
-    expect(screen.getByTestId('progress-keys').textContent).toBe(
-      'Char_Home_Default,Char_Home_Smile',
+    expect(screen.getByTestId('c1-thumb').textContent).toBe(
+      'C:/atelier/alpha/.uibeni/thumbs/sha_c1.webp',
     );
-
-    act(() => {
-      getHandlers().onProgress?.({
-        workspaceDir: 'C:/atelier/alpha',
-        progress: null,
-        slotId: 'Char_Home_Default',
-      });
-    });
-    expect(screen.getByTestId('progress-keys').textContent).toBe('Char_Home_Smile');
 
     fireEvent.click(screen.getByText('switch-beta'));
     await waitFor(() => {
@@ -446,6 +383,5 @@ describe('Studio session writes and snapshots', () => {
     });
     expect(onSwitched).toHaveBeenCalledTimes(1);
     expect(screen.getByTestId('max-anlas').textContent).toBe('0');
-    expect(screen.getByTestId('progress-keys').textContent).toBe('');
   });
 });

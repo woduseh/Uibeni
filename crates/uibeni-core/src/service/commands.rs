@@ -1,6 +1,6 @@
 use super::{
-    handle_batch, handle_danbooru, handle_env, handle_explain_plan_cached, handle_plan_cached,
-    handle_review, BatchRequest, ExplainPlanRequest, PlanRequest, ReviewRequest, WorkerLauncher,
+    handle_batch, handle_env, handle_explain_plan_cached, handle_plan_cached, handle_review,
+    BatchRequest, ExplainPlanRequest, PlanRequest, ReviewRequest, WorkerLauncher,
 };
 use crate::{
     cache::AtelierCache,
@@ -17,28 +17,14 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EnvRequest {
-    pub action: EnvAction,
-    #[serde(default)]
-    pub target: Option<String>,
-    #[serde(default)]
-    pub comfyui_url: Option<String>,
-    #[serde(default)]
-    pub uimori_url: Option<String>,
-    #[serde(default)]
-    pub uimori_token_env: Option<String>,
-    #[serde(default)]
-    pub node_classes: Option<Vec<String>>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExportRequest {
     pub workspace_dir: String,
     #[serde(default)]
     pub target_dir: Option<String>,
+    #[serde(default)]
+    pub target: Option<String>,
     #[serde(default = "default_true")]
     pub include_staged: bool,
     #[serde(default)]
@@ -55,14 +41,6 @@ pub struct ExportRequest {
     pub prune_orphans: bool,
     #[serde(default = "default_true")]
     pub write_lockfile: bool,
-    #[serde(default)]
-    pub stage_uimori_uploads: bool,
-    #[serde(default)]
-    pub uimori_url: Option<String>,
-    #[serde(default)]
-    pub uimori_token_env: Option<String>,
-    #[serde(default)]
-    pub include_base64: bool,
 }
 
 impl Default for ExportRequest {
@@ -70,6 +48,7 @@ impl Default for ExportRequest {
         Self {
             workspace_dir: String::new(),
             target_dir: None,
+            target: None,
             include_staged: true,
             dry_run: false,
             slot_id: None,
@@ -78,37 +57,42 @@ impl Default for ExportRequest {
             overwrite_external: false,
             prune_orphans: false,
             write_lockfile: true,
-            stage_uimori_uploads: false,
-            uimori_url: None,
-            uimori_token_env: None,
-            include_base64: false,
         }
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DanbooruRequest {
-    pub action: DanbooruAction,
-    #[serde(default)]
-    pub query: Option<String>,
-    #[serde(default)]
-    pub tags: Option<Vec<String>>,
-    #[serde(default)]
-    pub category: Option<String>,
-    #[serde(default)]
-    pub limit: Option<usize>,
-}
-
-// Keep the wire action and the exhaustive internal dispatch in one declaration.
+// Keep the wire action, schema introspection, and exhaustive internal dispatch in one declaration.
 macro_rules! service_commands {
     ($command:ident, $action:ident, $request:ident, $default:ident;
-        $($kind:ident { $($field:ident : $ty:ty),* $(,)? }),* $(,)?
+        $($kind:ident ($action_str:literal) { workspace_dir: String $(, $field:ident : $ty:ty)* $(,)? }),* $(,)?
     ) => {
-        #[derive(Debug, Clone, Deserialize)]
+        #[derive(Debug, Clone, Serialize, Deserialize)]
         #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
         pub enum $command {
-            $($kind { $($field: $ty),* }),*
+            $($kind {
+                workspace_dir: String,
+                $(
+                    #[serde(default)]
+                    $field: $ty,
+                )*
+            }),*
+        }
+
+        impl $command {
+            pub fn workspace_dir(&self) -> &str {
+                match self {
+                    $(Self::$kind { workspace_dir, .. } => workspace_dir.as_str()),*
+                }
+            }
+
+            pub fn action_and_fields(&self) -> (&'static str, &'static [&'static str]) {
+                match self {
+                    $(Self::$kind { workspace_dir: _, $($field: _),* } => (
+                        $action_str,
+                        &["workspace_dir", $(stringify!($field)),*],
+                    )),*
+                }
+            }
         }
 
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -122,7 +106,8 @@ macro_rules! service_commands {
         impl From<$command> for $request {
             fn from(command: $command) -> Self {
                 match command {
-                    $($command::$kind { $($field),* } => Self {
+                    $($command::$kind { workspace_dir, $($field),* } => Self {
+                        workspace_dir,
                         action: $action::$kind,
                         $($field: $field.into(),)*
                         ..Self::default()
@@ -133,20 +118,48 @@ macro_rules! service_commands {
     };
 }
 
-service_commands! { EnvCommand, EnvAction, EnvRequest, Status;
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EnvCommand {
     Status {
+        #[serde(default)]
         target: Option<String>,
+        #[serde(default)]
         comfyui_url: Option<String>,
-        uimori_url: Option<String>,
-        uimori_token_env: Option<String>,
     },
     InspectComfyui {
+        #[serde(default)]
         comfyui_url: Option<String>,
+        #[serde(default)]
         node_classes: Option<Vec<String>>,
     },
 }
 
-#[derive(Debug, Clone, Deserialize)]
+impl Default for EnvCommand {
+    fn default() -> Self {
+        Self::Status {
+            target: None,
+            comfyui_url: None,
+        }
+    }
+}
+
+impl EnvCommand {
+    pub fn action_and_fields(&self) -> (&'static str, &'static [&'static str]) {
+        match self {
+            Self::Status {
+                target: _,
+                comfyui_url: _,
+            } => ("status", &["target", "comfyui_url"]),
+            Self::InspectComfyui {
+                comfyui_url: _,
+                node_classes: _,
+            } => ("inspect_comfyui", &["comfyui_url", "node_classes"]),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PlanCommand {
     Init {
@@ -157,8 +170,6 @@ pub enum PlanCommand {
         target_dir: Option<String>,
         #[serde(default)]
         preset: Option<String>,
-        #[serde(default)]
-        from_image: Option<String>,
     },
     Doctor {
         workspace_dir: String,
@@ -175,6 +186,8 @@ pub enum PlanCommand {
         slot_filter: Option<String>,
         #[serde(default)]
         preflight: bool,
+        #[serde(default)]
+        refresh_cache: bool,
     },
     Explain {
         workspace_dir: String,
@@ -189,14 +202,71 @@ pub enum PlanCommand {
         #[serde(default = "default_true")]
         lint_tags: bool,
     },
-    ListPresets {},
-    InspectMeta {
-        image_path: String,
-    },
+}
+
+impl PlanCommand {
+    pub fn workspace_dir(&self) -> &str {
+        match self {
+            Self::Init { workspace_dir, .. }
+            | Self::Doctor { workspace_dir }
+            | Self::Plan { workspace_dir, .. }
+            | Self::Explain { workspace_dir, .. } => workspace_dir.as_str(),
+        }
+    }
+
+    pub fn action_and_fields(&self) -> (&'static str, &'static [&'static str]) {
+        match self {
+            Self::Init {
+                workspace_dir: _,
+                name: _,
+                target_dir: _,
+                preset: _,
+            } => ("init", &["workspace_dir", "name", "target_dir", "preset"]),
+            Self::Doctor { workspace_dir: _ } => ("doctor", &["workspace_dir"]),
+            Self::Plan {
+                workspace_dir: _,
+                profile: _,
+                slot_id: _,
+                slot_ids: _,
+                slot_filter: _,
+                preflight: _,
+                refresh_cache: _,
+            } => (
+                "plan",
+                &[
+                    "workspace_dir",
+                    "profile",
+                    "slot_id",
+                    "slot_ids",
+                    "slot_filter",
+                    "preflight",
+                    "refresh_cache",
+                ],
+            ),
+            Self::Explain {
+                workspace_dir: _,
+                profile: _,
+                slot_id: _,
+                slot_ids: _,
+                slot_filter: _,
+                lint_tags: _,
+            } => (
+                "explain",
+                &[
+                    "workspace_dir",
+                    "profile",
+                    "slot_id",
+                    "slot_ids",
+                    "slot_filter",
+                    "lint_tags",
+                ],
+            ),
+        }
+    }
 }
 
 service_commands! { BatchCommand, BatchAction, BatchRequest, Status;
-    Enqueue {
+    Enqueue("enqueue") {
         workspace_dir: String,
         profile: Option<String>,
         slot_id: Option<String>,
@@ -209,10 +279,12 @@ service_commands! { BatchCommand, BatchAction, BatchRequest, Status;
         seed: Option<u64>,
         slot_seeds: Option<BTreeMap<String, u64>>,
         params_override: Option<JobParamsOverride>,
+        vars_override: Option<BTreeMap<String, String>>,
+        bindings_override: Option<BTreeMap<String, Value>>,
         auto_stage: Option<bool>,
         auto_lock: Option<bool>,
     },
-    Refine {
+    Refine("refine") {
         workspace_dir: String,
         profile: Option<String>,
         slot_id: Option<String>,
@@ -224,10 +296,12 @@ service_commands! { BatchCommand, BatchAction, BatchRequest, Status;
         seed: Option<u64>,
         slot_seeds: Option<BTreeMap<String, u64>>,
         params_override: Option<JobParamsOverride>,
+        vars_override: Option<BTreeMap<String, String>>,
+        bindings_override: Option<BTreeMap<String, Value>>,
         auto_stage: Option<bool>,
         auto_lock: Option<bool>,
     },
-    Status {
+    Status("status") {
         workspace_dir: String,
         batch_id: Option<String>,
         slot_id: Option<String>,
@@ -235,21 +309,21 @@ service_commands! { BatchCommand, BatchAction, BatchRequest, Status;
         status: Option<String>,
         limit: Option<usize>,
     },
-    Pause {
+    Pause("pause") {
         workspace_dir: String,
         batch_id: Option<String>,
     },
-    Resume {
+    Resume("resume") {
         workspace_dir: String,
         batch_id: Option<String>,
     },
-    Cancel {
+    Cancel("cancel") {
         workspace_dir: String,
         batch_id: Option<String>,
         slot_id: Option<String>,
         slot_ids: Option<Vec<String>>,
     },
-    Recover {
+    Recover("recover") {
         workspace_dir: String,
         batch_id: Option<String>,
         slot_id: Option<String>,
@@ -259,7 +333,7 @@ service_commands! { BatchCommand, BatchAction, BatchRequest, Status;
 }
 
 service_commands! { ReviewCommand, ReviewAction, ReviewRequest, Summary;
-    Summary {
+    Summary("summary") {
         workspace_dir: String,
         slot_id: Option<String>,
         slot_ids: Option<Vec<String>>,
@@ -271,47 +345,21 @@ service_commands! { ReviewCommand, ReviewAction, ReviewRequest, Summary;
         offset: Option<usize>,
         limit: Option<usize>,
     },
-    ContactSheet {
+    ContactSheet("contact_sheet") {
         workspace_dir: String,
         slot_id: Option<String>,
         slot_ids: Option<Vec<String>>,
         slot_filter: Option<String>,
         max_slots_per_sheet: Option<usize>,
         include_rejected: Option<bool>,
-        inspect_roi: Option<CropRect>,
         inline_image: Option<bool>,
     },
-    Lookbook {
-        workspace_dir: String,
-        slot_id: Option<String>,
-        slot_ids: Option<Vec<String>>,
-        slot_filter: Option<String>,
-        columns: Option<u32>,
-        title: Option<String>,
-        output_path: Option<String>,
-        copy_originals_dir: Option<String>,
-        inline_image: Option<bool>,
-    },
-    StagePreview {
-        workspace_dir: String,
-        bg_path: String,
-        slot_id: Option<String>,
-        slot_ids: Option<Vec<String>>,
-        sprite_paths: Option<Vec<String>>,
-        labels: Option<Vec<String>>,
-        mode: Option<String>,
-        dialogue_bar: Option<bool>,
-        columns: Option<u32>,
-        title: Option<String>,
-        output_path: Option<String>,
-        inline_image: Option<bool>,
-    },
-    StagePick {
+    StagePick("stage_pick") {
         workspace_dir: String,
         slot_id: String,
         candidate_id: String,
     },
-    Lock {
+    Lock("lock") {
         workspace_dir: String,
         all_staged: Option<bool>,
         slot_id: Option<String>,
@@ -322,42 +370,42 @@ service_commands! { ReviewCommand, ReviewAction, ReviewRequest, Summary;
         clear_crop: Option<bool>,
         crops: Option<BTreeMap<String, Option<CropRect>>>,
     },
-    Unlock {
+    Unlock("unlock") {
         workspace_dir: String,
         all_locked: Option<bool>,
         slot_id: Option<String>,
         slot_ids: Option<Vec<String>>,
     },
-    Unstage {
+    Unstage("unstage") {
         workspace_dir: String,
         all_staged: Option<bool>,
         slot_id: Option<String>,
         slot_ids: Option<Vec<String>>,
     },
-    Inspect {
+    Inspect("inspect") {
         workspace_dir: String,
         slot_id: Option<String>,
         slot_ids: Option<Vec<String>>,
         candidate_id: Option<String>,
         inline_image: Option<bool>,
     },
-    Gc {
+    Gc("gc") {
         workspace_dir: String,
         dry_run: Option<bool>,
     },
-    Reject {
+    Reject("reject") {
         workspace_dir: String,
         slot_id: String,
         candidate_id: Option<String>,
         candidate_ids: Option<Vec<String>>,
     },
-    Unreject {
+    Unreject("unreject") {
         workspace_dir: String,
         slot_id: String,
         candidate_id: Option<String>,
         candidate_ids: Option<Vec<String>>,
     },
-    Reroll {
+    Reroll("reroll") {
         workspace_dir: String,
         slot_id: Option<String>,
         slot_ids: Option<Vec<String>>,
@@ -369,10 +417,12 @@ service_commands! { ReviewCommand, ReviewAction, ReviewRequest, Summary;
         seed: Option<u64>,
         slot_seeds: Option<BTreeMap<String, u64>>,
         params_override: Option<JobParamsOverride>,
+        vars_override: Option<BTreeMap<String, String>>,
+        bindings_override: Option<BTreeMap<String, Value>>,
         auto_stage: Option<bool>,
         auto_lock: Option<bool>,
     },
-    Decide {
+    Decide("decide") {
         workspace_dir: String,
         picks: Option<BTreeMap<String, String>>,
         locks: Option<BTreeMap<String, String>>,
@@ -389,17 +439,19 @@ service_commands! { ReviewCommand, ReviewAction, ReviewRequest, Summary;
         seed: Option<u64>,
         slot_seeds: Option<BTreeMap<String, u64>>,
         params_override: Option<JobParamsOverride>,
+        vars_override: Option<BTreeMap<String, String>>,
+        bindings_override: Option<BTreeMap<String, Value>>,
         auto_stage: Option<bool>,
         auto_lock: Option<bool>,
     },
-    PrepareEdit {
+    PrepareEdit("prepare_edit") {
         workspace_dir: String,
         slot_id: Option<String>,
         slot_ids: Option<Vec<String>>,
         candidate_id: Option<String>,
         stage_dir: Option<String>,
     },
-    Ingest {
+    Ingest("ingest") {
         workspace_dir: String,
         ingests: Option<Vec<IngestItem>>,
         slot_id: Option<String>,
@@ -409,28 +461,29 @@ service_commands! { ReviewCommand, ReviewAction, ReviewRequest, Summary;
         instruction: Option<String>,
         backend: Option<String>,
         match_anchor_canvas: Option<bool>,
-        feather_region: Option<CropRect>,
-        feather_ratio: Option<f32>,
+        canvas_fit: Option<String>,
         auto_stage: Option<bool>,
         auto_lock: Option<bool>,
-        allow_multi_hop: Option<bool>,
     },
 }
 
-service_commands! { DanbooruCommand, DanbooruAction, DanbooruRequest, Search;
-    Search {
-        query: Option<String>,
-        category: Option<String>,
-        limit: Option<usize>,
-    },
-    Validate {
-        tags: Option<Vec<String>>,
-    },
+impl ReviewCommand {
+    pub fn is_optimistic_self_edit(&self) -> bool {
+        match self {
+            Self::StagePick { .. }
+            | Self::Lock { .. }
+            | Self::Unlock { .. }
+            | Self::Unstage { .. }
+            | Self::Reject { .. }
+            | Self::Unreject { .. } => true,
+            Self::Decide { reroll_slots, .. } => reroll_slots.as_ref().is_none_or(Vec::is_empty),
+            _ => false,
+        }
+    }
 }
 
 pub fn dispatch_env_command(cmd: EnvCommand, runtime: &RuntimeConfig) -> Result<Value> {
-    let req: EnvRequest = cmd.into();
-    handle_env(&req, runtime)
+    handle_env(&cmd, runtime)
 }
 
 pub fn dispatch_plan_command(
@@ -444,7 +497,6 @@ pub fn dispatch_plan_command(
             name,
             target_dir,
             preset,
-            from_image,
         } => {
             let ws_trim = workspace_dir.trim();
             if ws_trim.is_empty() {
@@ -470,52 +522,21 @@ pub fn dispatch_plan_command(
             let parsed_preset = preset
                 .as_deref()
                 .map(crate::InitPreset::parse)
-                .transpose()?;
-            if let Some(img_raw) = from_image
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let report = crate::init_workspace_from_image(
-                    ws_path,
-                    &effective_name,
-                    target_dir.as_deref(),
-                    parsed_preset,
-                    Path::new(img_raw),
-                )?;
-                Ok(serde_json::json!({
-                    "workspace_dir": crate::paths::clean_display_path(ws_path),
-                    "manifest_path": crate::paths::path_to_clean_string(&report.manifest_path),
-                    "copied_ref_rel_path": report.copied_ref_rel_path,
-                    "imported_profile_rel_path": report.imported_profile_rel_path,
-                    "metadata": report.metadata,
-                }))
-            } else {
-                let manifest_path = crate::init_workspace_with_options(
-                    ws_path,
-                    &effective_name,
-                    target_dir.as_deref(),
-                    parsed_preset.unwrap_or_default(),
-                )?;
-                Ok(serde_json::json!({
-                    "workspace_dir": crate::paths::clean_display_path(ws_path),
-                    "manifest_path": crate::paths::path_to_clean_string(&manifest_path),
-                }))
-            }
+                .transpose()?
+                .unwrap_or_default();
+            let manifest_path = crate::init_workspace_with_options(
+                ws_path,
+                &effective_name,
+                target_dir.as_deref(),
+                parsed_preset,
+            )?;
+            Ok(serde_json::json!({
+                "workspace_dir": crate::paths::clean_display_path(ws_path),
+                "manifest_path": crate::paths::path_to_clean_string(&manifest_path),
+            }))
         }
         PlanCommand::Doctor { workspace_dir } => {
             let report = crate::doctor::inspect_workspace(Path::new(&workspace_dir))?;
-            Ok(serde_json::to_value(report)?)
-        }
-        PlanCommand::ListPresets {} => Ok(crate::presets::preset_catalog_json()),
-        PlanCommand::InspectMeta { image_path } => {
-            let trimmed = image_path.trim();
-            if trimmed.is_empty() {
-                return Err(UibeniError::Manifest(
-                    "inspect_meta requires non-empty 'image_path'".to_string(),
-                ));
-            }
-            let report = crate::meta::inspect_image_metadata_path(Path::new(trimmed))?;
             Ok(serde_json::to_value(report)?)
         }
         PlanCommand::Plan {
@@ -525,6 +546,7 @@ pub fn dispatch_plan_command(
             slot_ids,
             slot_filter,
             preflight,
+            refresh_cache,
         } => {
             let merged_ids = super::merge_slot_ids(slot_id.as_deref(), slot_ids.as_deref());
             let plan = handle_plan_cached(
@@ -534,7 +556,7 @@ pub fn dispatch_plan_command(
                     slot_ids: merged_ids,
                     slot_filter,
                     preflight,
-                    refresh_cache: false,
+                    refresh_cache,
                 },
                 runtime_override,
                 cache,
@@ -581,9 +603,4 @@ pub fn dispatch_review_command(
 ) -> Result<Value> {
     let req: ReviewRequest = cmd.into();
     handle_review(&req, runtime, launcher)
-}
-
-pub fn dispatch_danbooru_command(cmd: DanbooruCommand) -> Result<Value> {
-    let req: DanbooruRequest = cmd.into();
-    handle_danbooru(&req)
 }

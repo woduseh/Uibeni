@@ -11,8 +11,9 @@ use crate::{
     error::{Result, UibeniError},
     manifest::sanitize_workspace_rel_path,
     planner::ResolvedSlot,
+    store::JobParamsOverride,
 };
-use serde_json::Value;
+use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -740,6 +741,7 @@ pub fn resolve_comfyui_spec_with_workflow(
         poll_interval_ms: comfy.poll_interval_ms,
         workflow_template,
         bindings,
+        params_override: None,
     })
 }
 
@@ -838,6 +840,67 @@ fn resolve_comfy_binding_value_detailed(
                     ResolvedComfyValue::Json(Value::String(trimmed.to_string())),
                     None,
                 )))
+            }
+        }
+    }
+}
+
+pub fn apply_comfy_params_override(workflow: &mut BTreeMap<String, Value>, ov: &JobParamsOverride) {
+    if ov.is_empty() {
+        return;
+    }
+    let effective_cfg = ov.cfg.or(ov.scale);
+    let effective_denoise = ov.denoise.or(ov.strength);
+    for node_val in workflow.values_mut() {
+        let Some(obj) = node_val.as_object_mut() else {
+            continue;
+        };
+        let class_type = obj.get("class_type").and_then(Value::as_str).unwrap_or("");
+        let is_sampler = class_type.contains("Sampler") || class_type.contains("KSampler");
+        let is_latent = class_type.contains("EmptyLatent") || class_type.contains("LatentImage");
+        let Some(inputs) = obj.get_mut("inputs").and_then(Value::as_object_mut) else {
+            continue;
+        };
+        if is_sampler {
+            if let Some(cfg) = effective_cfg {
+                if inputs.get("cfg").is_some_and(|v| !v.is_array()) {
+                    inputs.insert("cfg".to_string(), json!(cfg));
+                }
+            }
+            if let Some(denoise) = effective_denoise {
+                if inputs.get("denoise").is_some_and(|v| !v.is_array()) {
+                    inputs.insert("denoise".to_string(), json!(denoise));
+                }
+            }
+            if let Some(steps) = ov.steps {
+                if inputs.get("steps").is_some_and(|v| !v.is_array()) {
+                    inputs.insert("steps".to_string(), json!(steps));
+                }
+            }
+            if let Some(ref sampler) = ov.sampler {
+                let trimmed = sampler.trim();
+                if !trimmed.is_empty() && inputs.get("sampler_name").is_some_and(|v| !v.is_array())
+                {
+                    inputs.insert("sampler_name".to_string(), json!(trimmed));
+                }
+            }
+            if let Some(ref scheduler) = ov.noise_schedule {
+                let trimmed = scheduler.trim();
+                if !trimmed.is_empty() && inputs.get("scheduler").is_some_and(|v| !v.is_array()) {
+                    inputs.insert("scheduler".to_string(), json!(trimmed));
+                }
+            }
+        }
+        if is_latent {
+            if let Some(w) = ov.width {
+                if inputs.get("width").is_some_and(|v| !v.is_array()) {
+                    inputs.insert("width".to_string(), json!(w));
+                }
+            }
+            if let Some(h) = ov.height {
+                if inputs.get("height").is_some_and(|v| !v.is_array()) {
+                    inputs.insert("height".to_string(), json!(h));
+                }
             }
         }
     }

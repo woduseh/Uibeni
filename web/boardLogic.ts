@@ -74,10 +74,83 @@ export function reconcileAxisSelection(
   axisNames: string[],
   prevRow: string,
   prevCol: string,
+  slots?: StudioSlotView[],
 ): { rowAxis: string; colAxis: string } {
   if (axisNames.length < 2) {
     return { rowAxis: '', colAxis: '' };
   }
+  if (slots && slots.length > 0) {
+    const axisSet = new Set(axisNames);
+    const pairCounts = new Map<string, number>();
+    const pairKey = (a: string, b: string) => (a < b ? `${a}\u0000${b}` : `${b}\u0000${a}`);
+
+    for (const slot of slots) {
+      const present = Object.keys(slot.axis_values ?? {}).filter((k) => axisSet.has(k));
+      for (let i = 0; i < present.length; i += 1) {
+        for (let j = i + 1; j < present.length; j += 1) {
+          const a = present[i];
+          const b = present[j];
+          if (!a || !b) continue;
+          const key = pairKey(a, b);
+          pairCounts.set(key, (pairCounts.get(key) ?? 0) + 1);
+        }
+      }
+    }
+
+    if (pairCounts.size === 0) {
+      return { rowAxis: '', colAxis: '' };
+    }
+
+    const countFor = (a: string, b: string) =>
+      a && b && a !== b && axisSet.has(a) && axisSet.has(b)
+        ? (pairCounts.get(pairKey(a, b)) ?? 0)
+        : 0;
+
+    if (countFor(prevRow, prevCol) > 0) {
+      return { rowAxis: prevRow, colAxis: prevCol };
+    }
+
+    if (prevRow && axisSet.has(prevRow)) {
+      if (countFor(prevRow, 'emotion') > 0) {
+        return { rowAxis: prevRow, colAxis: 'emotion' };
+      }
+      let bestCol = '';
+      let bestColCount = 0;
+      for (const candidate of axisNames) {
+        const c = countFor(prevRow, candidate);
+        if (c > bestColCount) {
+          bestColCount = c;
+          bestCol = candidate;
+        }
+      }
+      if (bestCol) {
+        return { rowAxis: prevRow, colAxis: bestCol };
+      }
+    }
+
+    if (countFor('outfit', 'emotion') > 0) {
+      return { rowAxis: 'outfit', colAxis: 'emotion' };
+    }
+
+    let bestRow = '';
+    let bestCol = '';
+    let bestCount = 0;
+    for (let i = 0; i < axisNames.length; i += 1) {
+      for (let j = 0; j < axisNames.length; j += 1) {
+        if (i === j) continue;
+        const r = axisNames[i] ?? '';
+        const c = axisNames[j] ?? '';
+        const count = countFor(r, c);
+        if (count > bestCount || (count === bestCount && count > 0 && c === 'emotion')) {
+          bestCount = count;
+          bestRow = r;
+          bestCol = c;
+        }
+      }
+    }
+    return { rowAxis: bestRow, colAxis: bestCol };
+  }
+
   const preferredRow = axisNames.includes('outfit') ? 'outfit' : (axisNames[0] ?? '');
   const nextRow = prevRow && axisNames.includes(prevRow) ? prevRow : preferredRow;
   const fallbackCol =
@@ -87,6 +160,70 @@ export function reconcileAxisSelection(
   const nextCol =
     prevCol && axisNames.includes(prevCol) && prevCol !== nextRow ? prevCol : fallbackCol;
   return { rowAxis: nextRow, colAxis: nextCol };
+}
+
+export interface SlotSection {
+  key: string;
+  title: string;
+  slots: StudioSlotView[];
+  locked: number;
+  staged: number;
+  total: number;
+}
+
+function slotSectionKey(slot: StudioSlotView): string | null {
+  const explicit = slot.group?.trim();
+  if (explicit) return explicit;
+  const firstAxis = Object.keys(slot.axis_values ?? {})[0];
+  return firstAxis ?? null;
+}
+
+export function buildSlotSections(
+  slots: StudioSlotView[],
+  allSlots: StudioSlotView[] = slots,
+): SlotSection[] {
+  if (slots.length === 0) return [];
+  let hasExplicitGroup = false;
+  const buckets = new Map<string, StudioSlotView[]>();
+  const UNGROUPED_KEY = '__ungrouped__';
+
+  for (const slot of slots) {
+    if (slot.group?.trim()) hasExplicitGroup = true;
+    const rawKey = slotSectionKey(slot);
+    const key = rawKey ?? UNGROUPED_KEY;
+    const list = buckets.get(key) ?? [];
+    list.push(slot);
+    buckets.set(key, list);
+  }
+
+  const hasMultipleGroups = buckets.size >= 2 || (hasExplicitGroup && !buckets.has(UNGROUPED_KEY));
+  if (!hasMultipleGroups) {
+    return [];
+  }
+
+  const progressByKey = new Map<string, { locked: number; staged: number; total: number }>();
+  for (const slot of allSlots) {
+    const key = slotSectionKey(slot) ?? UNGROUPED_KEY;
+    const prog = progressByKey.get(key) ?? { locked: 0, staged: 0, total: 0 };
+    prog.total += 1;
+    if (slot.selection.state === 'locked') prog.locked += 1;
+    else if (slot.selection.state === 'staged') prog.staged += 1;
+    progressByKey.set(key, prog);
+  }
+
+  const sections: SlotSection[] = [];
+  for (const [key, groupSlots] of buckets.entries()) {
+    const prog = progressByKey.get(key) ?? { locked: 0, staged: 0, total: groupSlots.length };
+    sections.push({
+      key,
+      title: key === UNGROUPED_KEY ? '단독 · 아이콘 슬롯' : key,
+      slots: groupSlots,
+      locked: prog.locked,
+      staged: prog.staged,
+      total: prog.total,
+    });
+  }
+  return sections;
 }
 
 export function computeHasUnreviewedRefine(slot: StudioSlotView): boolean {

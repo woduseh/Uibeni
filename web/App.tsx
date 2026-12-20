@@ -18,6 +18,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   buildMatrixLayout,
+  buildSlotSections,
   filterSlots,
   navigateBoardKey,
   reconcileAxisSelection,
@@ -109,7 +110,6 @@ export function App({ client: injectedClient }: AppProps = {}) {
   const [initName, setInitName] = useState('');
   const [initPreset, setInitPreset] = useState('nai-v5');
   const [initTargetBot, setInitTargetBot] = useState('');
-  const [initFromImage, setInitFromImage] = useState('');
 
   const resetFilters = useCallback(() => {
     setFilter('all');
@@ -143,8 +143,6 @@ export function App({ client: injectedClient }: AppProps = {}) {
     recentWorkspaces,
     maxAnlas,
     setMaxAnlas,
-    livePreviewBySlot,
-    liveProgressBySlot,
     exportReport,
     setExportReport,
     preflightLoading,
@@ -187,8 +185,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
   useEffect(() => {
     if (!workspaceKey) return;
     const names = axesKey ? axesKey.split('\u0000') : [];
-    setAxisSelection((prev) => reconcileAxisSelection(names, prev.rowAxis, prev.colAxis));
-  }, [workspaceKey, axesKey]);
+    setAxisSelection((prev) => reconcileAxisSelection(names, prev.rowAxis, prev.colAxis, allSlots));
+  }, [workspaceKey, axesKey, allSlots]);
 
   const anyModalOpen = lightboxOpen || exportOpen || preflightOpen;
   const modalToasts = errorMessage
@@ -223,6 +221,10 @@ export function App({ client: injectedClient }: AppProps = {}) {
     if (rowVal && rowAxis) {
       const ids = allSlots.filter((s) => s.axis_values?.[rowAxis] === rowVal).map((s) => s.id);
       return { ids, label: `${rowVal} 행` };
+    }
+    if (activeSlot.group) {
+      const ids = allSlots.filter((s) => s.group === activeSlot.group).map((s) => s.id);
+      return { ids, label: `${activeSlot.group} 그룹` };
     }
     return { ids: [activeSlot.id], label: undefined };
   }, [allSlots, activeSlot, rowAxis]);
@@ -326,7 +328,6 @@ export function App({ client: injectedClient }: AppProps = {}) {
       initName.trim(),
       initTargetBot.trim() || null,
       initPreset,
-      initFromImage.trim() || null,
     );
   }
 
@@ -449,7 +450,11 @@ export function App({ client: injectedClient }: AppProps = {}) {
       queueCounts.cancelling +
       queueCounts.waiting_anchor
     : 0;
-  const hasMatrixAxes = Object.keys(axes).length >= 2;
+  const hasGroupedSections = useMemo(
+    () => buildSlotSections(allSlots, allSlots).length > 0,
+    [allSlots],
+  );
+  const hasMatrixAxes = Boolean((rowAxis && colAxis) || hasGroupedSections);
   const hasActiveFilter =
     filter !== 'all' || scope !== 'all' || anchorsOnly || query.trim().length > 0;
   const selectedIdsArray = useMemo(() => Array.from(selectedSlotIds), [selectedSlotIds]);
@@ -882,28 +887,16 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 <span>프리셋</span>
                 <select value={initPreset} onChange={(e) => setInitPreset(e.target.value)}>
                   <option value="nai-v5">NovelAI V5 Full (0 Anlas 기본)</option>
-                  <option value="nai-v5-spicy">NovelAI V5 Spicy (0 Anlas · 성인 팩)</option>
-                  <option value="comfy-anima-ilxl">ComfyUI Anima + ILXL 2단</option>
-                  <option value="hybrid">Hybrid (NAI V4.5 + ComfyUI)</option>
-                  <option value="nai-v45">NovelAI V4.5 Precise Reference</option>
+                  <option value="comfyui">ComfyUI 2단 워크플로 스타터</option>
                 </select>
               </label>
               <label className="field-stack">
-                <span>연결할 uifumi 봇 경로 (선택)</span>
+                <span>배포 대상 폴더 경로 (선택)</span>
                 <input
                   type="text"
                   value={initTargetBot}
                   onChange={(e) => setInitTargetBot(e.target.value)}
                   placeholder="예: ../works/bots/seo-riha"
-                />
-              </label>
-              <label className="field-stack">
-                <span>레퍼런스 이미지 부트스트랩 (선택)</span>
-                <input
-                  type="text"
-                  value={initFromImage}
-                  onChange={(e) => setInitFromImage(e.target.value)}
-                  placeholder="예: D:\refs\style_sample.png (메타·화풍 자동 추출)"
                 />
               </label>
               <button type="submit" className="btn-secondary" disabled={busy}>
@@ -932,8 +925,6 @@ export function App({ client: injectedClient }: AppProps = {}) {
             focusedSlotId={focusedSlotId}
             selectedSlotIds={selectedSlotIds}
             previewCandidateBySlot={previewCandidateBySlot}
-            livePreviewBySlot={livePreviewBySlot}
-            liveProgressBySlot={liveProgressBySlot}
             onChangeRowAxis={setRowAxis}
             onChangeColAxis={setColAxis}
             onPreviewCandidate={previewCandidate}
@@ -952,11 +943,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
       {snapshot ? (
         <QueueDrawer
           open={queueDrawerOpen}
-          queue={{
-            ...snapshot.queue,
-            live_progress: Object.values(liveProgressBySlot)[0] ?? null,
-            live_progress_by_slot: liveProgressBySlot,
-          }}
+          queue={snapshot.queue}
           busy={busy}
           statusMessage={statusMessage}
           onQueueAction={(action, discard) => void runQueueAction(action, discard)}
@@ -979,8 +966,6 @@ export function App({ client: injectedClient }: AppProps = {}) {
           autoAdvance={autoAdvance}
           groupSlotCount={activeSlotGroup.ids.length}
           groupLabel={activeSlotGroup.label}
-          livePreview={livePreviewBySlot[activeSlot.id]}
-          slotProgress={liveProgressBySlot[activeSlot.id] ?? null}
           onToggleAutoAdvance={setAutoAdvance}
           onSelectCandidate={(cid) => void handleSelectCandidate(activeSlot, cid)}
           onLock={(cid) => void handleLock(activeSlot, cid)}

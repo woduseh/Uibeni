@@ -181,7 +181,10 @@ export function LightboxInspector({
                   </div>
                   {explainedSlot.compiled.characters?.map((ch, idx) => (
                     <div key={`char-${idx}`} className="prompt-block">
-                      <span className="prompt-block-label">Character #{idx + 1}</span>
+                      <span className="prompt-block-label">
+                        Character #{idx + 1}
+                        {ch.position ? ` (${ch.position.x}, ${ch.position.y})` : ''}
+                      </span>
                       <pre className="prompt-pre">{ch.prompt}</pre>
                       {ch.negative_prompt ? (
                         <pre className="prompt-pre is-neg">{ch.negative_prompt}</pre>

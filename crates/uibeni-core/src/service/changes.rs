@@ -4,14 +4,14 @@ use crate::{
         compute_export_input_hash, normalize_target_ledger_key, output_ledger_key,
         resolve_target_dir,
     },
-    manifest::ExportTarget,
+    manifest::StudioManifest,
     planner::ResolvedSlot,
     store::{AtelierStore, CandidateRecord, ExportLedgerEntry, SelectionRecord},
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -26,30 +26,36 @@ pub enum PublishState {
 
 #[derive(Default)]
 pub(crate) struct Ledger {
-    dir: std::path::PathBuf,
+    dir: PathBuf,
     rows: BTreeMap<String, ExportLedgerEntry>,
 }
 
-pub(crate) fn load_ledger(
+pub(crate) fn load_ledgers(
     ws: &Path,
-    target: Option<&ExportTarget>,
+    manifest: &StudioManifest,
     store: Option<&AtelierStore>,
-) -> Result<Ledger> {
-    let Some(target) = target else {
-        return Ok(Ledger::default());
-    };
-    let dir = resolve_target_dir(ws, &target.uifumi_bot_dir);
-    let rows = if let Some(store) = store {
-        crate::export::index_ledger(&store.load_export_ledger(&normalize_target_ledger_key(&dir))?)
-    } else {
-        BTreeMap::new()
-    };
-    Ok(Ledger { dir, rows })
+) -> Result<BTreeMap<String, Ledger>> {
+    let mut out = BTreeMap::new();
+    for (_, target) in manifest.all_targets() {
+        let dir = resolve_target_dir(ws, &target.dir);
+        let key = normalize_target_ledger_key(&dir);
+        if out.contains_key(&key) {
+            continue;
+        }
+        let rows = if let Some(store) = store {
+            crate::export::index_ledger(&store.load_export_ledger(&key)?)
+        } else {
+            BTreeMap::new()
+        };
+        out.insert(key, Ledger { dir, rows });
+    }
+    Ok(out)
 }
 
 pub(crate) struct ChangeIndex<'a> {
-    target: Option<&'a ExportTarget>,
-    ledger: &'a Ledger,
+    ws: &'a Path,
+    manifest: &'a StudioManifest,
+    ledgers: &'a BTreeMap<String, Ledger>,
     previously_exported: BTreeSet<&'a str>,
     candidates: BTreeMap<&'a str, &'a CandidateRecord>,
     selections: &'a BTreeMap<String, SelectionRecord>,
@@ -57,19 +63,20 @@ pub(crate) struct ChangeIndex<'a> {
 
 impl<'a> ChangeIndex<'a> {
     pub fn new(
-        target: Option<&'a ExportTarget>,
-        ledger: &'a Ledger,
+        ws: &'a Path,
+        manifest: &'a StudioManifest,
+        ledgers: &'a BTreeMap<String, Ledger>,
         selections: &'a BTreeMap<String, SelectionRecord>,
         candidates: &'a BTreeMap<String, Vec<CandidateRecord>>,
     ) -> Self {
         Self {
-            target,
-            ledger,
+            ws,
+            manifest,
+            ledgers,
             selections,
-            previously_exported: ledger
-                .rows
+            previously_exported: ledgers
                 .values()
-                .map(|row| row.slot_id.as_str())
+                .flat_map(|l| l.rows.values().map(|row| row.slot_id.as_str()))
                 .collect(),
             candidates: candidates
                 .values()
@@ -79,29 +86,35 @@ impl<'a> ChangeIndex<'a> {
         }
     }
 
-    pub fn publish_state(&self, slot: &ResolvedSlot) -> Result<PublishState> {
-        let Some(target) = self.target else {
-            return Ok(PublishState::Unknown);
+    pub fn publish_state(&self, slot: &ResolvedSlot) -> Result<Option<PublishState>> {
+        if !slot.export {
+            return Ok(None);
+        }
+        let Some((_, target)) = self.manifest.resolve_target(slot.target.as_deref()) else {
+            return Ok(Some(PublishState::Unknown));
         };
-        let Some(row) = self
-            .ledger
-            .rows
-            .get(&output_ledger_key(&slot.output_rel_path))
-        else {
-            return Ok(if self.previously_exported.contains(slot.id.as_str()) {
-                PublishState::Changed
-            } else if self.ledger.dir.join(&slot.output_rel_path).is_file() {
-                PublishState::Unknown
-            } else {
-                PublishState::Unpublished
-            });
+        let dir = resolve_target_dir(self.ws, &target.dir);
+        let key = normalize_target_ledger_key(&dir);
+        let Some(ledger) = self.ledgers.get(&key) else {
+            return Ok(Some(PublishState::Unknown));
+        };
+        let Some(row) = ledger.rows.get(&output_ledger_key(&slot.output_rel_path)) else {
+            return Ok(Some(
+                if self.previously_exported.contains(slot.id.as_str()) {
+                    PublishState::Changed
+                } else if ledger.dir.join(&slot.output_rel_path).is_file() {
+                    PublishState::Unknown
+                } else {
+                    PublishState::Unpublished
+                },
+            ));
         };
         let selection = self.selections.get(&slot.id);
         let Some(cid) = selection.and_then(|s| s.state.candidate_id()) else {
-            return Ok(PublishState::Changed);
+            return Ok(Some(PublishState::Changed));
         };
         let Some(cand) = self.candidates.get(cid) else {
-            return Ok(PublishState::Unknown);
+            return Ok(Some(PublishState::Unknown));
         };
         let current_hash = compute_export_input_hash(
             &cand.sha256,
@@ -110,13 +123,13 @@ impl<'a> ChangeIndex<'a> {
             &slot.output_rel_path,
             slot.export_format.as_ref().unwrap_or(&target.format),
         )?;
-        Ok(
+        Ok(Some(
             if row.slot_id == slot.id && row.candidate_id == cid && row.input_hash == current_hash {
                 PublishState::Current
             } else {
                 PublishState::Changed
             },
-        )
+        ))
     }
 
     pub fn anchor_changed(&self, slot_id: &str) -> Option<bool> {

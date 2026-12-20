@@ -171,6 +171,14 @@ pub struct JobParamsOverride {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[cfg_attr(test, ts(type = "Record<string, unknown>"))]
+    pub bindings: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[cfg_attr(test, ts(type = "Record<string, unknown>"))]
+    pub extra_params: BTreeMap<String, Value>,
 }
 
 impl JobParamsOverride {
@@ -189,6 +197,63 @@ impl JobParamsOverride {
             && self.height.is_none()
             && self.model.is_none()
             && self.effort.is_none()
+            && self.vars.is_empty()
+            && self.bindings.is_empty()
+            && self.extra_params.is_empty()
+    }
+
+    pub fn merge_from(&mut self, other: &Self) {
+        if let Some(v) = other.scale {
+            self.scale = Some(v);
+        }
+        if let Some(v) = other.cfg {
+            self.cfg = Some(v);
+        }
+        if let Some(v) = other.denoise {
+            self.denoise = Some(v);
+        }
+        if let Some(v) = other.strength {
+            self.strength = Some(v);
+        }
+        if let Some(v) = other.noise {
+            self.noise = Some(v);
+        }
+        if let Some(v) = other.steps {
+            self.steps = Some(v);
+        }
+        if let Some(v) = other.cfg_rescale {
+            self.cfg_rescale = Some(v);
+        }
+        if let Some(ref v) = other.sampler {
+            self.sampler = Some(v.clone());
+        }
+        if let Some(ref v) = other.noise_schedule {
+            self.noise_schedule = Some(v.clone());
+        }
+        if let Some(v) = other.variety_plus {
+            self.variety_plus = Some(v);
+        }
+        if let Some(v) = other.width {
+            self.width = Some(v);
+        }
+        if let Some(v) = other.height {
+            self.height = Some(v);
+        }
+        if let Some(ref v) = other.model {
+            self.model = Some(v.clone());
+        }
+        if let Some(ref v) = other.effort {
+            self.effort = Some(v.clone());
+        }
+        for (k, v) in &other.vars {
+            self.vars.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &other.bindings {
+            self.bindings.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &other.extra_params {
+            self.extra_params.insert(k.clone(), v.clone());
+        }
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -402,7 +467,6 @@ pub struct SelectionRecord {
     pub slot_id: String,
     pub state: SelectionState,
     pub crop: Option<CropRect>,
-    pub updated_by: String,
     pub updated_at: i64,
 }
 
@@ -412,7 +476,6 @@ impl SelectionRecord {
             slot_id: slot_id.into(),
             state: SelectionState::Empty,
             crop: None,
-            updated_by: "system".to_string(),
             updated_at: 0,
         }
     }
@@ -431,15 +494,6 @@ pub struct WorkerLeaseInfo {
     #[cfg_attr(test, ts(type = "number"))]
     pub expires_at: i64,
     pub active: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub event_port: Option<u16>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorkerStreamEndpoint {
-    pub worker_id: String,
-    pub port: u16,
-    pub token: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -499,7 +553,6 @@ pub struct ReviewDecisionTxInput {
     pub crops: BTreeMap<String, Option<CropRect>>,
     pub reroll_slots: Vec<String>,
     pub reroll_jobs: Vec<NewJobInput>,
-    pub by_agent: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -677,7 +730,7 @@ impl AtelierStore {
             "SELECT
                 COALESCE((SELECT CAST(value AS INTEGER) FROM schema_meta WHERE key = 'studio_rev'), 0),
                 COALESCE((SELECT value FROM schema_meta WHERE key = 'queue_paused'), '0'),
-                COALESCE((SELECT worker_id || ':' || CASE WHEN expires_at > ?1 THEN '1' ELSE '0' END || ':' || COALESCE(event_port, 0) FROM worker_lease WHERE id = 1), 'none')",
+                COALESCE((SELECT worker_id || ':' || CASE WHEN expires_at > ?1 THEN '1' ELSE '0' END FROM worker_lease WHERE id = 1), 'none')",
             params![now],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
@@ -792,7 +845,7 @@ fn init_and_migrate_schema(conn: &rusqlite::Transaction<'_>) -> Result<()> {
             state TEXT NOT NULL,
             candidate_id TEXT REFERENCES candidates(id),
             crop_json TEXT,
-            updated_by TEXT NOT NULL,
+            updated_by TEXT NOT NULL DEFAULT 'user',
             updated_at INTEGER NOT NULL
          );
 
@@ -802,9 +855,7 @@ fn init_and_migrate_schema(conn: &rusqlite::Transaction<'_>) -> Result<()> {
             pid INTEGER NOT NULL,
             started_at INTEGER NOT NULL,
             heartbeat_at INTEGER NOT NULL,
-            expires_at INTEGER NOT NULL,
-            event_port INTEGER,
-            event_token TEXT
+            expires_at INTEGER NOT NULL
          );
 
          CREATE TABLE IF NOT EXISTS upload_cache (
@@ -838,11 +889,6 @@ fn init_and_migrate_schema(conn: &rusqlite::Transaction<'_>) -> Result<()> {
             ("generation_hop", "INTEGER NOT NULL DEFAULT 0"),
             ("recipe_json", "TEXT"),
         ],
-    )?;
-    ensure_table_columns(
-        conn,
-        "worker_lease",
-        &[("event_port", "INTEGER"), ("event_token", "TEXT")],
     )?;
     migrate_export_ledger(conn)?;
 
@@ -989,7 +1035,7 @@ pub(super) fn get_selection_in_tx(
 ) -> Result<SelectionRecord> {
     let row = tx
         .query_row(
-            "SELECT slot_id, state, candidate_id, crop_json, updated_by, updated_at
+            "SELECT slot_id, state, candidate_id, crop_json, updated_at
              FROM selections WHERE slot_id = ?1",
             params![slot_id],
             row_to_selection,
@@ -1179,8 +1225,7 @@ pub(super) fn row_to_selection(row: &rusqlite::Row<'_>) -> rusqlite::Result<Sele
         slot_id,
         state,
         crop,
-        updated_by: row.get(4)?,
-        updated_at: row.get(5)?,
+        updated_at: row.get(4)?,
     })
 }
 
@@ -1421,52 +1466,23 @@ mod tests {
         };
         let rev = store.studio_rev().unwrap();
         store
-            .apply_export_ledger_changes(
-                "bot",
-                std::slice::from_ref(&entry),
-                &[],
-                Some("profile-1"),
-            )
+            .apply_export_ledger_batch(std::slice::from_ref(&entry), &[])
             .unwrap();
         assert_eq!(store.studio_rev().unwrap(), rev + 1);
         assert_eq!(
             store.load_export_ledger("bot").unwrap()[&entry.output_rel_path],
             entry
         );
-        assert_eq!(store.export_profile_sha256("other-bot").unwrap(), None);
-        store.conn.execute_batch(
-            "CREATE TRIGGER fail_profile BEFORE INSERT ON schema_meta WHEN NEW.value = 'profile-2'
-             BEGIN SELECT RAISE(ABORT, 'simulated profile write failure'); END;"
-        ).unwrap();
-        let obsolete = [entry.output_rel_path.clone()];
+        let obsolete = [("bot".to_string(), entry.output_rel_path.clone())];
         entry.output_rel_path = "assets/Hero.webp".into();
         entry.output_sha256 = Some("hash-2".into());
-        assert!(store
-            .apply_export_ledger_changes(
-                "bot",
-                std::slice::from_ref(&entry),
-                &obsolete,
-                Some("profile-2")
-            )
-            .is_err());
-        assert_eq!(store.studio_rev().unwrap(), rev + 1);
-        let ledger = store.load_export_ledger("bot").unwrap();
-        assert_eq!(ledger.len(), 1);
-        assert_eq!(
-            ledger[&obsolete[0]].output_sha256.as_deref(),
-            Some("hash-1")
-        );
         store
-            .apply_export_ledger_changes("bot", std::slice::from_ref(&entry), &obsolete, None)
+            .apply_export_ledger_batch(std::slice::from_ref(&entry), &obsolete)
             .unwrap();
         assert_eq!(store.studio_rev().unwrap(), rev + 2);
         let ledger = store.load_export_ledger("bot").unwrap();
         assert_eq!(ledger.len(), 1);
         assert_eq!(ledger[&entry.output_rel_path], entry);
-        assert_eq!(
-            store.export_profile_sha256("bot").unwrap().as_deref(),
-            Some("profile-1")
-        );
     }
 
     #[test]
@@ -1504,16 +1520,16 @@ mod tests {
 
         store.lock_pick("Char_default", "cand-1").unwrap();
         let winner_rej_err = store
-            .reject_candidates("Char_default", &["cand-1".into()], true)
+            .reject_candidates("Char_default", &["cand-1".into()])
             .unwrap_err();
         assert!(matches!(winner_rej_err, UibeniError::SlotLocked(ref s) if s == "Char_default"));
 
         let non_winner_rej = store
-            .reject_candidates("Char_default", &["cand-2".into()], true)
+            .reject_candidates("Char_default", &["cand-2".into()])
             .unwrap();
         assert_eq!(non_winner_rej, 1);
         store
-            .unreject_candidates("Char_default", &["cand-2".into()], true)
+            .unreject_candidates("Char_default", &["cand-2".into()])
             .unwrap();
 
         let (restaged, _) = store.stage_pick("Char_default", "cand-2").unwrap();
@@ -1545,9 +1561,7 @@ mod tests {
             JobStatus::Queued
         );
 
-        store
-            .reject_candidates("Anchor", &["c-a1".into()], true)
-            .unwrap();
+        store.reject_candidates("Anchor", &["c-a1".into()]).unwrap();
         assert_eq!(
             store.get_selection("Anchor").unwrap().state,
             SelectionState::Empty
@@ -1586,9 +1600,7 @@ mod tests {
             w: 0.8,
             h: 0.85,
         };
-        store
-            .set_slot_crop("Hero", Some(crop.clone()), false)
-            .unwrap();
+        store.set_slot_crop("Hero", Some(crop.clone())).unwrap();
 
         let mut refine_job = sample_job("j-ref", "Hero", "comfyui", vec![]);
         refine_job.stage = "refine".into();
@@ -1689,7 +1701,6 @@ mod tests {
                     ("S_locked".into(), vec!["#1".into()]),
                 ]),
                 picks: BTreeMap::from([("S1".into(), "#2".into())]),
-                by_agent: true,
                 ..Default::default()
             })
             .unwrap_err();
@@ -1704,7 +1715,6 @@ mod tests {
             .apply_review_decision(&ReviewDecisionTxInput {
                 rejects: BTreeMap::from([("S1".into(), vec!["#1".into(), "#3".into()])]),
                 picks: BTreeMap::from([("S1".into(), "#2".into())]),
-                by_agent: true,
                 ..Default::default()
             })
             .unwrap();
@@ -1781,26 +1791,17 @@ mod tests {
         let mut rw = AtelierStore::open(dir.path()).unwrap();
         assert_eq!(rw.studio_rev().unwrap(), rev_before);
 
-        assert_eq!(
-            rw.reject_candidates("S1", &["c1".into()], false).unwrap(),
-            1
-        );
+        assert_eq!(rw.reject_candidates("S1", &["c1".into()]).unwrap(), 1);
         assert!(rw.list_candidates("S1", false).unwrap().is_empty());
         assert_eq!(rw.list_rejected_candidates("S1").unwrap().len(), 1);
 
-        assert_eq!(
-            rw.unreject_candidates("S1", &["c1".into()], false).unwrap(),
-            1
-        );
+        assert_eq!(rw.unreject_candidates("S1", &["c1".into()]).unwrap(), 1);
         assert_eq!(rw.list_candidates("S1", false).unwrap().len(), 1);
 
-        assert_eq!(
-            rw.reject_candidates("S1", &["c1".into()], false).unwrap(),
-            1
-        );
+        assert_eq!(rw.reject_candidates("S1", &["c1".into()]).unwrap(), 1);
         fs::remove_file(&cand_file).unwrap();
         assert!(matches!(
-            rw.unreject_candidates("S1", &["c1".into()], false),
+            rw.unreject_candidates("S1", &["c1".into()]),
             Err(UibeniError::NotFound(_))
         ));
 
@@ -1875,7 +1876,6 @@ mod tests {
                                 w: 0.9,
                                 h: 0.9,
                             }),
-                            false,
                         )
                         .unwrap();
                 }
@@ -1957,7 +1957,7 @@ mod tests {
             store.insert_candidate_standalone(&item).unwrap();
         }
         store
-            .reject_candidates("Hero", &["original".into(), "edit".into()], false)
+            .reject_candidates("Hero", &["original".into(), "edit".into()])
             .unwrap();
         assert!(store
             .list_unreferenced_rejected_candidates()
@@ -1967,9 +1967,7 @@ mod tests {
             .claim_and_delete_unreferenced_rejected_candidates()
             .unwrap()
             .is_empty());
-        store
-            .reject_candidates("Hero", &["cutout".into()], false)
-            .unwrap();
+        store.reject_candidates("Hero", &["cutout".into()]).unwrap();
         assert_eq!(
             store
                 .claim_and_delete_unreferenced_rejected_candidates()
@@ -1987,7 +1985,7 @@ mod tests {
         let parent = sample_candidate("cand-parent", "Hero");
         store.insert_candidate_standalone(&parent).unwrap();
         store
-            .reject_candidates("Hero", &["cand-parent".into()], false)
+            .reject_candidates("Hero", &["cand-parent".into()])
             .unwrap();
 
         let mut refine = sample_job("job-refine", "Hero", "comfyui", vec![]);

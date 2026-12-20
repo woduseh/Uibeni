@@ -455,6 +455,26 @@ pub fn lint_prompt_pair(
         .collect();
 
     for seg in split_top_level_comma_segments(positive) {
+        if let Some((prefix, _, inner, false)) = parse_leading_weight_block(seg) {
+            let trimmed_seg = seg.trim();
+            if !inner.contains("::")
+                && seen_keys.insert((
+                    "UNCLOSED_WEIGHT_BLOCK".to_string(),
+                    trimmed_seg.to_ascii_lowercase(),
+                ))
+            {
+                warnings.push(PromptLintWarning {
+                    slot_id: slot_id.to_string(),
+                    scope: scope.to_string(),
+                    code: "UNCLOSED_WEIGHT_BLOCK".to_string(),
+                    tag: trimmed_seg.to_string(),
+                    message: format!(
+                        "weight block '{prefix}::...' in {scope} is missing closing '::'"
+                    ),
+                    suggestions: vec![format!("{trimmed_seg} ::")],
+                });
+            }
+        }
         for (atom, suppressed) in expand_segment_atomic_tags(seg) {
             let clean = atom.as_str();
             if !suppressed {

@@ -10,27 +10,22 @@ use crate::{
     comfyui::{ComfyUiClient, ComfyWaitAbort, ComfyWsStream},
     config::RuntimeConfig,
     error::{Result, UibeniError},
-    live_stream::{LiveEventServer, LivePreviewEvent},
     novelai::{
         build_novelai_request, encode_image_as_png,
         normalize_nai_reference_canvas_for_model_with_crop, NovelAiClient,
     },
     profile::{
-        apply_novelai_params_override, compile_slot, novelai_is_v5_precise_reference_model,
-        NativeSpec, ResolvedComfyUiSpec, ResolvedComfyValue, NOVELAI_DEFAULT_JITTER_MIN_MS,
+        apply_comfy_params_override, compile_slot_with_override,
+        novelai_is_v5_precise_reference_model, NativeSpec, ResolvedComfyUiSpec, ResolvedComfyValue,
+        NOVELAI_DEFAULT_JITTER_MIN_MS,
     },
-    store::{
-        now_epoch_ms, runtime_dir, AtelierStore, CropRect, JobParamsOverride, JobRecord, JobStatus,
-        DEFAULT_LEASE_TTL_MS,
-    },
-    write_atomic,
+    store::{AtelierStore, CropRect, JobRecord, JobStatus, DEFAULT_LEASE_TTL_MS},
 };
-use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap},
-    env, fs,
+    collections::HashMap,
+    env,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{
@@ -41,52 +36,11 @@ use std::{
     time::{Duration, Instant},
 };
 
-pub const LIVE_PROGRESS_FILENAME: &str = "progress.json";
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[cfg_attr(test, derive(ts_rs::TS))]
-#[cfg_attr(test, ts(export_to = "generated/types.ts"))]
-pub struct LiveProgressInfo {
-    pub job_id: String,
-    pub slot_id: String,
-    pub backend: String,
-    pub node: Option<String>,
-    pub step: u32,
-    pub max_steps: u32,
-    #[cfg_attr(test, ts(type = "number"))]
-    pub updated_at: i64,
-}
-
-pub fn read_live_progress(workspace_dir: &Path) -> Option<LiveProgressInfo> {
-    let path = runtime_dir(workspace_dir).join(LIVE_PROGRESS_FILENAME);
-    let raw = fs::read_to_string(path).ok()?;
-    let info: LiveProgressInfo = serde_json::from_str(&raw).ok()?;
-    if now_epoch_ms().saturating_sub(info.updated_at) > 30_000 {
-        return None;
-    }
-    Some(info)
-}
-
-fn write_live_progress(workspace_dir: &Path, info: &LiveProgressInfo) {
-    let path = runtime_dir(workspace_dir).join(LIVE_PROGRESS_FILENAME);
-    if let Ok(bytes) = serde_json::to_vec(info) {
-        let _ = write_atomic(&path, &bytes);
-    }
-}
-
-fn clear_live_progress(workspace_dir: &Path) {
-    let path = runtime_dir(workspace_dir).join(LIVE_PROGRESS_FILENAME);
-    if path.is_file() {
-        let _ = fs::remove_file(path);
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct WorkerOptions {
     pub lease_ttl_ms: i64,
     pub heartbeat_interval_ms: u64,
     pub min_jitter_floor_ms: u64,
-    pub enable_event_stream: bool,
 }
 
 impl Default for WorkerOptions {
@@ -95,7 +49,6 @@ impl Default for WorkerOptions {
             lease_ttl_ms: DEFAULT_LEASE_TTL_MS,
             heartbeat_interval_ms: 2_000,
             min_jitter_floor_ms: NOVELAI_DEFAULT_JITTER_MIN_MS,
-            enable_event_stream: true,
         }
     }
 }
@@ -344,7 +297,13 @@ impl WorkerSessionCache {
                 UibeniError::NotFound(format!("slot '{}' not found in manifest", job.slot_id))
             })?;
         let profile = self.ws_cache.get_or_load_profile(ws, &job.profile_path)?;
-        let spec = compile_slot(ws, &mut self.ws_cache, &profile, &mut slot)?;
+        let spec = compile_slot_with_override(
+            ws,
+            &mut self.ws_cache,
+            &profile,
+            &mut slot,
+            job.params_override.as_ref(),
+        )?;
         if job.remote_job_id.is_none()
             && job.input_hash.is_some()
             && job.depends_on != slot.depends_on
@@ -400,19 +359,8 @@ pub fn run_worker_until_idle(
     let mut store = AtelierStore::open(workspace_dir)?;
     let worker_id = format!("worker-{}", uuid::Uuid::new_v4().simple());
 
-    let live_server = if options.enable_event_stream {
-        LiveEventServer::start().ok()
-    } else {
-        None
-    };
-
-    let (acquired, fenced) = store.acquire_lease_with_stream(
-        &worker_id,
-        std::process::id(),
-        options.lease_ttl_ms,
-        live_server.as_ref().map(LiveEventServer::port),
-        live_server.as_ref().map(LiveEventServer::token),
-    )?;
+    let (acquired, fenced) =
+        store.acquire_lease(&worker_id, std::process::id(), options.lease_ttl_ms)?;
 
     let mut report = WorkerRunReport {
         acquired,
@@ -432,7 +380,6 @@ pub fn run_worker_until_idle(
 
     let coord = Arc::new((Mutex::new(LaneCoordinator::default()), Condvar::new()));
     let release_lock = Mutex::new(store);
-    let live_ref = live_server.as_ref();
 
     let coord_nai = Arc::clone(&coord);
     let coord_comfy = Arc::clone(&coord);
@@ -448,7 +395,6 @@ pub fn run_worker_until_idle(
                 &coord_nai,
                 &release_lock,
                 wid_ref,
-                live_ref,
             )
         });
         let comfy_handle = scope.spawn(|| {
@@ -459,7 +405,6 @@ pub fn run_worker_until_idle(
                 &coord_comfy,
                 &release_lock,
                 wid_ref,
-                live_ref,
             )
         });
         let nai_out = nai_handle
@@ -471,10 +416,6 @@ pub fn run_worker_until_idle(
         (nai_out, comfy_out)
     });
 
-    if let Some(srv) = live_server.as_ref() {
-        srv.publish_event("clear_progress", &json!({}));
-    }
-    clear_live_progress(workspace_dir);
     for stats in [nai_res?, comfy_res?] {
         report.processed += stats.processed;
         report.completed += stats.completed;
@@ -571,7 +512,6 @@ fn run_novelai_lane_persistent(
     coord: &Arc<(Mutex<LaneCoordinator>, Condvar)>,
     release_lock: &Mutex<AtelierStore>,
     worker_id: &str,
-    live_server: Option<&LiveEventServer>,
 ) -> Result<LaneStats> {
     let _exit_guard = LaneExitGuard {
         is_nai: true,
@@ -596,20 +536,6 @@ fn run_novelai_lane_persistent(
             Ok(Some(job)) => {
                 wake_sibling_lane(true, coord);
                 stats.processed += 1;
-                if let Some(srv) = live_server {
-                    srv.publish_event(
-                        "progress",
-                        &json!(LiveProgressInfo {
-                            job_id: job.id.clone(),
-                            slot_id: job.slot_id.clone(),
-                            backend: "novelai".to_string(),
-                            node: Some("generate".to_string()),
-                            step: 0,
-                            max_steps: 1,
-                            updated_at: now_epoch_ms(),
-                        }),
-                    );
-                }
                 let res = execute_novelai_job(
                     workspace_dir,
                     &mut store,
@@ -621,7 +547,7 @@ fn run_novelai_lane_persistent(
                     &mut cache,
                     shared_client.as_ref(),
                 );
-                record_job_outcome(&mut store, heartbeat, &job, res, &mut stats, live_server)?;
+                record_job_outcome(&mut store, heartbeat, &job, res, &mut stats)?;
                 wake_sibling_lane(true, coord);
             }
             Ok(None) => {
@@ -647,7 +573,6 @@ struct InFlightComfyJob {
     recipe: Value,
 }
 
-#[allow(clippy::too_many_arguments)]
 fn run_comfyui_lane_persistent(
     workspace_dir: &Path,
     runtime: &RuntimeConfig,
@@ -655,7 +580,6 @@ fn run_comfyui_lane_persistent(
     coord: &Arc<(Mutex<LaneCoordinator>, Condvar)>,
     release_lock: &Mutex<AtelierStore>,
     worker_id: &str,
-    live_server: Option<&LiveEventServer>,
 ) -> Result<LaneStats> {
     let _exit_guard = LaneExitGuard {
         is_nai: false,
@@ -690,7 +614,6 @@ fn run_comfyui_lane_persistent(
             &mut ws,
             &mut ws_attempted,
             &mut stats,
-            live_server,
         )?;
 
         if in_flight.is_none() {
@@ -713,26 +636,11 @@ fn run_comfyui_lane_persistent(
                 &mut ws,
                 &mut ws_attempted,
                 &mut stats,
-                live_server,
             );
 
-            let res = await_and_save_comfy_job(
-                workspace_dir,
-                &mut store,
-                &shared_client,
-                heartbeat,
-                &current,
-                &mut ws,
-                live_server,
-            );
-            record_job_outcome(
-                &mut store,
-                heartbeat,
-                &current.job,
-                res,
-                &mut stats,
-                live_server,
-            )?;
+            let res =
+                await_and_save_comfy_job(&mut store, &shared_client, heartbeat, &current, &mut ws);
+            record_job_outcome(&mut store, heartbeat, &current.job, res, &mut stats)?;
             wake_sibling_lane(false, coord);
 
             if heartbeat.is_lease_lost() {
@@ -758,7 +666,6 @@ fn submit_next_comfy_job(
     ws: &mut Option<ComfyWsStream>,
     ws_attempted: &mut bool,
     stats: &mut LaneStats,
-    live_server: Option<&LiveEventServer>,
 ) -> Result<Option<InFlightComfyJob>> {
     loop {
         if heartbeat.is_lease_lost() {
@@ -787,70 +694,9 @@ fn submit_next_comfy_job(
         ) {
             Ok(submitted) => return Ok(Some(submitted)),
             Err(err) => {
-                record_job_outcome(store, heartbeat, &job, Err(err), stats, live_server)?;
+                record_job_outcome(store, heartbeat, &job, Err(err), stats)?;
                 if heartbeat.is_lease_lost() {
                     return Ok(None);
-                }
-            }
-        }
-    }
-}
-
-fn apply_comfy_params_override(workflow: &mut BTreeMap<String, Value>, ov: &JobParamsOverride) {
-    if ov.is_empty() {
-        return;
-    }
-    let effective_cfg = ov.cfg.or(ov.scale);
-    let effective_denoise = ov.denoise.or(ov.strength);
-    for node_val in workflow.values_mut() {
-        let Some(obj) = node_val.as_object_mut() else {
-            continue;
-        };
-        let class_type = obj.get("class_type").and_then(Value::as_str).unwrap_or("");
-        let is_sampler = class_type.contains("Sampler") || class_type.contains("KSampler");
-        let is_latent = class_type.contains("EmptyLatent") || class_type.contains("LatentImage");
-        let Some(inputs) = obj.get_mut("inputs").and_then(Value::as_object_mut) else {
-            continue;
-        };
-        if is_sampler {
-            if let Some(cfg) = effective_cfg {
-                if inputs.get("cfg").is_some_and(|v| !v.is_array()) {
-                    inputs.insert("cfg".to_string(), json!(cfg));
-                }
-            }
-            if let Some(denoise) = effective_denoise {
-                if inputs.get("denoise").is_some_and(|v| !v.is_array()) {
-                    inputs.insert("denoise".to_string(), json!(denoise));
-                }
-            }
-            if let Some(steps) = ov.steps {
-                if inputs.get("steps").is_some_and(|v| !v.is_array()) {
-                    inputs.insert("steps".to_string(), json!(steps));
-                }
-            }
-            if let Some(ref sampler) = ov.sampler {
-                let trimmed = sampler.trim();
-                if !trimmed.is_empty() && inputs.get("sampler_name").is_some_and(|v| !v.is_array())
-                {
-                    inputs.insert("sampler_name".to_string(), json!(trimmed));
-                }
-            }
-            if let Some(ref scheduler) = ov.noise_schedule {
-                let trimmed = scheduler.trim();
-                if !trimmed.is_empty() && inputs.get("scheduler").is_some_and(|v| !v.is_array()) {
-                    inputs.insert("scheduler".to_string(), json!(trimmed));
-                }
-            }
-        }
-        if is_latent {
-            if let Some(w) = ov.width {
-                if inputs.get("width").is_some_and(|v| !v.is_array()) {
-                    inputs.insert("width".to_string(), json!(w));
-                }
-            }
-            if let Some(h) = ov.height {
-                if inputs.get("height").is_some_and(|v| !v.is_array()) {
-                    inputs.insert("height".to_string(), json!(h));
                 }
             }
         }
@@ -950,7 +796,7 @@ fn prepare_and_submit_comfy_job(
         }
     }
 
-    if let Some(ref ov) = job.params_override {
+    if let Some(ref ov) = spec.params_override {
         apply_comfy_params_override(&mut workflow, ov);
     }
 
@@ -993,22 +839,14 @@ fn prepare_and_submit_comfy_job(
 }
 
 fn await_and_save_comfy_job(
-    workspace_dir: &Path,
     store: &mut AtelierStore,
     client: &ComfyUiClient,
     heartbeat: &LeaseHeartbeatGuard,
     in_flight: &InFlightComfyJob,
     ws: &mut Option<ComfyWsStream>,
-    live_server: Option<&LiveEventServer>,
 ) -> Result<()> {
     let job_id = in_flight.job.id.clone();
-    let slot_id = in_flight.job.slot_id.clone();
     let max_images = in_flight.job.batch_size.max(1) as usize;
-    let mut last_reported_step: Option<(u32, u32)> = None;
-    let mut last_disk_write = Instant::now() - Duration::from_secs(2);
-    let mut last_preview_emit = Instant::now() - Duration::from_secs(2);
-    let cur_step = std::cell::Cell::new(0u32);
-    let cur_max = std::cell::Cell::new(0u32);
 
     let images = client.wait_for_prompt_done_with_preview(
         ws,
@@ -1032,50 +870,8 @@ fn await_and_save_comfy_job(
                 ComfyWaitAbort::None
             }
         },
-        |evt| {
-            cur_step.set(evt.value);
-            cur_max.set(evt.max);
-            let key = (evt.value, evt.max);
-            if last_reported_step != Some(key) {
-                last_reported_step = Some(key);
-                let info = LiveProgressInfo {
-                    job_id: job_id.clone(),
-                    slot_id: slot_id.clone(),
-                    backend: "comfyui".to_string(),
-                    node: evt.node,
-                    step: evt.value,
-                    max_steps: evt.max,
-                    updated_at: now_epoch_ms(),
-                };
-                if let Some(srv) = live_server {
-                    srv.publish_event("progress", &json!(info));
-                }
-                if last_disk_write.elapsed() >= Duration::from_millis(500)
-                    || (evt.max > 0 && evt.value >= evt.max)
-                {
-                    last_disk_write = Instant::now();
-                    write_live_progress(workspace_dir, &info);
-                }
-            }
-        },
-        |frame| {
-            if let Some(srv) = live_server {
-                if last_preview_emit.elapsed() >= Duration::from_millis(220) {
-                    last_preview_emit = Instant::now();
-                    let ev = LivePreviewEvent {
-                        job_id: job_id.clone(),
-                        slot_id: slot_id.clone(),
-                        backend: "comfyui".to_string(),
-                        step: cur_step.get(),
-                        max_steps: cur_max.get(),
-                        mime: frame.mime,
-                        data_b64: B64.encode(&frame.bytes),
-                        updated_at: now_epoch_ms(),
-                    };
-                    srv.publish_event("preview", &json!(ev));
-                }
-            }
-        },
+        |_| {},
+        |_| {},
     )?;
 
     if images.is_empty() {
@@ -1104,27 +900,20 @@ fn record_job_outcome(
     job: &JobRecord,
     result: Result<()>,
     stats: &mut LaneStats,
-    live_server: Option<&LiveEventServer>,
 ) -> Result<()> {
     if heartbeat.is_lease_lost() {
         return Ok(());
     }
-    let status_label = match result {
+    match result {
         Ok(()) => {
             stats.completed += 1;
-            "completed"
         }
         Err(UibeniError::Backend { code, .. }) if code == "WORKER_LEASE_LOST" => {
             heartbeat.mark_lease_lost();
-            return Ok(());
         }
-        Err(UibeniError::Backend { code, .. }) if code == "QUEUE_PAUSED" => "queued",
+        Err(UibeniError::Backend { code, .. }) if code == "QUEUE_PAUSED" => {}
         Err(UibeniError::Backend { code, .. }) if code == "ANCHOR_NOT_READY" => {
-            if store.demote_queued_job_to_waiting(&job.id)? {
-                "waiting_anchor"
-            } else {
-                return Ok(());
-            }
+            let _ = store.demote_queued_job_to_waiting(&job.id)?;
         }
         Err(UibeniError::Backend {
             code,
@@ -1133,32 +922,26 @@ fn record_job_outcome(
             ..
         }) => {
             let current_status = store.get_job(&job.id)?.map(|j| j.status);
-            if matches!(current_status, Some(JobStatus::Cancelled)) {
-                "cancelled"
-            } else if matches!(current_status, Some(JobStatus::Uncertain)) {
-                return Ok(());
+            if matches!(
+                current_status,
+                Some(JobStatus::Cancelled | JobStatus::Uncertain)
+            ) {
             } else if uncertain {
                 store.mark_job_uncertain(&job.id, &code, &message, None)?;
                 stats.uncertain += 1;
-                "uncertain"
             } else if matches!(current_status, Some(JobStatus::Cancelling))
                 || code == "COMFYUI_CANCELLED"
                 || code == "NOVELAI_CANCELLED"
             {
                 store.mark_job_cancelled(&job.id)?;
-                "cancelled"
             } else if store.fail_active_job(&job.id, &code, &message, None)? {
                 stats.failed += 1;
-                "failed"
-            } else {
-                return Ok(());
             }
         }
         Err(err) => {
             let current_status = store.get_job(&job.id)?.map(|j| j.status);
             if matches!(current_status, Some(JobStatus::Cancelling)) {
                 store.mark_job_cancelled(&job.id)?;
-                "cancelled"
             } else if store.fail_active_job(
                 &job.id,
                 "JOB_EXECUTION_ERROR",
@@ -1166,32 +949,8 @@ fn record_job_outcome(
                 None,
             )? {
                 stats.failed += 1;
-                "failed"
-            } else {
-                return Ok(());
             }
         }
-    };
-
-    if let Some(srv) = live_server {
-        srv.publish_event(
-            "job",
-            &json!({
-                "job_id": job.id,
-                "slot_id": job.slot_id,
-                "backend": job.backend,
-                "status": status_label,
-                "updated_at": now_epoch_ms(),
-            }),
-        );
-        srv.publish_event(
-            "clear_progress",
-            &json!({
-                "job_id": job.id,
-                "slot_id": job.slot_id,
-                "backend": job.backend,
-            }),
-        );
     }
     Ok(())
 }
@@ -1208,7 +967,7 @@ fn execute_novelai_job(
     cache: &mut WorkerSessionCache,
     client: Option<&NovelAiClient>,
 ) -> Result<()> {
-    let NativeSpec::Novelai(mut spec) = cache.compile_job(workspace_dir, job)? else {
+    let NativeSpec::Novelai(spec) = cache.compile_job(workspace_dir, job)? else {
         return Err(UibeniError::Profile(format!(
             "job '{}' no longer has a NovelAI profile",
             job.id
@@ -1220,9 +979,6 @@ fn execute_novelai_job(
         message: "NovelAI API token is not configured (set NOVELAI_API_TOKEN or run 'uibeni auth set-novelai-token')".to_string(),
         uncertain: false,
     })?;
-    if let Some(ref ov) = job.params_override {
-        apply_novelai_params_override(&mut spec, ov)?;
-    }
     let mut inputs = JobInputs::new(store, job);
     inputs.verify(spec.estimated_anlas, |inputs| {
         spec.input_hash_with(|path| inputs.static_sha256(path))
@@ -1388,6 +1144,7 @@ fn random_range_u64(min: u64, max: u64) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn random_seed_fits_signed_31_bit_range() {

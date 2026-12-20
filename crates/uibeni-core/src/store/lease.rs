@@ -1,6 +1,6 @@
 use super::{
     bump_studio_rev_in_tx, jobs::reconcile_waiting_and_queued_in_tx, now_epoch_ms, AtelierStore,
-    ExportLedgerEntry, UploadCacheRecord, WorkerLeaseInfo, WorkerStreamEndpoint,
+    ExportLedgerEntry, UploadCacheRecord, WorkerLeaseInfo,
 };
 use crate::error::{Result, UibeniError};
 use rusqlite::{params, OptionalExtension, Transaction};
@@ -12,12 +12,11 @@ impl AtelierStore {
         let row = self
             .conn
             .query_row(
-                "SELECT worker_id, pid, started_at, heartbeat_at, expires_at, event_port
+                "SELECT worker_id, pid, started_at, heartbeat_at, expires_at
                  FROM worker_lease WHERE id = 1",
                 [],
                 |row| {
                     let expires_at: i64 = row.get(4)?;
-                    let event_port: Option<i64> = row.get(5)?;
                     Ok(WorkerLeaseInfo {
                         worker_id: row.get(0)?,
                         pid: row.get::<_, i64>(1)? as u32,
@@ -25,47 +24,11 @@ impl AtelierStore {
                         heartbeat_at: row.get(3)?,
                         expires_at,
                         active: expires_at > now,
-                        event_port: event_port
-                            .and_then(|p| u16::try_from(p).ok())
-                            .filter(|&p| p > 0),
                     })
                 },
             )
             .optional()?;
         Ok(row)
-    }
-
-    pub fn read_active_stream_endpoint(&self) -> Result<Option<WorkerStreamEndpoint>> {
-        let now = now_epoch_ms();
-        let row = self
-            .conn
-            .query_row(
-                "SELECT worker_id, expires_at, event_port, event_token
-                 FROM worker_lease WHERE id = 1",
-                [],
-                |row| {
-                    let worker_id: String = row.get(0)?;
-                    let expires_at: i64 = row.get(1)?;
-                    let port: Option<i64> = row.get(2)?;
-                    let token: Option<String> = row.get(3)?;
-                    Ok((worker_id, expires_at, port, token))
-                },
-            )
-            .optional()?;
-        Ok(row.and_then(|(worker_id, expires_at, port, token)| {
-            if expires_at <= now {
-                return None;
-            }
-            let port = port
-                .and_then(|p| u16::try_from(p).ok())
-                .filter(|&p| p > 0)?;
-            let token = token.filter(|t| !t.is_empty())?;
-            Some(WorkerStreamEndpoint {
-                worker_id,
-                port,
-                token,
-            })
-        }))
     }
 
     pub fn has_active_lease(&self) -> Result<bool> {
@@ -77,17 +40,6 @@ impl AtelierStore {
         worker_id: &str,
         pid: u32,
         ttl_ms: i64,
-    ) -> Result<(bool, usize)> {
-        self.acquire_lease_with_stream(worker_id, pid, ttl_ms, None, None)
-    }
-
-    pub fn acquire_lease_with_stream(
-        &mut self,
-        worker_id: &str,
-        pid: u32,
-        ttl_ms: i64,
-        event_port: Option<u16>,
-        event_token: Option<&str>,
     ) -> Result<(bool, usize)> {
         let now = now_epoch_ms();
         let expires_at = now + ttl_ms.max(1_000);
@@ -119,47 +71,20 @@ impl AtelierStore {
         )?;
 
         tx.execute(
-            "INSERT INTO worker_lease (id, worker_id, pid, started_at, heartbeat_at, expires_at, event_port, event_token)
-             VALUES (1, ?1, ?2, ?3, ?3, ?4, ?5, ?6)
+            "INSERT INTO worker_lease (id, worker_id, pid, started_at, heartbeat_at, expires_at)
+             VALUES (1, ?1, ?2, ?3, ?3, ?4)
              ON CONFLICT(id) DO UPDATE SET
                worker_id = excluded.worker_id,
                pid = excluded.pid,
                started_at = excluded.started_at,
                heartbeat_at = excluded.heartbeat_at,
-               expires_at = excluded.expires_at,
-               event_port = excluded.event_port,
-               event_token = excluded.event_token",
-            params![
-                worker_id,
-                pid as i64,
-                now,
-                expires_at,
-                event_port.map(i64::from),
-                event_token,
-            ],
+               expires_at = excluded.expires_at",
+            params![worker_id, pid as i64, now, expires_at],
         )?;
         bump_studio_rev_in_tx(&tx)?;
 
         tx.commit()?;
         Ok((true, fenced))
-    }
-
-    pub fn set_lease_stream_endpoint(
-        &mut self,
-        worker_id: &str,
-        event_port: Option<u16>,
-        event_token: Option<&str>,
-    ) -> Result<bool> {
-        let tx = self.write_tx()?;
-        let updated = tx.execute(
-            "UPDATE worker_lease SET event_port = ?1, event_token = ?2 WHERE id = 1 AND worker_id = ?3",
-            params![event_port.map(i64::from), event_token, worker_id],
-        )?;
-        if updated > 0 {
-            bump_studio_rev_in_tx(&tx)?;
-        }
-        tx.commit()?;
-        Ok(updated > 0)
     }
 
     pub fn refresh_lease(&self, worker_id: &str, ttl_ms: i64) -> Result<bool> {
@@ -303,46 +228,32 @@ impl AtelierStore {
         Ok(map)
     }
 
-    pub(crate) fn export_profile_sha256(&self, target_bot_dir: &str) -> Result<Option<String>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT value FROM schema_meta WHERE key = ?1",
-                [format!("export_profile_sha256:{target_bot_dir}")],
-                |row| row.get(0),
-            )
-            .optional()?)
-    }
-
-    pub(crate) fn apply_export_ledger_changes(
+    pub(crate) fn apply_export_ledger_batch(
         &mut self,
-        target_bot_dir: &str,
         entries: &[ExportLedgerEntry],
-        obsolete_paths: &[String],
-        profile_sha256: Option<&str>,
+        obsolete: &[(String, String)],
     ) -> Result<()> {
-        if entries.is_empty() && obsolete_paths.is_empty() && profile_sha256.is_none() {
+        if entries.is_empty() && obsolete.is_empty() {
             return Ok(());
         }
-        if target_bot_dir.is_empty()
-            || entries
-                .iter()
-                .any(|entry| entry.target_bot_dir != target_bot_dir)
+        if entries.iter().any(|e| e.target_bot_dir.is_empty())
+            || obsolete.iter().any(|(target, _)| target.is_empty())
         {
             return Err(UibeniError::Export(
-                "invalid or inconsistent export target".into(),
+                "invalid or empty export target in ledger batch".into(),
             ));
         }
         let tx = self.write_tx()?;
-        let deleted = Self::delete_ledger_paths_in_tx(&tx, target_bot_dir, obsolete_paths)?;
-        Self::upsert_ledger_entries_in_tx(&tx, entries)?;
-        if let Some(hash) = profile_sha256 {
-            tx.execute(
-                "INSERT INTO schema_meta (key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![format!("export_profile_sha256:{target_bot_dir}"), hash],
+        let mut deleted = 0usize;
+        if !obsolete.is_empty() {
+            let mut stmt = tx.prepare(
+                "DELETE FROM export_ledger WHERE target_bot_dir = ?1 AND output_rel_path = ?2",
             )?;
+            for (target, rel) in obsolete {
+                deleted += stmt.execute(params![target, rel])?;
+            }
         }
+        Self::upsert_ledger_entries_in_tx(&tx, entries)?;
         if deleted > 0 || !entries.is_empty() {
             bump_studio_rev_in_tx(&tx)?;
         }
