@@ -556,7 +556,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
               className="btn-secondary header-lock-all-btn"
               disabled={busy}
               onClick={() => void lockAllStaged()}
-              title="AI 가승인(staged) 슬롯을 한 번에 최종 잠금(locked)합니다"
+              title="가승인(staged) 슬롯을 한 번에 최종 잠금(locked)합니다"
             >
               <Lock size={15} />
               <span className="num">가승인 잠금 ({snapshot.staged_slots})</span>
@@ -880,7 +880,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
                   type="text"
                   value={initName}
                   onChange={(e) => setInitName(e.target.value)}
-                  placeholder="예: seo-riha"
+                  placeholder="예: sample-atelier"
                 />
               </label>
               <label className="field-stack">
@@ -896,7 +896,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
                   type="text"
                   value={initTargetBot}
                   onChange={(e) => setInitTargetBot(e.target.value)}
-                  placeholder="예: ../works/bots/seo-riha"
+                  placeholder="예: ../works/native/sample-work"
                 />
               </label>
               <button type="submit" className="btn-secondary" disabled={busy}>

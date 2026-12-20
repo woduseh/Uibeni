@@ -28,7 +28,7 @@ use uibeni_core::{
 #[command(
     name = "uibeni",
     version,
-    about = "Uibeni chatbot asset atelier CLI & MCP"
+    about = "Uibeni visual asset atelier CLI & MCP (NovelAI / ComfyUI)"
 )]
 struct Cli {
     #[command(subcommand)]
