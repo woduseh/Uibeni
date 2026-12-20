@@ -676,7 +676,7 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "uibeni_export",
-            "description": "선별된 슬롯(기본 locked+staged; 내부 전용 role: reference 제외)을 크롭·리사이즈·메타데이터 제거 후 로컬 타겟(단일 target 또는 멀티 targets: .charx/.risum/릴리스 폴더)에 WebP·PNG·JPEG로 원자적 증분 배포하고 uibeni.lock.yaml을 갱신합니다.",
+            "description": "선별된 슬롯(기본 locked+staged; 내부 전용 role: reference 제외)을 크롭·리사이즈·메타데이터 제거 후 로컬 타겟(단일 target 또는 멀티 targets: RisuAI .charx/.risum, Uimori 네이티브 작품·페르소나·모듈·테마, 릴리스 폴더)에 WebP·PNG·JPEG로 원자적 증분 배포하고 abs_path·has_alpha가 포함된 items와 uibeni.lock.yaml을 반환합니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1007,7 +1007,7 @@ mod tests {
         .unwrap();
         assert_eq!(unlock_payload["unlocked_count"], json!(3));
 
-        // Verify v0.6 autonomy MCP actions: init, doctor, env(uimori), inspect(+inline), decide(clear crop + unstage), unstage, gc, batch status filter/limit.
+        // Verify autonomy MCP actions: init, doctor, inspect(+inline), decide(clear crop + unstage), unstage, gc, batch status filter/limit.
         let init_dir = tempdir().unwrap();
         let init_ws = init_dir.path().join("fresh_ws");
         let v06_reqs = [

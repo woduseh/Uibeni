@@ -78,7 +78,7 @@ export function ExportModal({
     <dialog
       ref={dialogRef}
       className="modal-backdrop"
-      aria-label="봇 에셋 WebP 배포"
+      aria-label="에셋 증분 배포"
       onCancel={(event) => {
         event.preventDefault();
         onClose();
@@ -92,7 +92,7 @@ export function ExportModal({
       <div className="export-modal">
         <header className="export-header">
           <div>
-            <h2>에셋 WebP 증분 배포</h2>
+            <h2>에셋 증분 배포</h2>
             <p className="export-sub">
               {workspaceName} · 대상 {targetBotDir ?? '미설정'}
             </p>
@@ -105,7 +105,7 @@ export function ExportModal({
         <div className="export-body">
           <div className="export-summary-line num">
             <span>최종 잠금 {lockedSlots}개</span>
-            <span>AI 가승인 {stagedSlots}개</span>
+            <span>가승인 {stagedSlots}개</span>
           </div>
 
           <div className="export-options" onChange={onClearReport}>
@@ -160,7 +160,7 @@ export function ExportModal({
               onClick={() => void onRunExport(includeStaged, false, force, pruneOrphans)}
             >
               <Download size={15} />
-              {busy ? '배포 처리 중...' : '봇 폴더로 WebP 배포'}
+              {busy ? '배포 처리 중...' : '타겟 폴더로 배포'}
             </button>
           </div>
 

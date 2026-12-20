@@ -2,11 +2,11 @@
 
 [English](README.md) · **한국어**
 
-NovelAI(V4.5/V5+)와 ComfyUI(Anima·Illustrious/ILXL 등)에 네이티브 직결해 RisuAI(`.charx`·`.risum`·`.risup`·아카라이브 쇼케이스 키트)와 Uimori 네이티브 작품용 캐릭터·감정·상황 에셋을 생성·검수·배포하는 Windows 네이티브 Rust + Tauri v2 화실이자 초경량 5-Tool CLI·MCP 도구입니다.
+NovelAI(V4.5/V5+)와 ComfyUI(Anima·Illustrious/ILXL 등)에 네이티브 직결해 RisuAI(`.charx`·`.risum`·`.risup`·쇼케이스 키트)와 Uimori v0.67+ 네이티브 콘텐츠(`native-work-v1`·`native-persona-v1`·`native-module-v1`·`theme-asset`)용 캐릭터·배경·CG·아이콘·배너 에셋을 생성·검수·배포하는 Windows 네이티브 Rust + Tauri v2 화실이자 초경량 5-Tool CLI·MCP 도구입니다.
 
-- **평문 슬롯 공방 & 멀티 타겟 배포**: `uibeni.yaml`과 백엔드 네이티브 프로필(`profiles/`)·워크플로(`workflows/`)를 평문으로 관리하고, 실행 큐·후보 원본은 `.uibeni/`에 격리합니다. 단일 `target:`은 물론 이름 붙은 `targets:` 맵으로 언팩된 `.charx` 봇 폴더·`.risum` 모듈 폴더·쇼케이스 폴더에 WebP·PNG·JPEG(한국어·공백 파일명 포함)로 동시 증분 배포하며, 내부 일관성 고정용 `role: reference`(`export: false`) 앵커 슬롯을 지원합니다.
+- **평문 슬롯 공방 & 멀티 타겟 배포**: `uibeni.yaml`과 백엔드 네이티브 프로필(`profiles/`)·워크플로(`workflows/`)를 평문으로 관리하고, 실행 큐·후보 원본은 `.uibeni/`에 격리합니다. 단일 `target:`은 물론 이름 붙은 `targets:` 맵으로 언팩된 `.charx` 봇 폴더·`.risum` 모듈 폴더·Uimori 네이티브 작품/페르소나/모듈 폴더·쇼케이스 폴더에 WebP·PNG·JPEG(한국어·공백 파일명 포함)로 동시 증분 배포하며, 내부 일관성 고정용 `role: reference`(`export: false`) 앵커 슬롯을 지원합니다.
 - **다중 규칙 슬롯 플래너(DAG) & 인라인 파라미터**: 복장×감정 매트릭스, 다중 1D 축(배경·단독 CG·스탠딩), 단건 슬롯과 `@winner(<slot_id>)` 의존성을 정적 검증하고, 규칙·예외·슬롯 단위의 인라인 `params:` 오버라이드와 프롬프트·바인딩 드라이런(`uibeni plan --explain`)을 제공합니다.
-- **창작 에이전트 자율성 & 열린 패스스루**: NovelAI `extra_params` 열린 패스스루(`null` 지정 시 기본 키 제거, V5+ 전방 호환), 파일 수정 없는 일회성 `vars_override`·`bindings_override` 실험, 기본 1턴 인라인 이미지 비교 시트(`contact_sheet`·`inspect`), 비율 왜곡 없는 외부 보정 편입(`prepare_edit` → `ingest`, 기본 `canvas_fit: cover`)까지 에이전트가 셸 우회나 인위적 장수 제약 없이 주도합니다. 기본 `nai-v5` 스타터는 0 Anlas이며 `max_anlas`·`max_images`는 지정 시에만 상한 가드로 작동합니다.
+- **창작 에이전트 자율성 & 열린 패스스루**: 고정 절차 없이 필요한 도구부터 바로 호출할 수 있으며, NovelAI `extra_params` 열린 패스스루(`null` 지정 시 기본 키 제거, V5+ 전방 호환), 파일 수정 없는 일회성 `vars_override`·`bindings_override` 실험, 기본 1턴 인라인 이미지 비교 시트(`contact_sheet`·`inspect`), `lock`/`unlock`/`unstage`/`decide`/`gc`, 비율 왜곡 없는 외부 보정 편입(`prepare_edit` → `ingest`, 기본 `canvas_fit: cover`)까지 에이전트가 제약 없이 주도합니다. 기본 `nai-v5` 스타터는 0 Anlas이며 `max_anlas`·`max_images`는 지정 시에만 선택 가드로 작동합니다.
 - **단일 SQLite WAL 동기화 스튜디오**: 별도 로컬 HTTP/SSE 포트나 이중 진행률 파일 없이 SQLite WAL `notify` 감시와 `StudioSnapshot` 단일 경로로 CLI·MCP·Tauri 스튜디오가 실시간 동기화되며, 2D 매트릭스와 다중 1D 축 섹션 그룹 보드·`REF`/와이프/어니언 비교 라이트박스·프레이밍 크롭을 지원합니다.
 
 ## 주요 구성
@@ -15,16 +15,25 @@ NovelAI(V4.5/V5+)와 ComfyUI(Anima·Illustrious/ILXL 등)에 네이티브 직결
 - **`crates/uibeni-cli` (`uibeni.exe`)**: 터미널 CLI(`init`, `plan`, `status`, `doctor`, `export`, `call`, `ingest`, `lock`/`unlock`, `gc`, `auth`), 5-Tool stdio MCP 서버(`uibeni mcp`), 분리 큐 워커(`uibeni worker`).
 - **`src-tauri` (`uibeni-studio.exe`) + `web/`**: Tauri v2 + React 19 + TypeScript 검수·선별 스튜디오.
 
+## RisuAI · Uimori 연동 (v0.67+)
+
+우이베니는 하위 앱의 JSON·YAML·로어북 스키마를 추측 생성하지 않고, 지정된 타겟 경로에 크롭·리사이즈·메타데이터 제거된 이미지와 `uibeni.lock.yaml`만 원자적으로 기록합니다.
+
+- **Uimori 네이티브 콘텐츠 & 테마 (`.uimori` v2–v8)**: `uibeni_export`가 반환하는 `items[]`(`abs_path`·`output_rel_path`·`asset_stem`·`has_alpha`·`mime`)는 Uimori MCP `resource_save(action="asset_upload" | "asset_upload_batch", filePath=...)`로 로컬 경로에서 곧바로 단일 리비전 일괄 업로드할 수 있으며, 네이티브 작품(`native-work-v1`)의 `portraitImageId`·`openings[].card.coverImageId`·`visuals.assets`·`projection.illustration`(`outfits[].referenceImageId`·`referenceCrop`)·`storyUi.assetAliases`, 독립 페르소나(`native-persona-v1`)·모듈(`native-module-v1`), 테마 에셋(`theme-asset`)에 바로 연결됩니다.
+- **RisuAI (`.charx` · `.risum` · `.risup` 쇼케이스)**: `targets:` 맵으로 `.charx` 본체(`assets/other/image/`), `.risum` 분리형 에셋 모듈(`assets/`), 홍보 쇼케이스 폴더에 한 공방에서 동시 배포하고, 아카이브 패킹·로어북/CBS 연결은 `uifumi`가 맡습니다.
+- **외부 생성·보정 하이브리드**: `uibeni_review(action="prepare_edit")`로 기준 앵커와 대상 후보를 내보낸 뒤 외부 이미지 모델·매팅 결과를 `ingest`(`canvas_fit: cover | contain | none | stretch`)로 편입하면 계보 추적과 증분 배포를 그대로 이어갈 수 있습니다.
+
 ## CLI 사용법
 
 ```powershell
 # 새 평문 에셋 공방 폴더 초기화 (프리셋: 기본 0-Anlas nai-v5 | comfyui)
-.\target\release\uibeni.exe init .\my-atelier --name "히나노 화실" --target "..\works\bots\fujimiya-hinano"
+.\target\release\uibeni.exe init .\my-atelier --name "샘플 화실" --target "..\works\native\sample-work"
 
 # 매니페스트 정적 검증, 슬롯·앵커 DAG·예상 비용 및 컴파일 프롬프트·린트 드라이런
 .\target\release\uibeni.exe plan .\my-atelier
 .\target\release\uibeni.exe plan .\my-atelier --explain --slot Char_Home_Default
 .\target\release\uibeni.exe status .\my-atelier
+.\target\release\uibeni.exe doctor .\my-atelier --json
 
 # NovelAI Persistent 토큰을 Windows 자격 증명 관리자(WinCred)에 안전 저장/조회
 "pst-..." | .\target\release\uibeni.exe auth set-novelai-token --stdin
@@ -35,12 +44,15 @@ NovelAI(V4.5/V5+)와 ComfyUI(Anima·Illustrious/ILXL 등)에 네이티브 직결
 .\target\release\uibeni.exe lock .\my-atelier --all-staged
 .\target\release\uibeni.exe unlock .\my-atelier Char_Home_Default
 
-# 외부/나노바나나 보정 이미지를 정식 후보로 편입 (기본 cover 중앙 크롭·리사이즈 | contain | none | stretch)
+# 외부 보정 이미지를 정식 후보로 편입 (기본 cover 중앙 크롭·리사이즈 | contain | none | stretch)
 .\target\release\uibeni.exe ingest .\my-atelier Char_Home_Default .\edited.png --canvas-fit cover --stage
 
 # 단일 타겟 또는 멀티 타겟 중 특정 타겟(--target-name) 증분 배포
 .\target\release\uibeni.exe export .\my-atelier --include-staged
 .\target\release\uibeni.exe export .\my-atelier --target-name showcase --include-staged
+
+# 폐기본·고아 썸네일·임시 비교 시트 정리 (미리보기는 --dry-run)
+.\target\release\uibeni.exe gc .\my-atelier --dry-run
 
 # MCP 도구를 CLI/스크립트에서 직접 호출 (--args - 로 stdin JSON 전달 가능)
 '{"action":"status"}' | .\target\release\uibeni.exe call uibeni_env --args -
@@ -56,13 +68,13 @@ NovelAI(V4.5/V5+)와 ComfyUI(Anima·Illustrious/ILXL 등)에 네이티브 직결
 
 ## MCP 서버 등록 (Antigravity / Claude Code / Codex)
 
-평문 레시피 읽기·쓰기는 에이전트의 기본 파일 도구에 맡기고, stdio MCP로는 5개 도메인 도구(`uibeni_env`, `uibeni_plan`, `uibeni_batch`, `uibeni_review`, `uibeni_export`)만 제공합니다.
+평문 레시피 읽기·쓰기는 에이전트의 기본 파일 도구에 맡기고, stdio MCP로는 5개 도메인 도구(`uibeni_env`, `uibeni_plan`, `uibeni_batch`, `uibeni_review`, `uibeni_export`)만 제공합니다. `npm.cmd run install:local`로 `%LOCALAPPDATA%\Uisuite\bin\`에 설치해 두면 빌드 중 바이너리 잠금 없이 안정적으로 연결할 수 있습니다.
 
 ```json
 {
   "mcpServers": {
     "uibeni": {
-      "command": "C:\\path\\to\\uibeni.exe",
+      "command": "C:\\Users\\<user>\\AppData\\Local\\Uisuite\\bin\\uibeni.exe",
       "args": ["mcp"]
     }
   }
@@ -80,6 +92,9 @@ npm.cmd install
 # 2. 전체 정적 검사·테스트·웹 빌드 일괄 검증 (네이티브 릴리스 빌드 포함 시 verify:release)
 npm.cmd run verify
 npm.cmd run verify:release
+
+# 3. 검증 후 로컬 MCP·스튜디오 바이너리(%LOCALAPPDATA%\Uisuite\bin\) 설치·교체
+npm.cmd run install:local
 ```
 
-PATH에 `uifumi`가 있으면 `cargo build -p uibeni-cli` 후 `npm.cmd run test:suite`로 멀티 타겟(`.charx` 봇 폴더·쇼케이스 폴더)·내부 전용 `role: reference`·한국어/PNG/JPEG/WebP 배포 및 CHARX 왕복과 네이티브 작품(`work.yaml`) 배포·`doctor` 검증을 실행할 수 있습니다.
+PATH에 `uifumi`가 있으면 `cargo build -p uibeni-cli` 후 `npm.cmd run test:suite`로 멀티 타겟(`.charx` 봇 폴더·쇼케이스 폴더)·내부 전용 `role: reference`·한국어/PNG/JPEG/WebP 배포 및 CHARX 왕복과 Uimori 네이티브 작품(`work.yaml`) 배포·`doctor` 검증을 실행할 수 있습니다.

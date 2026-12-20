@@ -30,7 +30,7 @@ try {
     [
       'version: 1',
       'name: AtelierMultiTarget',
-      'default_profile: profiles/nai-v5.yaml',
+      'default_profile: profiles/nai_v5.yaml',
       'target:',
       '  dir: "../bot"',
       '  format:',
@@ -49,11 +49,11 @@ try {
       '    role: inline',
       '    vars:',
       '      ref_image: "@winner(Ref_Char_Sheet)"',
-      '    output_path: "assets/other/image/히나노 미소.webp"',
+      '    output_path: "assets/other/image/샘플 미소.webp"',
       '  - id: Showcase_Poster',
       '    role: inline',
       '    target: showcase',
-      '    output_path: "posters/히나노 메인 포스터.jpg"',
+      '    output_path: "posters/샘플 메인 포스터.jpg"',
       '  - id: Showcase_Badge',
       '    role: icon',
       '    target: showcase',
@@ -74,7 +74,7 @@ try {
     run('export', atelier, '--target-name', 'showcase', '--include-staged'),
   );
   assert.equal(showcaseOnly.exported_count, 2);
-  assert.equal(existsSync(join(showcase, 'posters/히나노 메인 포스터.jpg')), true);
+  assert.equal(existsSync(join(showcase, 'posters/샘플 메인 포스터.jpg')), true);
   assert.equal(existsSync(join(showcase, 'badges/icon.png')), true);
   const badgeBytes = readFileSync(join(showcase, 'badges/icon.png'));
   assert.deepEqual([...badgeBytes.subarray(0, 4)], [0x89, 0x50, 0x4e, 0x47]);
@@ -85,7 +85,7 @@ try {
   assert.equal(existsSync(join(bot, 'illustration-profiles.json')), false);
   assert.equal(existsSync(join(bot, 'assets/other/image/Ref_Char_Sheet.webp')), false);
 
-  const botRel = 'assets/other/image/히나노 미소.webp';
+  const botRel = 'assets/other/image/샘플 미소.webp';
   assert.equal(existsSync(join(bot, botRel)), true);
   assert.equal(JSON.parse(run('doctor', atelier, '--json')).verified_outputs, 3);
 
@@ -103,7 +103,7 @@ try {
     [
       'version: 1',
       'name: AtelierNative',
-      'default_profile: profiles/nai-v5.yaml',
+      'default_profile: profiles/nai_v5.yaml',
       'target:',
       '  dir: "../native-work"',
       'slots:',
