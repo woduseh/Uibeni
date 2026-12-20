@@ -44,7 +44,7 @@ enum Command {
         /// 공방 이름
         #[arg(long, default_value = "uibeni-atelier")]
         name: String,
-        /// 배포 대상 uifumi 봇 폴더 경로
+        /// 배포 대상 폴더 경로
         #[arg(long)]
         target: Option<String>,
         /// 시작 프리셋 (기본 nai-v5 [0 Anlas] | comfyui)
@@ -156,7 +156,7 @@ enum Command {
         #[command(subcommand)]
         action: AuthCommand,
     },
-    /// 사용자 최종 잠금(locked)을 확정합니다(단건 또는 --all-staged 일괄 잠금).
+    /// 최종 잠금(locked)을 확정합니다(단건 또는 --all-staged 일괄 잠금).
     Lock {
         /// 에셋 공방 폴더 경로
         dir: PathBuf,
@@ -181,7 +181,7 @@ enum Command {
         /// 잠금 해제할 슬롯 ID
         slot_id: Option<String>,
     },
-    /// 외부 편집 이미지를 공방 후보로 편입합니다(비율 맞춤·선택적 부분 합성 지원).
+    /// 외부 편집 이미지를 공방 후보로 편입합니다(캔버스 비율 맞춤 지원).
     Ingest {
         /// 에셋 공방 폴더 경로
         dir: PathBuf,
@@ -192,7 +192,7 @@ enum Command {
         /// 원본 부모 후보 ID 또는 #배지 (계보 추적용)
         #[arg(long)]
         parent: Option<String>,
-        /// 캔버스·부분 합성 기준 앵커 슬롯 ID 오버라이드
+        /// 캔버스 크기 기준 앵커 슬롯 ID 오버라이드
         #[arg(long)]
         ref_slot: Option<String>,
         /// 편집 의도 메모 (메타데이터 기록용)

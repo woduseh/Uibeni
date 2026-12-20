@@ -17,11 +17,10 @@ use uibeni_core::{
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
 const SERVER_INSTRUCTIONS: &str = "\
-Uibeni는 평문 에셋 공방(uibeni.yaml, profiles/, workflows/, refs/)으로 RisuAI(.charx/.risum/쇼케이스)·Uimori 네이티브 에셋을 생성·검수·배포하는 창작 에이전트 중심 MCP 도구입니다.
+Uibeni는 평문 에셋 공방(uibeni.yaml, profiles/, workflows/, refs/)으로 RisuAI(.charx/.risum/쇼케이스)·Uimori 작품 에셋을 생성·검수·배포하는 MCP 도구입니다.
 
-- 평문 레시피 & 멀티 타겟: uibeni.yaml·profiles/*.yaml·workflows/*.json을 직접 설계하거나 uibeni_plan(init/doctor/plan/explain)으로 점검합니다. 단일 target은 물론 targets 맵으로 .charx·.risum·릴리스 폴더 동시 배포와 내부 전용 role: reference 앵커를 지원합니다.
-- 열린 자율 실행: 생성·선별·lock/unlock/unstage·크롭·단건/시트 확인·gc·외부 보정(prepare_edit/ingest)·배포를 제약 없이 주도합니다. 기본 nai-v5는 0 Anlas이며 max_anlas·max_images는 지정 시에만 강제됩니다.
-- 권장 흐름: uibeni_env → uibeni_plan → uibeni_batch → uibeni_review → uibeni_export.";
+- 평문 레시피 & 멀티 타겟: uibeni.yaml·profiles/*.yaml·workflows/*.json을 직접 편집하거나 uibeni_plan(init/doctor/plan/explain)으로 점검합니다. 단일 target과 멀티 targets 맵, 내부 전용 role: reference 앵커를 지원합니다.
+- 열린 실험 & 자율 실행: 필요한 도구부터 바로 호출할 수 있습니다. 파일 수정 없이 vars_override·bindings_override·params_override(extra_params 포함)로 즉시 실험하고, uibeni_review(contact_sheet/inspect 기본 인라인 이미지, lock/unlock/unstage/crop/prepare_edit/ingest/gc)와 uibeni_export를 자유롭게 조합합니다. max_anlas·max_images는 지정 시에만 적용되는 선택 가드입니다.";
 
 pub fn run_stdio_server() -> io::Result<()> {
     let stdin = io::stdin();
@@ -532,7 +531,7 @@ pub fn tool_definitions() -> Value {
                     "all_staged": { "type": "boolean", "description": "lock·unstage 전용: true 시 현재 가승인(staged)된 모든 슬롯에 일괄 적용" },
                     "all_locked": { "type": "boolean", "description": "unlock 전용: true 시 현재 잠긴(locked) 모든 슬롯을 일괄 가승인(staged)으로 해제" },
                     "dry_run": { "type": "boolean", "description": "gc 전용: true 시 삭제 없이 정리 대상과 절감 용량만 미리 확인" },
-                    "compact": {"type":"boolean", "description":"summary에서 후보 배열·경로를 생략하고 선정, 개수, 최근 후보 ID, 오류, 배포 및 앵커 상태만 반환. 대형 공방은 true와 limit:50 권장"},
+                    "compact": {"type":"boolean", "description":"summary에서 후보 배열·경로를 생략하고 선정, 개수, 최근 후보 ID, 오류, 배포 및 앵커 상태만 반환 (대형 공방에서 컨텍스트 절감용)"},
                     "changed_only": {"type":"boolean","description":"summary에서 마지막 배포 이후 입력이 바뀐 슬롯, 미배포 선정본 및 실제 앵커 변경만 조회"},
                     "affected_by": {"type":"string","description":"summary에서 지정한 앵커 슬롯에 직간접으로 의존하는 슬롯만 조회"},
                     "offset":{"type":"integer","minimum":0,"description":"summary의 필터 적용 후 시작 위치 (기본 0)"},
@@ -594,7 +593,7 @@ pub fn tool_definitions() -> Value {
                     },
                     "ref_slot_id": {
                         "type": "string",
-                        "description": "ingest 전용: 캔버스 크기·부분 합성 기준 앵커 슬롯 ID 오버라이드"
+                        "description": "ingest 전용: 캔버스 크기 기준 앵커 슬롯 ID 오버라이드"
                     },
                     "instruction": {
                         "type": "string",

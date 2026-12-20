@@ -30,7 +30,7 @@ NovelAI(V4.5/V5+)와 ComfyUI(Anima·Illustrious/ILXL 등)에 네이티브 직결
 "pst-..." | .\target\release\uibeni.exe auth set-novelai-token --stdin
 .\target\release\uibeni.exe auth status
 
-# 사용자 최종 잠금(단건 배지/크롭 또는 가승인 일괄 잠금) 및 해제
+# 최종 잠금(단건 배지/크롭 또는 가승인 일괄 잠금) 및 해제
 .\target\release\uibeni.exe lock .\my-atelier Char_Home_Default "#1" --crop 0.0,0.02,1.0,0.687
 .\target\release\uibeni.exe lock .\my-atelier --all-staged
 .\target\release\uibeni.exe unlock .\my-atelier Char_Home_Default
