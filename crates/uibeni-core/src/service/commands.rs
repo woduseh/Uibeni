@@ -26,10 +26,6 @@ pub struct EnvRequest {
     #[serde(default)]
     pub comfyui_url: Option<String>,
     #[serde(default)]
-    pub uimori_url: Option<String>,
-    #[serde(default)]
-    pub uimori_token_env: Option<String>,
-    #[serde(default)]
     pub node_classes: Option<Vec<String>>,
 }
 
@@ -39,6 +35,8 @@ pub struct ExportRequest {
     pub workspace_dir: String,
     #[serde(default)]
     pub target_dir: Option<String>,
+    #[serde(default)]
+    pub target: Option<String>,
     #[serde(default = "default_true")]
     pub include_staged: bool,
     #[serde(default)]
@@ -55,14 +53,6 @@ pub struct ExportRequest {
     pub prune_orphans: bool,
     #[serde(default = "default_true")]
     pub write_lockfile: bool,
-    #[serde(default)]
-    pub stage_uimori_uploads: bool,
-    #[serde(default)]
-    pub uimori_url: Option<String>,
-    #[serde(default)]
-    pub uimori_token_env: Option<String>,
-    #[serde(default)]
-    pub include_base64: bool,
 }
 
 impl Default for ExportRequest {
@@ -70,6 +60,7 @@ impl Default for ExportRequest {
         Self {
             workspace_dir: String::new(),
             target_dir: None,
+            target: None,
             include_staged: true,
             dry_run: false,
             slot_id: None,
@@ -78,10 +69,6 @@ impl Default for ExportRequest {
             overwrite_external: false,
             prune_orphans: false,
             write_lockfile: true,
-            stage_uimori_uploads: false,
-            uimori_url: None,
-            uimori_token_env: None,
-            include_base64: false,
         }
     }
 }
@@ -137,8 +124,6 @@ service_commands! { EnvCommand, EnvAction, EnvRequest, Status;
     Status {
         target: Option<String>,
         comfyui_url: Option<String>,
-        uimori_url: Option<String>,
-        uimori_token_env: Option<String>,
     },
     InspectComfyui {
         comfyui_url: Option<String>,
@@ -189,7 +174,6 @@ pub enum PlanCommand {
         #[serde(default = "default_true")]
         lint_tags: bool,
     },
-    ListPresets {},
     InspectMeta {
         image_path: String,
     },
@@ -507,7 +491,6 @@ pub fn dispatch_plan_command(
             let report = crate::doctor::inspect_workspace(Path::new(&workspace_dir))?;
             Ok(serde_json::to_value(report)?)
         }
-        PlanCommand::ListPresets {} => Ok(crate::presets::preset_catalog_json()),
         PlanCommand::InspectMeta { image_path } => {
             let trimmed = image_path.trim();
             if trimmed.is_empty() {

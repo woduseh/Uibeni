@@ -31,6 +31,7 @@ export function makeSlot(id: string, overrides: Partial<StudioSlotView> = {}): S
     id,
     role: 'inline',
     profile: 'profiles/nai_v5.yaml',
+    export: true,
     output_rel_path: `assets/other/image/${id}.webp`,
     axis_values: {},
     depends_on: [],

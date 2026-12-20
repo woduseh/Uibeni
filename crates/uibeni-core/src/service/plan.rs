@@ -174,19 +174,6 @@ pub fn handle_plan_cached(
         }
     };
 
-    let all_planned_stems: BTreeSet<String> = plan
-        .slots
-        .iter()
-        .filter(|s| s.role != SlotRole::Reference)
-        .filter_map(|s| {
-            Path::new(&s.output_rel_path)
-                .file_stem()
-                .and_then(|stem| stem.to_str())
-                .map(ToString::to_string)
-                .or_else(|| Some(s.id.clone()))
-        })
-        .collect();
-
     let selected = selected_slot_indices(
         &plan.slots,
         req.slot_ids.as_deref(),
@@ -203,50 +190,6 @@ pub fn handle_plan_cached(
     let mut invalid_profiles: BTreeSet<String> = BTreeSet::new();
     let mut bound_comfy_checks: BoundComfyCheckMap = BTreeMap::new();
     let mut needed_classes: BTreeSet<String> = BTreeSet::new();
-
-    if req.preflight {
-        for ch in &manifest.characters {
-            if let Some(ref raw_ref) = ch.reference_image_id {
-                let ref_id = raw_ref.trim();
-                if !ref_id.is_empty()
-                    && !ref_id.starts_with("image-")
-                    && !all_planned_stems.contains(ref_id)
-                {
-                    preflight_issues.push(PreflightIssue {
-                        severity: "warning".to_string(),
-                        code: "CHARACTER_REF_IMAGE_UNMATCHED".to_string(),
-                        target: format!("characters.{}.reference_image_id", ch.id),
-                        message: format!(
-                            "character '{}' reference_image_id '{}' does not match any planned export asset stem",
-                            ch.id, ref_id
-                        ),
-                    });
-                }
-            }
-            for outfit in &ch.outfits {
-                if let Some(ref raw_ref) = outfit.reference_image_id {
-                    let ref_id = raw_ref.trim();
-                    if !ref_id.is_empty()
-                        && !ref_id.starts_with("image-")
-                        && !all_planned_stems.contains(ref_id)
-                    {
-                        preflight_issues.push(PreflightIssue {
-                            severity: "warning".to_string(),
-                            code: "CHARACTER_REF_IMAGE_UNMATCHED".to_string(),
-                            target: format!(
-                                "characters.{}.outfits.{}.reference_image_id",
-                                ch.id, outfit.id
-                            ),
-                            message: format!(
-                                "character '{}' outfit '{}' reference_image_id '{}' does not match any planned export asset stem",
-                                ch.id, outfit.id, ref_id
-                            ),
-                        });
-                    }
-                }
-            }
-        }
-    }
 
     for &idx in &selected {
         let slot = &mut plan.slots[idx];

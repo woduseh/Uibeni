@@ -1,4 +1,4 @@
-use super::changes::{load_ledger, ChangeIndex, PublishState};
+use super::changes::{load_ledgers, ChangeIndex, PublishState};
 use crate::{
     cache::AtelierCache,
     error::Result,
@@ -202,7 +202,13 @@ pub struct StudioCandidateView {
 pub struct StudioSlotView {
     pub id: String,
     pub role: SlotRole,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
     pub profile: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target: Option<String>,
+    #[serde(default = "default_true_export")]
+    pub export: bool,
     pub output_rel_path: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub axis_values: BTreeMap<String, String>,
@@ -224,6 +230,10 @@ pub struct StudioSlotView {
     pub ref_label: Option<String>,
     pub rejected_count: usize,
     pub candidates: Vec<StudioCandidateView>,
+}
+
+fn default_true_export() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -398,9 +408,9 @@ pub fn handle_studio_snapshot_cached(
     // A broken profile must not prevent review of existing images.
     let graph_ready =
         crate::profile::resolve_profile_graph(workspace_dir, &manifest, &mut plan, entry).is_ok();
-    let ledger = load_ledger(
+    let ledgers = load_ledgers(
         workspace_dir,
-        manifest.target.as_ref(),
+        &manifest,
         entry.get_or_open_ro_store(workspace_dir)?,
     )?;
 
@@ -446,8 +456,9 @@ pub fn handle_studio_snapshot_cached(
     };
 
     let changes = ChangeIndex::new(
-        manifest.target.as_ref(),
-        &ledger,
+        workspace_dir,
+        &manifest,
+        &ledgers,
         &selections,
         &all_candidates,
     );
@@ -591,7 +602,10 @@ pub fn handle_studio_snapshot_cached(
         slots.push(StudioSlotView {
             id: slot.id.clone(),
             role: slot.role,
+            group: slot.group.clone(),
             profile: profile_path_opt,
+            target: slot.target.clone(),
+            export: slot.export,
             output_rel_path: slot.output_rel_path.clone(),
             axis_values: slot.axis_values.clone(),
             depends_on: slot.depends_on.clone(),
@@ -600,7 +614,7 @@ pub fn handle_studio_snapshot_cached(
             estimated_anlas,
             selection,
             crop,
-            publish_state: Some(changes.publish_state(slot)?),
+            publish_state: changes.publish_state(slot)?,
             anchor_changed: changes.anchor_changed(&slot.id),
             has_uncertain_job,
             has_unreviewed_refine,
@@ -624,11 +638,12 @@ pub fn handle_studio_snapshot_cached(
         live_progress_by_slot.insert(lp.slot_id.clone(), lp.clone());
     }
 
+    let target_bot_dir = manifest.display_target_summary();
     let snapshot = StudioSnapshot {
         workspace_dir: ws_display,
         workspace_name: manifest.name,
         default_profile: manifest.default_profile,
-        target_bot_dir: manifest.target.map(|t| t.uifumi_bot_dir),
+        target_bot_dir,
         studio_rev,
         axes,
         total_slots: slots.len(),

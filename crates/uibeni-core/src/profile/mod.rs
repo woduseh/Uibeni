@@ -441,7 +441,6 @@ pub fn resolve_slot_profile_path(
 }
 
 pub fn resolve_slot_refine_profile_path(
-    manifest: &StudioManifest,
     slot: &ResolvedSlot,
     primary_profile: Option<&RenderProfile>,
     override_profile: Option<&str>,
@@ -449,12 +448,10 @@ pub fn resolve_slot_refine_profile_path(
     let raw = override_profile
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .or(slot.refine_profile.as_deref())
         .or_else(|| primary_profile.and_then(RenderProfile::refine_profile))
-        .or(manifest.default_refine_profile.as_deref())
         .ok_or_else(|| {
             UibeniError::Profile(format!(
-                "slot '{}' has no refine_profile configured (pass 'profile' or set refine_profile/default_refine_profile)",
+                "slot '{}' has no refine_profile configured (pass 'profile' or set refine_profile on its primary profile)",
                 slot.id
             ))
         })?;
@@ -632,7 +629,13 @@ pub(super) fn parse_seed_directive(raw: &str) -> Option<i64> {
 pub fn estimate_slot_anlas(profile: &RenderProfile, slot: &ResolvedSlot) -> Result<u32> {
     match profile {
         RenderProfile::Comfyui(_) => Ok(0),
-        RenderProfile::Novelai(nai) => Ok(resolve_novelai_spec(nai, slot)?.estimated_anlas),
+        RenderProfile::Novelai(nai) => {
+            let mut spec = resolve_novelai_spec(nai, slot)?;
+            if let Some(ref params) = slot.params {
+                apply_novelai_params_override(&mut spec, params)?;
+            }
+            Ok(spec.estimated_anlas)
+        }
     }
 }
 
@@ -1091,13 +1094,15 @@ bindings:
             id: "Riha_default".into(),
             role: crate::manifest::SlotRole::Inline,
             profile: Some("profiles/ui.yaml".into()),
-            refine_profile: None,
+            group: None,
+            target: None,
+            export: true,
             output_rel_path: "assets/other/image/Riha_default.webp".into(),
             export_format: None,
             max_dimension: None,
             when_to_use: None,
             seed: None,
-            visual: None,
+            params: None,
             axis_values: BTreeMap::new(),
             vars: ui_vars,
             depends_on: vec![],
@@ -1172,13 +1177,15 @@ bindings:
             id: "Char_default".into(),
             role: crate::manifest::SlotRole::Inline,
             profile: Some("profiles/dual.yaml".into()),
-            refine_profile: None,
+            group: None,
+            target: None,
+            export: true,
             output_rel_path: "assets/other/image/Char_default.webp".into(),
             export_format: None,
             max_dimension: None,
             when_to_use: None,
             seed: None,
-            visual: None,
+            params: None,
             axis_values: BTreeMap::new(),
             vars: vars_anchor,
             depends_on: vec![],
@@ -1255,13 +1262,15 @@ bindings:
             id: "Hero_Angry".into(),
             role: crate::manifest::SlotRole::Inline,
             profile: Some("profiles/paired.yaml".into()),
-            refine_profile: None,
+            group: None,
+            target: None,
+            export: true,
             output_rel_path: "assets/other/image/Hero_Angry.webp".into(),
             export_format: None,
             max_dimension: None,
             when_to_use: None,
             seed: None,
-            visual: None,
+            params: None,
             axis_values: BTreeMap::new(),
             vars,
             depends_on: vec![],
@@ -1435,13 +1444,15 @@ characters:
             id: "Solo_Cut".into(),
             role: crate::manifest::SlotRole::Inline,
             profile: None,
-            refine_profile: None,
+            group: None,
+            target: None,
+            export: true,
             output_rel_path: "assets/other/image/Solo_Cut.webp".into(),
             export_format: None,
             max_dimension: None,
             when_to_use: None,
             seed: None,
-            visual: None,
+            params: None,
             axis_values: BTreeMap::new(),
             vars: solo_vars,
             depends_on: vec![],

@@ -349,20 +349,14 @@ pub(super) fn prepare_batch_jobs(
         let slot = &mut plan.slots[idx];
         let profile_path = if refine {
             let primary = if req.profile.as_deref().is_none_or(|s| s.trim().is_empty())
-                && slot.refine_profile.is_none()
-                && slot.profile.is_some()
+                && (slot.profile.is_some() || manifest.default_profile.is_some())
             {
                 let path = resolve_slot_profile_path(&manifest, slot, None)?;
                 Some(cache.get_or_load_profile(ws, &path)?)
             } else {
                 None
             };
-            resolve_slot_refine_profile_path(
-                &manifest,
-                slot,
-                primary.as_ref(),
-                req.profile.as_deref(),
-            )?
+            resolve_slot_refine_profile_path(slot, primary.as_ref(), req.profile.as_deref())?
         } else {
             resolve_slot_profile_path(&manifest, slot, req.profile.as_deref())?
         };

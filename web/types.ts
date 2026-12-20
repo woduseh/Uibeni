@@ -1,5 +1,4 @@
 export type {
-  CatalogInlineAsset,
   CropRect,
   ExportReport,
   ExportedAssetItem,
@@ -13,16 +12,11 @@ export type {
   PromptLintWarning,
   QueueCounts,
   SelectionState,
-  SlotCatalog,
   SlotRole,
   StudioCandidateView,
   StudioQueueSummary,
   StudioSlotView,
   StudioSnapshot,
-  UimoriEntityAssetAlias,
-  UimoriEntityStoryUiProjection,
-  UimoriVisualAsset,
-  UimoriVisualFraming,
   WorkerLeaseInfo,
 } from './generated/types';
 
@@ -59,8 +53,7 @@ export interface CompiledComfyBinding {
 export interface ExplainedNovelAiCharacter {
   prompt: string;
   negative_prompt: string;
-  x?: number;
-  y?: number;
+  position?: { x: number; y: number } | null;
 }
 
 export type CompiledSlotSpec =

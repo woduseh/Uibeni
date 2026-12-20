@@ -16,7 +16,7 @@ use uibeni_core::{
     service::{
         dispatch_batch_command, dispatch_review_command, handle_batch, handle_explain_plan_cached,
         handle_plan_cached, handle_review, BatchCommand, BatchRequest, ExplainPlanRequest,
-        PlanRequest, ReviewCommand, ReviewRequest, WorkerLauncher, DEFAULT_MAX_IMAGES,
+        PlanRequest, ReviewCommand, ReviewRequest, WorkerLauncher,
     },
     store::{AtelierStore, CandidateRecord},
     worker::WorkerOptions,
@@ -374,13 +374,7 @@ fn secret_isolation_and_plain_text_atelier_defaults() {
         );
     }
 
-    for preset in [
-        InitPreset::NaiV5,
-        InitPreset::NaiV5Spicy,
-        InitPreset::Hybrid,
-        InitPreset::NaiV45,
-        InitPreset::ComfyAnimaIlxl,
-    ] {
+    for preset in [InitPreset::NaiV5, InitPreset::Comfyui] {
         let dir = tempdir().unwrap();
         init_workspace_with_options(dir.path(), "BoundaryCheck", None, preset).unwrap();
         let gitignore = fs::read_to_string(dir.path().join(".gitignore")).unwrap();
@@ -519,7 +513,6 @@ fn read_only_service_commands_create_no_runtime_dir() {
 #[test]
 fn safety_guardrails_defaults_and_batch_limits() {
     const {
-        assert!(DEFAULT_MAX_IMAGES == 64);
         assert!(NOVELAI_DEFAULT_JITTER_MIN_MS >= 1500);
         assert!(NOVELAI_DEFAULT_JITTER_MIN_MS <= NOVELAI_DEFAULT_JITTER_MAX_MS);
     }
@@ -543,7 +536,7 @@ fn safety_guardrails_defaults_and_batch_limits() {
             workspace_dir: ws.clone(),
             action: uibeni_core::service::BatchAction::Enqueue,
             slot_id: Some("Char_Home_Default".into()),
-            samples_per_slot: Some(DEFAULT_MAX_IMAGES + 1),
+            samples_per_slot: Some(65),
             ..Default::default()
         },
         &rt,
@@ -559,8 +552,8 @@ fn safety_guardrails_defaults_and_batch_limits() {
             workspace_dir: ws.clone(),
             action: uibeni_core::service::BatchAction::Enqueue,
             slot_ids: Some(vec!["Char_Home_Default".into()]),
-            samples_per_slot: Some(DEFAULT_MAX_IMAGES + 1),
-            max_images: Some(DEFAULT_MAX_IMAGES),
+            samples_per_slot: Some(64 + 1),
+            max_images: Some(64),
             ..Default::default()
         },
         &rt,
@@ -644,8 +637,8 @@ fn safety_guardrails_defaults_and_batch_limits() {
             action: uibeni_core::service::BatchAction::Refine,
             profile: Some("profiles/nai_v5.yaml".into()),
             slot_ids: Some(vec!["Char_Home_Default".into()]),
-            samples_per_slot: Some(DEFAULT_MAX_IMAGES + 1),
-            max_images: Some(DEFAULT_MAX_IMAGES),
+            samples_per_slot: Some(64 + 1),
+            max_images: Some(64),
             ..Default::default()
         },
         &rt,

@@ -303,46 +303,32 @@ impl AtelierStore {
         Ok(map)
     }
 
-    pub(crate) fn export_profile_sha256(&self, target_bot_dir: &str) -> Result<Option<String>> {
-        Ok(self
-            .conn
-            .query_row(
-                "SELECT value FROM schema_meta WHERE key = ?1",
-                [format!("export_profile_sha256:{target_bot_dir}")],
-                |row| row.get(0),
-            )
-            .optional()?)
-    }
-
-    pub(crate) fn apply_export_ledger_changes(
+    pub(crate) fn apply_export_ledger_batch(
         &mut self,
-        target_bot_dir: &str,
         entries: &[ExportLedgerEntry],
-        obsolete_paths: &[String],
-        profile_sha256: Option<&str>,
+        obsolete: &[(String, String)],
     ) -> Result<()> {
-        if entries.is_empty() && obsolete_paths.is_empty() && profile_sha256.is_none() {
+        if entries.is_empty() && obsolete.is_empty() {
             return Ok(());
         }
-        if target_bot_dir.is_empty()
-            || entries
-                .iter()
-                .any(|entry| entry.target_bot_dir != target_bot_dir)
+        if entries.iter().any(|e| e.target_bot_dir.is_empty())
+            || obsolete.iter().any(|(target, _)| target.is_empty())
         {
             return Err(UibeniError::Export(
-                "invalid or inconsistent export target".into(),
+                "invalid or empty export target in ledger batch".into(),
             ));
         }
         let tx = self.write_tx()?;
-        let deleted = Self::delete_ledger_paths_in_tx(&tx, target_bot_dir, obsolete_paths)?;
-        Self::upsert_ledger_entries_in_tx(&tx, entries)?;
-        if let Some(hash) = profile_sha256 {
-            tx.execute(
-                "INSERT INTO schema_meta (key, value) VALUES (?1, ?2)
-                 ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-                params![format!("export_profile_sha256:{target_bot_dir}"), hash],
+        let mut deleted = 0usize;
+        if !obsolete.is_empty() {
+            let mut stmt = tx.prepare(
+                "DELETE FROM export_ledger WHERE target_bot_dir = ?1 AND output_rel_path = ?2",
             )?;
+            for (target, rel) in obsolete {
+                deleted += stmt.execute(params![target, rel])?;
+            }
         }
+        Self::upsert_ledger_entries_in_tx(&tx, entries)?;
         if deleted > 0 || !entries.is_empty() {
             bump_studio_rev_in_tx(&tx)?;
         }

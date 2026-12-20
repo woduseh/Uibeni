@@ -162,7 +162,7 @@ fn affected_slots(
 }
 
 pub fn review_summary(req: &ReviewRequest) -> Result<Value> {
-    use super::changes::{load_ledger, ChangeIndex, PublishState};
+    use super::changes::{load_ledgers, ChangeIndex, PublishState};
     let ws = Path::new(&req.workspace_dir);
     let manifest = load_manifest(ws)?;
     let mut plan = resolve_slot_plan(&manifest)?;
@@ -204,7 +204,7 @@ pub fn review_summary(req: &ReviewRequest) -> Result<Value> {
         .collect();
     let rt_clean_path = PathBuf::from(clean_display_path(ws)).join(UIBENI_RUNTIME_DIR);
     let store = AtelierStore::open_read_only(ws)?;
-    let ledger = load_ledger(ws, manifest.target.as_ref(), store.as_ref())?;
+    let ledgers = load_ledgers(ws, &manifest, store.as_ref())?;
     let (selections, counts, last_errors, candidates) = if let Some(store) = &store {
         let include_rejected = req.include_rejected.unwrap_or(false);
         let candidates = if slots.len() == plan.slots.len() || changed_only {
@@ -239,7 +239,7 @@ pub fn review_summary(req: &ReviewRequest) -> Result<Value> {
             BTreeMap::new(),
         )
     };
-    let changes = ChangeIndex::new(manifest.target.as_ref(), &ledger, &selections, &candidates);
+    let changes = ChangeIndex::new(ws, &manifest, &ledgers, &selections, &candidates);
     let mut rows = Vec::new();
     let mut total = 0;
     for slot in slots {
@@ -250,8 +250,8 @@ pub fn review_summary(req: &ReviewRequest) -> Result<Value> {
         let publish = changes.publish_state(slot)?;
         let anchor_changed = changes.anchor_changed(&slot.id);
         if changed_only
-            && publish != PublishState::Changed
-            && !(publish == PublishState::Unpublished && selection.candidate_id().is_some())
+            && publish != Some(PublishState::Changed)
+            && !(publish == Some(PublishState::Unpublished) && selection.candidate_id().is_some())
             && anchor_changed != Some(true)
         {
             continue;

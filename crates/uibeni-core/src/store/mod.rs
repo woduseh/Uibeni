@@ -171,6 +171,14 @@ pub struct JobParamsOverride {
     pub model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub effort: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub vars: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[cfg_attr(test, ts(type = "Record<string, unknown>"))]
+    pub bindings: BTreeMap<String, Value>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[cfg_attr(test, ts(type = "Record<string, unknown>"))]
+    pub extra_params: BTreeMap<String, Value>,
 }
 
 impl JobParamsOverride {
@@ -189,6 +197,63 @@ impl JobParamsOverride {
             && self.height.is_none()
             && self.model.is_none()
             && self.effort.is_none()
+            && self.vars.is_empty()
+            && self.bindings.is_empty()
+            && self.extra_params.is_empty()
+    }
+
+    pub fn merge_from(&mut self, other: &Self) {
+        if let Some(v) = other.scale {
+            self.scale = Some(v);
+        }
+        if let Some(v) = other.cfg {
+            self.cfg = Some(v);
+        }
+        if let Some(v) = other.denoise {
+            self.denoise = Some(v);
+        }
+        if let Some(v) = other.strength {
+            self.strength = Some(v);
+        }
+        if let Some(v) = other.noise {
+            self.noise = Some(v);
+        }
+        if let Some(v) = other.steps {
+            self.steps = Some(v);
+        }
+        if let Some(v) = other.cfg_rescale {
+            self.cfg_rescale = Some(v);
+        }
+        if let Some(ref v) = other.sampler {
+            self.sampler = Some(v.clone());
+        }
+        if let Some(ref v) = other.noise_schedule {
+            self.noise_schedule = Some(v.clone());
+        }
+        if let Some(v) = other.variety_plus {
+            self.variety_plus = Some(v);
+        }
+        if let Some(v) = other.width {
+            self.width = Some(v);
+        }
+        if let Some(v) = other.height {
+            self.height = Some(v);
+        }
+        if let Some(ref v) = other.model {
+            self.model = Some(v.clone());
+        }
+        if let Some(ref v) = other.effort {
+            self.effort = Some(v.clone());
+        }
+        for (k, v) in &other.vars {
+            self.vars.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &other.bindings {
+            self.bindings.insert(k.clone(), v.clone());
+        }
+        for (k, v) in &other.extra_params {
+            self.extra_params.insert(k.clone(), v.clone());
+        }
     }
 
     pub fn validate(&self) -> Result<()> {
@@ -1421,52 +1486,23 @@ mod tests {
         };
         let rev = store.studio_rev().unwrap();
         store
-            .apply_export_ledger_changes(
-                "bot",
-                std::slice::from_ref(&entry),
-                &[],
-                Some("profile-1"),
-            )
+            .apply_export_ledger_batch(std::slice::from_ref(&entry), &[])
             .unwrap();
         assert_eq!(store.studio_rev().unwrap(), rev + 1);
         assert_eq!(
             store.load_export_ledger("bot").unwrap()[&entry.output_rel_path],
             entry
         );
-        assert_eq!(store.export_profile_sha256("other-bot").unwrap(), None);
-        store.conn.execute_batch(
-            "CREATE TRIGGER fail_profile BEFORE INSERT ON schema_meta WHEN NEW.value = 'profile-2'
-             BEGIN SELECT RAISE(ABORT, 'simulated profile write failure'); END;"
-        ).unwrap();
-        let obsolete = [entry.output_rel_path.clone()];
+        let obsolete = [("bot".to_string(), entry.output_rel_path.clone())];
         entry.output_rel_path = "assets/Hero.webp".into();
         entry.output_sha256 = Some("hash-2".into());
-        assert!(store
-            .apply_export_ledger_changes(
-                "bot",
-                std::slice::from_ref(&entry),
-                &obsolete,
-                Some("profile-2")
-            )
-            .is_err());
-        assert_eq!(store.studio_rev().unwrap(), rev + 1);
-        let ledger = store.load_export_ledger("bot").unwrap();
-        assert_eq!(ledger.len(), 1);
-        assert_eq!(
-            ledger[&obsolete[0]].output_sha256.as_deref(),
-            Some("hash-1")
-        );
         store
-            .apply_export_ledger_changes("bot", std::slice::from_ref(&entry), &obsolete, None)
+            .apply_export_ledger_batch(std::slice::from_ref(&entry), &obsolete)
             .unwrap();
         assert_eq!(store.studio_rev().unwrap(), rev + 2);
         let ledger = store.load_export_ledger("bot").unwrap();
         assert_eq!(ledger.len(), 1);
         assert_eq!(ledger[&entry.output_rel_path], entry);
-        assert_eq!(
-            store.export_profile_sha256("bot").unwrap().as_deref(),
-            Some("profile-1")
-        );
     }
 
     #[test]

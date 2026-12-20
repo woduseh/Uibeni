@@ -2,7 +2,7 @@
 use crate::{
     error::Result,
     export::{
-        external_profile_owner, normalize_target_ledger_key, output_ledger_key, resolve_target_dir,
+        normalize_target_ledger_key, output_ledger_key, resolve_target_dir,
         validate_export_output_path, AtelierLockfile, LOCKFILE_FILENAME,
     },
     from_yaml_str,
@@ -105,11 +105,14 @@ pub fn inspect_workspace(ws: &Path) -> Result<DoctorReport> {
     };
     let mut known = BTreeSet::new();
     let mut candidates = BTreeMap::new();
-    let mut outputs = BTreeSet::new();
-    let target = manifest
-        .target
-        .as_ref()
-        .map(|t| resolve_target_dir(ws, &t.uifumi_bot_dir));
+    let mut outputs: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut target_dirs_by_key = BTreeMap::new();
+    for (_, spec) in manifest.all_targets() {
+        let dir = resolve_target_dir(ws, &spec.dir);
+        let key = normalize_target_ledger_key(&dir);
+        target_dirs_by_key.entry(key).or_insert(dir);
+    }
+
     if let Some(store) = store.as_ref() {
         store.quick_check()?;
         report.unscoped_ledger_entries = store.unscoped_export_count()?;
@@ -142,12 +145,11 @@ pub fn inspect_workspace(ws: &Path) -> Result<DoctorReport> {
                 ));
             }
         }
-        if let Some(dir) = &target {
-            let key = normalize_target_ledger_key(dir);
-            for row in store.load_export_ledger(&key)?.into_values() {
+        for (key, dir) in &target_dirs_by_key {
+            for row in store.load_export_ledger(key)?.into_values() {
                 let rel = validate_export_output_path(&row.output_rel_path)?;
                 let path = dir.join(&rel);
-                outputs.insert(output_ledger_key(&rel));
+                outputs.insert((key.clone(), output_ledger_key(&rel)));
                 if let Some(hash) = row.output_sha256 {
                     if check_hash(&path, &hash, &mut report.errors) {
                         report.verified_outputs += 1;
@@ -161,15 +163,6 @@ pub fn inspect_workspace(ws: &Path) -> Result<DoctorReport> {
                             .warnings
                             .push(format!("이전 배포 기록과 파일 크기가 달라요 · {rel}"));
                     }
-                }
-            }
-            if let Some(hash) = store.export_profile_sha256(&key)? {
-                if external_profile_owner(dir)?.is_none() {
-                    check_hash(
-                        &dir.join("illustration-profiles.json"),
-                        &hash,
-                        &mut report.errors,
-                    );
                 }
             }
         }
@@ -193,12 +186,16 @@ pub fn inspect_workspace(ws: &Path) -> Result<DoctorReport> {
                         ));
                     }
                     let rel = validate_export_output_path(&item.output_rel_path)?;
-                    if outputs.insert(output_ledger_key(&rel)) {
-                        report.unverified_outputs += 1;
-                        if target.as_ref().is_some_and(|dir| !dir.join(&rel).is_file()) {
-                            report.warnings.push(format!(
-                                "현재 대상에서 이전 배포 파일을 찾지 못했어요 · {rel}"
-                            ));
+                    if let Some((_, spec)) = manifest.resolve_target(item.target.as_deref()) {
+                        let dir = resolve_target_dir(ws, &spec.dir);
+                        let key = normalize_target_ledger_key(&dir);
+                        if outputs.insert((key, output_ledger_key(&rel))) {
+                            report.unverified_outputs += 1;
+                            if !dir.join(&rel).is_file() {
+                                report.warnings.push(format!(
+                                    "현재 대상에서 이전 배포 파일을 찾지 못했어요 · {rel}"
+                                ));
+                            }
                         }
                     }
                 }

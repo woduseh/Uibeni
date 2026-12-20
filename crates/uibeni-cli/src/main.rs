@@ -125,17 +125,20 @@ enum Command {
         #[arg(long)]
         args_file: Option<PathBuf>,
     },
-    /// 잠긴(locked) 에셋과 우이모리 외형 프로필(illustration-profiles.json; cast.yaml·work.yaml·visuals.yaml·assets.yaml 제외)을 배포하거나 Uimori v0.63 /api/uploads로 스테이징합니다.
+    /// 선별된 에셋(기본 locked, --include-staged 포함 가능)을 크롭·리사이즈·메타데이터 제거 후 타겟 폴더에 증분 배포합니다.
     Export {
         /// 에셋 공방 폴더 경로
         dir: PathBuf,
         /// 배포 대상 폴더 경로 오버라이드 (uibeni.yaml target 미설정 시에도 사용 가능)
-        #[arg(long)]
+        #[arg(long, visible_alias = "target-dir")]
         target: Option<String>,
+        /// 멀티 타겟(targets:) 매니페스트에서 특정 타겟 이름만 선택 배포
+        #[arg(long)]
+        target_name: Option<String>,
         /// 가승인(staged) 슬롯도 함께 배포
         #[arg(long)]
         include_staged: bool,
-        /// 파일 쓰기·원격 업로드 없이 배포 리포트만 확인
+        /// 파일 쓰기 없이 배포 리포트만 확인
         #[arg(long)]
         dry_run: bool,
         /// 전체 재인코딩 (기본적으로 외부에서 수정한 파일은 보호)
@@ -150,18 +153,6 @@ enum Command {
         /// 공방 루트 uibeni.lock.yaml 자동 기록 생략
         #[arg(long)]
         no_lockfile: bool,
-        /// 인코딩된 에셋을 Uimori v0.63 POST /api/uploads로 직접 스테이징해 uploadId 반환
-        #[arg(long)]
-        stage_uimori_uploads: bool,
-        /// stage-uimori-uploads 전용 Uimori 서버 URL 오버라이드
-        #[arg(long)]
-        uimori_url: Option<String>,
-        /// stage-uimori-uploads 전용 액세스 토큰 환경변수명 (기본 UIMORI_ACCESS_TOKEN)
-        #[arg(long)]
-        uimori_token_env: Option<String>,
-        /// 각 배포 항목에 data:<mime>;base64,... 문자열 포함
-        #[arg(long)]
-        include_base64: bool,
         /// 특정 슬롯 ID만 선택 배포 (반복 지정 가능)
         #[arg(long = "slot")]
         slot_ids: Vec<String>,
@@ -696,22 +687,20 @@ fn run(cli: Cli) -> Result<(), String> {
         Command::Export {
             dir,
             target,
+            target_name,
             include_staged,
             dry_run,
             force,
             overwrite_external,
             prune_orphans,
             no_lockfile,
-            stage_uimori_uploads,
-            uimori_url,
-            uimori_token_env,
-            include_base64,
             slot_ids,
         } => {
             let report = export_workspace(
                 &dir,
                 &ExportOptions {
                     target_dir: target,
+                    target: target_name,
                     include_staged,
                     dry_run,
                     slot_ids: (!slot_ids.is_empty()).then_some(slot_ids),
@@ -719,10 +708,6 @@ fn run(cli: Cli) -> Result<(), String> {
                     overwrite_external,
                     prune_orphans,
                     write_lockfile: !no_lockfile,
-                    stage_uimori_uploads,
-                    uimori_url,
-                    uimori_token_env,
-                    include_base64,
                 },
             )
             .map_err(|e| e.to_string())?;

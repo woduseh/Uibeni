@@ -412,7 +412,8 @@ mod tests {
     #[test]
     fn studio_snapshot_and_selection_crop_rpc_roundtrip() {
         let dir = tempdir().unwrap();
-        init_workspace_with_options(dir.path(), "StudioRpcTest", None, InitPreset::Hybrid).unwrap();
+        init_workspace_with_options(dir.path(), "StudioRpcTest", None, InitPreset::Comfyui)
+            .unwrap();
         let ws_str = dir.path().to_string_lossy().to_string();
 
         let initial = dispatch_rpc(RpcRequest::LoadStudioSnapshot {
@@ -588,7 +589,7 @@ mod tests {
             refresh_cache: false,
         })
         .unwrap();
-        assert_eq!(plan["total_slots"], json!(9));
+        assert_eq!(plan["total_slots"], json!(7));
         assert_eq!(plan["estimated_anlas_total"], json!(0));
     }
 

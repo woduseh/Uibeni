@@ -142,8 +142,7 @@ fn native_work_workspace_export_stays_current_in_studio_and_review() {
         ws.join("uibeni.yaml"),
         concat!(
             "name: native-demo\n",
-            "target: {uifumi_bot_dir: native-work}\n",
-            "characters: [{id: hero, name: Hero, appearance: 'silver hair'}]\n",
+            "target: {dir: native-work}\n",
             "slots: [{id: Hero, output_path: assets/Hero.png}]\n",
         ),
     )
@@ -159,7 +158,6 @@ fn native_work_workspace_export_stays_current_in_studio_and_review() {
     )
     .unwrap();
     assert_eq!(report.exported_count, 1);
-    assert!(report.illustration_profiles_path.is_none());
     assert!(!work.join("illustration-profiles.json").exists());
 
     let snapshot = handle_studio_snapshot(ws).unwrap();

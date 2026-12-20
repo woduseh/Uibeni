@@ -1193,7 +1193,7 @@ mod tests {
     #[test]
     fn ingest_matches_anchor_canvas_enforces_one_hop_and_leaves_no_orphans_on_locked_slot() {
         let dir = tempdir().expect("tempdir");
-        init_workspace_with_options(dir.path(), "ingest-test", None, InitPreset::Hybrid)
+        init_workspace_with_options(dir.path(), "ingest-test", None, InitPreset::Comfyui)
             .expect("init");
 
         let mut store = AtelierStore::open(dir.path()).expect("open");
@@ -1381,7 +1381,7 @@ mod tests {
     #[test]
     fn prepare_edit_is_read_only_and_falls_back_to_latest_active_candidate() {
         let dir = tempdir().expect("tempdir");
-        init_workspace_with_options(dir.path(), "prep-test", None, InitPreset::Hybrid)
+        init_workspace_with_options(dir.path(), "prep-test", None, InitPreset::Comfyui)
             .expect("init");
 
         let empty_report = prepare_edit(
@@ -1498,7 +1498,7 @@ mod tests {
     #[test]
     fn ingest_allows_cross_slot_two_hop_provenance_and_records_stretch_fit() {
         let dir = tempdir().expect("tempdir");
-        init_workspace_with_options(dir.path(), "two-hop-test", None, InitPreset::Hybrid)
+        init_workspace_with_options(dir.path(), "two-hop-test", None, InitPreset::Comfyui)
             .expect("init");
 
         let (bw, bh) = (104u32, 152u32);

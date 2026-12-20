@@ -111,7 +111,11 @@ pub(crate) fn compile_slot(
 ) -> Result<NativeSpec> {
     let spec = match profile {
         RenderProfile::Novelai(nai) => {
-            NativeSpec::Novelai(Box::new(resolve_novelai_spec(nai, slot)?))
+            let mut spec = resolve_novelai_spec(nai, slot)?;
+            if let Some(ref params) = slot.params {
+                super::apply_novelai_params_override(&mut spec, params)?;
+            }
+            NativeSpec::Novelai(Box::new(spec))
         }
         RenderProfile::Comfyui(comfy) => {
             let workflow = entry.get_or_load_comfy_workflow(ws, &comfy.workflow)?;

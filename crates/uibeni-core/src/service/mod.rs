@@ -35,13 +35,11 @@ use crate::{
     error::{Result, UibeniError},
     export::{export_workspace, ExportOptions, ExportReport},
     novelai::NovelAiClient,
-    uimori::{resolve_uimori_token, resolve_uimori_url, UimoriUploadClient},
     worker::WorkerOptions,
 };
 use serde_json::{json, Value};
 use std::{path::Path, thread};
 
-pub const DEFAULT_MAX_IMAGES: usize = 64;
 pub const MAX_WAIT_MS: u64 = 3_600_000;
 
 pub(crate) fn merge_slot_ids(
@@ -132,14 +130,6 @@ fn probe_comfyui_status(comfy_url: &str, runtime: &RuntimeConfig) -> Value {
     }
 }
 
-fn probe_uimori_status(uimori_url: Option<&str>, token_env: Option<&str>) -> Result<Value> {
-    let url = resolve_uimori_url(uimori_url)?;
-    let (token, resolved_env) = resolve_uimori_token(token_env)?;
-    let mut client = UimoriUploadClient::new(&url, 2_500, 10_000)?;
-    let status = client.probe_status(token.as_deref(), &resolved_env);
-    Ok(serde_json::to_value(status)?)
-}
-
 pub fn handle_env(req: &EnvRequest, runtime: &RuntimeConfig) -> Result<Value> {
     let comfy_url = match req.comfyui_url.as_deref() {
         Some(raw) if !raw.trim().is_empty() => validate_http_base_url(raw)?,
@@ -155,20 +145,13 @@ pub fn handle_env(req: &EnvRequest, runtime: &RuntimeConfig) -> Result<Value> {
                 .filter(|s| !s.is_empty())
                 .map(str::to_ascii_lowercase)
                 .unwrap_or_else(|| "all".to_string());
-            let (probe_nai, probe_comfy, probe_uimori) = match target.as_str() {
-                "all" => (
-                    true,
-                    true,
-                    req.uimori_url
-                        .as_deref()
-                        .is_some_and(|s| !s.trim().is_empty()),
-                ),
-                "novelai" => (true, false, false),
-                "comfyui" => (false, true, false),
-                "uimori" => (false, false, true),
+            let (probe_nai, probe_comfy) = match target.as_str() {
+                "all" => (true, true),
+                "novelai" => (true, false),
+                "comfyui" => (false, true),
                 other => {
                     return Err(UibeniError::Manifest(format!(
-                        "unsupported uibeni_env target '{other}' (expected 'all', 'novelai', 'comfyui', or 'uimori')"
+                        "unsupported uibeni_env target '{other}' (expected 'all', 'novelai', or 'comfyui')"
                     )));
                 }
             };
@@ -205,17 +188,10 @@ pub fn handle_env(req: &EnvRequest, runtime: &RuntimeConfig) -> Result<Value> {
                 (false, false) => (json!({ "skipped": true }), json!({ "skipped": true })),
             };
 
-            let mut out = json!({
+            Ok(json!({
                 "novelai": nai_json,
                 "comfyui": comfy_json,
-            });
-            if probe_uimori {
-                out["uimori"] = probe_uimori_status(
-                    req.uimori_url.as_deref(),
-                    req.uimori_token_env.as_deref(),
-                )?;
-            }
-            Ok(out)
+            }))
         }
         EnvAction::InspectComfyui => {
             let comfy_client =
@@ -232,6 +208,7 @@ pub fn handle_export(req: &ExportRequest) -> Result<ExportReport> {
         Path::new(&req.workspace_dir),
         &ExportOptions {
             target_dir: req.target_dir.clone(),
+            target: req.target.clone(),
             include_staged: req.include_staged,
             dry_run: req.dry_run,
             slot_ids,
@@ -239,10 +216,6 @@ pub fn handle_export(req: &ExportRequest) -> Result<ExportReport> {
             overwrite_external: req.overwrite_external,
             prune_orphans: req.prune_orphans,
             write_lockfile: req.write_lockfile,
-            stage_uimori_uploads: req.stage_uimori_uploads,
-            uimori_url: req.uimori_url.clone(),
-            uimori_token_env: req.uimori_token_env.clone(),
-            include_base64: req.include_base64,
         },
     )
 }
@@ -509,7 +482,6 @@ negative_prompt: "lowres"
             r#"version: 1
 name: seed-precedence
 default_profile: profiles/nai.yaml
-default_refine_profile: profiles/nai.yaml
 axes:
   scene:
     - id: S1
@@ -663,6 +635,7 @@ rules:
             &BatchRequest {
                 workspace_dir: ws_str,
                 action: BatchAction::Refine,
+                profile: Some("profiles/nai.yaml".into()),
                 slot_ids: Some(vec!["Bench_S1".into(), "Bench_S2".into()]),
                 slot_seeds: Some(BTreeMap::from([("Bench_S1".into(), 3333)])),
                 ..Default::default()
@@ -1123,13 +1096,7 @@ rules:
 
     #[test]
     fn explain_plan_zero_false_positives_across_all_starter_presets() {
-        for preset in [
-            InitPreset::NaiV5,
-            InitPreset::NaiV5Spicy,
-            InitPreset::ComfyAnimaIlxl,
-            InitPreset::Hybrid,
-            InitPreset::NaiV45,
-        ] {
+        for preset in [InitPreset::NaiV5, InitPreset::Comfyui] {
             let dir = tempdir().unwrap();
             init_workspace_with_options(dir.path(), "StarterLintCheck", None, preset).unwrap();
             let report = handle_explain_plan(&ExplainPlanRequest {
@@ -1537,10 +1504,11 @@ slots:
         }));
         assert!(bad_review.is_err());
 
-        let bad_presets = serde_json::from_value::<PlanCommand>(json!({
-            "action": "list_presets",
+        let bad_doctor = serde_json::from_value::<PlanCommand>(json!({
+            "action": "doctor",
+            "workspace_dir": "C:/tmp",
             "unexpected": true
         }));
-        assert!(bad_presets.is_err());
+        assert!(bad_doctor.is_err());
     }
 }

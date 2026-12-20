@@ -51,7 +51,7 @@ export function ExportModal({
   const [includeStaged, setIncludeStaged] = useState(false);
   const [force, setForce] = useState(false);
   const [pruneOrphans, setPruneOrphans] = useState(false);
-  const [copiedMode, setCopiedMode] = useState<'none' | 'lorebook' | 'json'>('none');
+  const [copiedJson, setCopiedJson] = useState(false);
   const dialogRef = useRef<HTMLDialogElement | null>(null);
 
   useEffect(() => {
@@ -66,16 +66,12 @@ export function ExportModal({
     };
   }, []);
 
-  async function handleCopy(mode: 'lorebook' | 'json') {
+  async function handleCopyJson() {
     if (!report) return;
-    const text =
-      mode === 'lorebook'
-        ? (report.catalog.uifumi_lorebook_block ?? '')
-        : JSON.stringify(report.catalog, null, 2);
-    if (!text) return;
+    const text = JSON.stringify(report.items, null, 2);
     await navigator.clipboard.writeText(text);
-    setCopiedMode(mode);
-    window.setTimeout(() => setCopiedMode('none'), 1800);
+    setCopiedJson(true);
+    window.setTimeout(() => setCopiedJson(false), 1800);
   }
 
   return (
@@ -177,23 +173,13 @@ export function ExportModal({
                   {report.skipped_staged_count})
                 </strong>
                 <div className="export-copy-pair">
-                  {report.catalog.uifumi_lorebook_block ? (
-                    <button
-                      type="button"
-                      className="btn-secondary"
-                      onClick={() => void handleCopy('lorebook')}
-                    >
-                      {copiedMode === 'lorebook' ? <Check size={15} /> : <Copy size={15} />}
-                      {copiedMode === 'lorebook' ? '로어북 복사됨' : '로어북 블록 복사'}
-                    </button>
-                  ) : null}
                   <button
                     type="button"
                     className="btn-secondary"
-                    onClick={() => void handleCopy('json')}
+                    onClick={() => void handleCopyJson()}
                   >
-                    {copiedMode === 'json' ? <Check size={15} /> : <Copy size={15} />}
-                    {copiedMode === 'json' ? 'JSON 복사됨' : '카탈로그 JSON'}
+                    {copiedJson ? <Check size={15} /> : <Copy size={15} />}
+                    {copiedJson ? 'JSON 복사됨' : '배포 목록 JSON'}
                   </button>
                 </div>
               </div>

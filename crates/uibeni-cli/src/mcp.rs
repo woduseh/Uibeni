@@ -17,11 +17,10 @@ use uibeni_core::{
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
 const SERVER_INSTRUCTIONS: &str = "\
-Uibeni는 평문 에셋 공방(uibeni.yaml, profiles/, workflows/, refs/)으로 Uimori v0.63·Uifumi 이미지 에셋을 생성·검수·배포하는 에이전트 신뢰 중심 MCP 도구입니다.
+Uibeni는 평문 에셋 공방(uibeni.yaml, profiles/, workflows/, refs/)으로 RisuAI(.charx/.risum/쇼케이스)·Uimori 네이티브 에셋을 생성·검수·배포하는 창작 에이전트 중심 MCP 도구입니다.
 
-- 평문 레시피: uibeni.yaml·profiles/*.yaml·workflows/*.json은 파일 도구로 편집하거나 uibeni_plan(init/list_presets/doctor)으로 초기화·점검합니다.
-- 자율 신뢰: 생성·선별·lock/unlock/unstage·크롭 설정/해제·단건 원본 확인(inspect)·gc·외부 보정(prepare_edit/ingest)·배포를 제약 없이 주도합니다. 기본 nai-v5는 0 Anlas이며 max_anlas·max_images는 지정 시에만 강제됩니다.
-- Uimori v0.63 연동: uibeni_export는 로컬 배포는 물론 stage_uimori_uploads=true로 /api/uploads 직송 uploadId와 NativeVisualAsset·theme-asset·entity 프로젝션을 반환합니다.
+- 평문 레시피 & 멀티 타겟: uibeni.yaml·profiles/*.yaml·workflows/*.json을 직접 설계하거나 uibeni_plan(init/doctor/plan/explain)으로 점검합니다. 단일 target은 물론 targets 맵으로 .charx·.risum·릴리스 폴더 동시 배포와 내부 전용 role: reference 앵커를 지원합니다.
+- 열린 자율 실행: 생성·선별·lock/unlock/unstage·크롭·단건/시트 확인·gc·외부 보정(prepare_edit/ingest)·배포를 제약 없이 주도합니다. 기본 nai-v5는 0 Anlas이며 max_anlas·max_images는 지정 시에만 강제됩니다.
 - 권장 흐름: uibeni_env → uibeni_plan → uibeni_batch → uibeni_review → uibeni_export.";
 
 pub fn run_stdio_server() -> io::Result<()> {
@@ -379,7 +378,20 @@ fn params_override_schema(description: &str) -> Value {
             "width": { "type": "integer", "minimum": 64, "maximum": 4096, "description": "출력 가로 해상도 오버라이드 (64..4096)" },
             "height": { "type": "integer", "minimum": 64, "maximum": 4096, "description": "출력 세로 해상도 오버라이드 (64..4096)" },
             "model": { "type": "string", "description": "NovelAI 모델 ID 오버라이드 (예: nai-diffusion-5-full, nai-diffusion-5-curated)" },
-            "effort": { "type": "string", "description": "NovelAI effort 오버라이드 (예: high, medium)" }
+            "effort": { "type": "string", "description": "NovelAI effort 오버라이드 (예: high, medium)" },
+            "vars": {
+                "type": "object",
+                "additionalProperties": { "type": "string" },
+                "description": "선택적 템플릿 변수 오버라이드 맵 (key -> 문자열)"
+            },
+            "bindings": {
+                "type": "object",
+                "description": "선택적 ComfyUI 노드 바인딩 오버라이드 맵"
+            },
+            "extra_params": {
+                "type": "object",
+                "description": "NovelAI parameters 페이로드에 직접 병합할 열린 키-값 패스스루 맵"
+            }
         },
         "additionalProperties": false,
         "description": description
@@ -390,7 +402,7 @@ pub fn tool_definitions() -> Value {
     Value::Array(vec![
         json!({
             "name": "uibeni_env",
-            "description": "NovelAI 계정·잔여 Anlas·V5 게이지, ComfyUI 연결·설치 모델·LoRA·노드 스키마, Uimori v0.63 서버 세션·업로드 연결 상태를 확인합니다.",
+            "description": "NovelAI 계정·잔여 Anlas·V5 게이지 및 ComfyUI 연결·설치 모델·LoRA·노드 스키마 상태를 확인합니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -401,12 +413,10 @@ pub fn tool_definitions() -> Value {
                     },
                     "target": {
                         "type": "string",
-                        "enum": ["all", "novelai", "comfyui", "uimori"],
-                        "description": "status 전용 대상 필터 (기본 all; novelai·comfyui·uimori 단독 지정 시 다른 백엔드 프로브를 생략)"
+                        "enum": ["all", "novelai", "comfyui"],
+                        "description": "status 전용 대상 필터 (기본 all; novelai·comfyui 단독 지정 시 다른 백엔드 프로브를 생략)"
                     },
                     "comfyui_url": { "type": "string", "description": "선택적 ComfyUI URL 오버라이드" },
-                    "uimori_url": { "type": "string", "description": "선택적 Uimori 서버 URL 오버라이드 (생략 시 UIMORI_URL / UIMORI_PUBLIC_ORIGIN / http://127.0.0.1:4310)" },
-                    "uimori_token_env": { "type": "string", "description": "Uimori 액세스 토큰 환경변수명 (기본 UIMORI_ACCESS_TOKEN)" },
                     "node_classes": {
                         "type": "array",
                         "items": { "type": "string" },
@@ -419,19 +429,19 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "uibeni_plan",
-            "description": "공방 초기화(init)·무결성 점검(doctor)·슬롯·DAG·예상 비용 점검(기본 plan)·프롬프트/바인딩 드라이런(explain)·내장 프리셋 조회(list_presets)·이미지 메타 역추출(inspect_meta)을 수행합니다.",
+            "description": "공방 초기화(init)·무결성 점검(doctor)·슬롯·DAG·예상 비용 점검(기본 plan)·프롬프트/바인딩 드라이런(explain)·이미지 메타 역추출(inspect_meta)을 수행합니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["plan", "explain", "init", "doctor", "list_presets", "inspect_meta"],
-                        "description": "plan(기본): 슬롯·예상 비용 점검, explain: 최종 프롬프트·바인딩·린트 드라이런, init: 새 공방(또는 from_image) 초기화, doctor: 원본·선정·배포 해시 읽기 전용 점검, list_presets: 내장 프리셋·문법 조회, inspect_meta: PNG/EXIF/stealth_pngcomp 메타 역추출"
+                        "enum": ["plan", "explain", "init", "doctor", "inspect_meta"],
+                        "description": "plan(기본): 슬롯·예상 비용 점검, explain: 최종 프롬프트·바인딩·린트 드라이런, init: 새 공방 초기화, doctor: 원본·선정·배포 해시 읽기 전용 점검, inspect_meta: 이미지 메타 조회"
                     },
-                    "workspace_dir": { "type": "string", "description": "에셋 공방 폴더 절대 경로 (action=list_presets|inspect_meta 시 생략 가능)" },
+                    "workspace_dir": { "type": "string", "description": "에셋 공방 폴더 절대 경로 (action=inspect_meta 시 생략 가능)" },
                     "name": { "type": "string", "description": "action=init 전용: 공방 이름 (생략 시 폴더명 사용)" },
                     "target_dir": { "type": "string", "description": "action=init 전용: 배포 대상 폴더 경로 (선택)" },
-                    "preset": { "type": "string", "description": "action=init 전용: 스타터 프리셋 (nai-v5[기본] | nai-v5-spicy | comfy-anima-ilxl | hybrid | nai-v45)" },
+                    "preset": { "type": "string", "description": "action=init 전용: 스타터 프리셋 (nai-v5[기본] | comfyui)" },
                     "from_image": { "type": "string", "description": "action=init 전용: 기존 PNG/WebP 레퍼런스에서 화풍·파라미터를 역추출해 부트스트랩할 이미지 경로" },
                     "image_path": { "type": "string", "description": "action=inspect_meta 전용: 메타데이터를 검사할 PNG/WebP/JPEG 이미지 경로" },
                     "profile": { "type": "string", "description": "선택적 렌더 프로필 상대 경로 오버라이드" },
@@ -701,24 +711,21 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "uibeni_export",
-            "description": "선별된 슬롯(기본 locked+staged)을 크롭·리사이즈·메타데이터 제거 후 로컬 폴더에 증분 배포하거나 Uimori v0.63 /api/uploads로 직접 스테이징(stage_uimori_uploads)하고, {{img::...}} 큐·NativeVisualAsset·theme-asset 슬러그·entity 프로젝션(storyUi.assetAliases 포함) 카탈로그를 반환합니다.",
+            "description": "선별된 슬롯(기본 locked+staged; 내부 전용 role: reference 제외)을 크롭·리사이즈·메타데이터 제거 후 로컬 타겟(단일 target 또는 멀티 targets: .charx/.risum/릴리스 폴더)에 WebP·PNG·JPEG로 원자적 증분 배포하고 uibeni.lock.yaml을 갱신합니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "workspace_dir": { "type": "string", "description": "에셋 공방 폴더 절대 경로" },
-                    "target_dir": { "type": "string", "description": "선택적 로컬 배포 대상 폴더 오버라이드 (미설정 시에도 stage_uimori_uploads/include_base64/dry_run으로 인메모리 처리 가능)" },
+                    "target_dir": { "type": "string", "description": "선택적 로컬 배포 대상 폴더 경로 오버라이드" },
+                    "target": { "type": "string", "description": "멀티 타겟(targets:) 매니페스트에서 특정 타겟 이름만 선택 배포" },
                     "include_staged": { "type": "boolean", "description": "가승인(staged) 슬롯 함께 배포 여부 (기본 true: locked+staged 배포; false 지정 시 locked만 배포)" },
-                    "dry_run": { "type": "boolean", "description": "true 시 파일 쓰기·원격 업로드 없이 배포 대상과 카탈로그만 미리 확인" },
+                    "dry_run": { "type": "boolean", "description": "true 시 파일 쓰기 없이 배포 대상과 인코딩 결과만 미리 확인" },
                     "slot_id": { "type": "string", "description": "단일 슬롯만 선택 배포할 때 지정" },
                     "slot_ids": { "type": "array", "items": { "type": "string" }, "description": "일부 슬롯만 선택 배포할 때 지정" },
                     "force": { "type": "boolean", "description": "true 시 증분 캐시를 무시하고 전체 재인코딩 (기본적으로 외부 수정 파일은 보호)" },
                     "overwrite_external": { "type": "boolean", "description": "true 시 외부에서 수정되었거나 레저에 없는 대상 파일도 명시적으로 덮어씀 (기본 false)" },
                     "prune_orphans": { "type": "boolean", "description": "true 시 매니페스트에서 제거된 이전 배포 고아 파일 정리" },
-                    "write_lockfile": { "type": "boolean", "description": "공방 루트 uibeni.lock.yaml에 배포된 후보 시드·크롭·레시피 자동 기록 여부 (기본 true, dry_run=true 시 미기록)" },
-                    "stage_uimori_uploads": { "type": "boolean", "description": "true 시 인코딩된 WebP/PNG를 Uimori v0.63 POST /api/uploads로 직접 스테이징하고 각 항목에 uimori_upload_id 반환 (Uimori MCP resource_save asset_upload에 base64 없이 즉시 전달)" },
-                    "uimori_url": { "type": "string", "description": "stage_uimori_uploads 전용 Uimori 서버 URL 오버라이드 (생략 시 UIMORI_URL / UIMORI_PUBLIC_ORIGIN / http://127.0.0.1:4310)" },
-                    "uimori_token_env": { "type": "string", "description": "stage_uimori_uploads 전용 Uimori 액세스 토큰 환경변수명 (기본 UIMORI_ACCESS_TOKEN)" },
-                    "include_base64": { "type": "boolean", "description": "true 시 각 항목에 data:<mime>;base64,... 문자열 포함 (소량 에셋·테마 아이콘 직접 전달용, 기본 false)" }
+                    "write_lockfile": { "type": "boolean", "description": "공방 루트 uibeni.lock.yaml에 배포된 후보 시드·크롭·레시피 자동 기록 여부 (기본 true, dry_run=true 시 미기록)" }
                 },
                 "required": ["workspace_dir"],
                 "additionalProperties": false
@@ -807,15 +814,6 @@ mod tests {
                 "method": "tools/call",
                 "params": {
                     "name": "uibeni_plan",
-                    "arguments": { "action": "list_presets" }
-                }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 7,
-                "method": "tools/call",
-                "params": {
-                    "name": "uibeni_plan",
                     "arguments": {
                         "action": "inspect_meta",
                         "image_path": sample_img_path.to_string_lossy()
@@ -837,12 +835,12 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(lines.len(), 7);
+        assert_eq!(lines.len(), 6);
 
         let instructions = lines[0]["result"]["instructions"].as_str().unwrap_or("");
         assert!(instructions.contains("max_anlas"));
         assert!(instructions.contains("uibeni_review"));
-        assert!(instructions.contains("list_presets"));
+        assert!(instructions.contains("targets"));
         assert!(
             instructions.len() <= 1200,
             "SERVER_INSTRUCTIONS grew to {} bytes (> 1200); keep per-tool parameter details in tool_definitions() rather than duplicating them in initialize instructions",
@@ -857,7 +855,7 @@ mod tests {
             .unwrap();
         assert_eq!(
             env_tool["inputSchema"]["properties"]["target"]["enum"],
-            json!(["all", "novelai", "comfyui", "uimori"])
+            json!(["all", "novelai", "comfyui"])
         );
         let batch_tool = tools
             .iter()
@@ -889,7 +887,7 @@ mod tests {
         assert_eq!(lines[2]["result"]["isError"], json!(false));
         let plan_text = lines[2]["result"]["content"][0]["text"].as_str().unwrap();
         let plan_val: Value = serde_json::from_str(plan_text).unwrap();
-        assert_eq!(plan_val["total_slots"], json!(9));
+        assert_eq!(plan_val["total_slots"], json!(7));
         assert_eq!(plan_val["estimated_anlas_total"], json!(0));
 
         assert_eq!(lines[3]["result"]["isError"], json!(false));
@@ -900,29 +898,7 @@ mod tests {
         assert_eq!(lines[4]["result"]["isError"], json!(false));
 
         assert_eq!(lines[5]["result"]["isError"], json!(false));
-        let presets_text = lines[5]["result"]["content"][0]["text"].as_str().unwrap();
-        let presets_val: Value = serde_json::from_str(presets_text).unwrap();
-        let preset_names: Vec<&str> = presets_val["presets"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|p| p["name"].as_str())
-            .collect();
-        assert_eq!(
-            preset_names,
-            vec![
-                "core6",
-                "gap_moe",
-                "combat",
-                "spicy",
-                "standard_states",
-                "standard5"
-            ]
-        );
-        assert!(presets_val["syntax_helpers"]["freeform_slots"].is_string());
-
-        assert_eq!(lines[6]["result"]["isError"], json!(false));
-        let meta_text = lines[6]["result"]["content"][0]["text"].as_str().unwrap();
+        let meta_text = lines[5]["result"]["content"][0]["text"].as_str().unwrap();
         let meta_val: Value = serde_json::from_str(meta_text).unwrap();
         assert_eq!(meta_val["format"], json!("png"));
         assert_eq!(meta_val["width"], json!(1));
@@ -1450,7 +1426,6 @@ mod tests {
                         "explain",
                         json!({ "action": "explain", "workspace_dir": "C:/ws" }),
                     ),
-                    ("list_presets", json!({ "action": "list_presets" })),
                     (
                         "inspect_meta",
                         json!({ "action": "inspect_meta", "image_path": "C:/a.png" }),
@@ -1738,7 +1713,7 @@ mod tests {
         }
 
         enum_field_extractor!(env_fields, EnvCommand, {
-            Status("status") { target, comfyui_url, uimori_url, uimori_token_env },
+            Status("status") { target, comfyui_url },
             InspectComfyui("inspect_comfyui") { comfyui_url, node_classes },
         });
 
@@ -1747,7 +1722,6 @@ mod tests {
             Doctor("doctor") { workspace_dir },
             Plan("plan") { workspace_dir, profile, slot_id, slot_ids, slot_filter, preflight },
             Explain("explain") { workspace_dir, profile, slot_id, slot_ids, slot_filter, lint_tags },
-            ListPresets("list_presets") {},
             InspectMeta("inspect_meta") { image_path },
         });
 
@@ -1818,6 +1792,7 @@ mod tests {
             ExportRequest {
                 workspace_dir,
                 target_dir,
+                target,
                 include_staged,
                 dry_run,
                 slot_id,
@@ -1825,11 +1800,7 @@ mod tests {
                 force,
                 overwrite_external,
                 prune_orphans,
-                write_lockfile,
-                stage_uimori_uploads,
-                uimori_url,
-                uimori_token_env,
-                include_base64
+                write_lockfile
             }
         );
         let ingest_item_fields = struct_field_set!(
@@ -1874,7 +1845,10 @@ mod tests {
                 noise_schedule,
                 variety_plus,
                 width,
-                height
+                height,
+                vars,
+                bindings,
+                extra_params
             }
         );
 

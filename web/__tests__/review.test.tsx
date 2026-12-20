@@ -163,15 +163,6 @@ it('shows skipped files and the scope of forced re-encoding in the export report
         unchanged_count: 0,
         skipped_empty_count: 1,
         skipped_staged_count: 0,
-        uimori_staged_count: 0,
-        catalog: {
-          workspace_name: 'test',
-          inline_assets: [],
-          icon_asset: null,
-          missing_slots: [],
-          axes_summary: {},
-          uifumi_lorebook_block: '',
-        },
         items: [],
         warnings: ['외부에서 편집한 이미지 Hero.webp를 유지했어요.'],
       }}

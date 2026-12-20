@@ -1,32 +1,31 @@
-characters:
-  - id: heroine
-    name: "히로인"
-    gender: girl
-    appearance: "long dark hair, amber eyes"
-    outfits_axis: outfit
-    active_outfit: Home
-    reference_image_id: Char_Home_Default
-
 axes:
   outfit:
     - id: Home
       fields:
         label: "실내복"
-        outer: "soft loungewear cardigan"
-        top: "white camisole"
-        bottom: "pleated lounge shorts"
-        legs: "bare legs"
-        feet: "indoor slippers"
-        scene: "Warm sunlit apartment living room, soft afternoon light filtering through sheer curtains, cozy indoor atmosphere."
+        outfit_tags: "soft cardigan, white camisole, pleated lounge shorts"
+        scene_prose: "Warm sunlit apartment living room, soft afternoon light filtering through sheer curtains."
     - id: School
       fields:
         label: "교복"
-        outer: "tailored navy blazer"
-        top: "crisp white blouse, ribbon tie"
-        bottom: "pleated check skirt"
-        legs: "black kneehighs"
-        feet: "brown loafers"
-        scene: "Bright school hallway by tall windows, crisp morning sunlight, gentle depth of field."
+        outfit_tags: "tailored navy blazer, crisp white shirt, ribbon tie, pleated skirt"
+        scene_prose: "Bright school hallway by tall windows, crisp morning sunlight, gentle depth of field."
   emotion:
-    presets: [core6]
-    exclude: [Sad, Surprised]
+    - id: Default
+      fields:
+        framing: "cowboy shot"
+        tags: "calm expression, gentle gaze, looking at viewer"
+        pose_hint: "Relaxed natural posture facing the viewer."
+        when_to_use: "평시 기본 대화 및 자연스러운 대면"
+    - id: Smile
+      fields:
+        framing: "upper body"
+        tags: "warm smile, soft eyes, happy"
+        pose_hint: "Warm welcoming smile with relaxed shoulders."
+        when_to_use: "반가움, 호감, 편안한 미소"
+    - id: Blush
+      fields:
+        framing: "portrait, close-up"
+        tags: "shy, blush, looking to the side, parted lips"
+        pose_hint: "Slightly averting her gaze with flushed cheeks."
+        when_to_use: "수줍음, 설렘, 당황한 반응"
