@@ -64,20 +64,9 @@ export function QueueDrawer({
 }: QueueDrawerProps) {
   if (!open) return null;
 
-  const { counts, lease, paused, recent_jobs, live_progress, live_progress_by_slot } = queue;
+  const { counts, lease, paused, recent_jobs } = queue;
   const activeTotal =
     counts.queued + counts.running + counts.submitting + counts.cancelling + counts.waiting_anchor;
-  const activeProgressList = Object.values(live_progress_by_slot ?? {});
-  const progressList =
-    activeProgressList.length > 0 ? activeProgressList : live_progress ? [live_progress] : [];
-  const progressText =
-    progressList.length > 0
-      ? ` · ${progressList
-          .map((lp) =>
-            lp.max_steps > 0 ? `${lp.slot_id} ${lp.step}/${lp.max_steps}` : `${lp.slot_id} 실행`,
-          )
-          .join(' | ')}`
-      : '';
 
   return (
     <section className="queue-drawer" aria-label="작업 큐 및 로그 모니터">
@@ -85,8 +74,8 @@ export function QueueDrawer({
         <div className="queue-drawer-title">
           <h2>작업 큐 · 실행 로그</h2>
           <span className="queue-drawer-sub num">
-            워커 {lease?.active ? `실행 중 (PID ${lease.pid})` : paused ? '일시정지' : '유휴'}
-            {progressText} · {statusMessage}
+            워커 {lease?.active ? `실행 중 (PID ${lease.pid})` : paused ? '일시정지' : '유휴'} ·{' '}
+            {statusMessage}
           </span>
         </div>
 

@@ -20,7 +20,7 @@ use uibeni_core::{
         WorkerLauncher,
     },
     store::{AtelierStore, CropRect},
-    worker::{ensure_worker_spawned, read_live_progress, run_worker_until_idle, WorkerOptions},
+    worker::{ensure_worker_spawned, run_worker_until_idle, WorkerOptions},
     InitPreset,
 };
 
@@ -470,7 +470,6 @@ fn run(cli: Cli) -> Result<(), String> {
                     ),
                     None => (false, None),
                 };
-            let live_progress = read_live_progress(&dir);
 
             let slots_arr = summary["slots"].as_array().cloned().unwrap_or_default();
             let mut empty_slots = 0usize;
@@ -488,7 +487,6 @@ fn run(cli: Cli) -> Result<(), String> {
                 "workspace_name": summary["workspace_name"],
                 "paused": paused,
                 "lease": lease,
-                "live_progress": live_progress,
                 "total_slots": slots_arr.len(),
                 "locked_slots": locked_slots,
                 "staged_slots": staged_slots,
@@ -714,7 +712,7 @@ fn run(cli: Cli) -> Result<(), String> {
             if let Some(raw_crop) = crop {
                 let rect = parse_crop_arg(&raw_crop)?;
                 selection = store
-                    .set_slot_crop(&slot_id, Some(rect), false)
+                    .set_slot_crop(&slot_id, Some(rect))
                     .map_err(|e| e.to_string())?;
             }
             let worker_started = if promoted > 0 && !store.is_paused().map_err(|e| e.to_string())? {
@@ -740,7 +738,7 @@ fn run(cli: Cli) -> Result<(), String> {
         } => {
             let mut store = AtelierStore::open(&dir).map_err(|e| e.to_string())?;
             if all_locked {
-                let selections = store.unlock_all_locked(false).map_err(|e| e.to_string())?;
+                let selections = store.unlock_all_locked().map_err(|e| e.to_string())?;
                 println!(
                     "{}",
                     serde_json::to_string_pretty(&serde_json::json!({

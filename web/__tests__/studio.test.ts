@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   buildMatrixLayout,
+  buildSlotSections,
   candidateHistory,
   computeRecipeDiff,
   filterSlots,
@@ -274,6 +275,30 @@ describe('boardLogic & slotStatusText', () => {
     expect(reconcileAxisSelection(['outfit'], 'outfit', '')).toEqual({
       rowAxis: '',
       colAxis: '',
+    });
+
+    // Multi-1D disjoint axes (e.g. leman-chronicles: bg_scenes, solo_cgs, heroines_stand)
+    const disjointSlots = [
+      makeSlot('BG_Town', { axis_values: { bg_scenes: 'Town' } }),
+      makeSlot('CG_Intro', { axis_values: { solo_cgs: 'Intro' } }),
+      makeSlot('Stand_A', { axis_values: { heroines_stand: 'A' } }),
+    ];
+    expect(
+      reconcileAxisSelection(['bg_scenes', 'heroines_stand', 'solo_cgs'], '', '', disjointSlots),
+    ).toEqual({ rowAxis: '', colAxis: '' });
+
+    const sections = buildSlotSections(disjointSlots);
+    expect(sections.map((s) => s.title)).toEqual(['bg_scenes', 'solo_cgs', 'heroines_stand']);
+
+    // Mixed 1D + 2D axes picks the co-occurring 2D pair instead of alphabetical first two
+    const mixedSlots = [
+      makeSlot('BG_Town', { axis_values: { bg_scenes: 'Town' } }),
+      makeSlot('Char_Alice_Default', { axis_values: { char: 'Alice', emotion: 'Default' } }),
+      makeSlot('Char_Alice_Smile', { axis_values: { char: 'Alice', emotion: 'Smile' } }),
+    ];
+    expect(reconcileAxisSelection(['bg_scenes', 'char', 'emotion'], '', '', mixedSlots)).toEqual({
+      rowAxis: 'char',
+      colAxis: 'emotion',
     });
   });
 

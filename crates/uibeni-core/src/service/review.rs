@@ -434,8 +434,10 @@ pub fn handle_review(
                 UibeniError::Manifest("stage_pick requires 'candidate_id'".to_string())
             })?;
             let mut store = AtelierStore::open(ws)?;
+            let prev_studio_rev = store.studio_rev()?;
             let resolved_cid = resolve_candidate_id_or_badge(&store, slot_id, raw_cid)?;
             let (selection, promoted) = store.stage_pick(slot_id, &resolved_cid)?;
+            let studio_rev = store.studio_rev()?;
             let worker_started = if promoted > 0 && !store.is_paused()? {
                 launch_worker(ws, runtime, launcher)?
             } else {
@@ -445,6 +447,8 @@ pub fn handle_review(
                 "selection": selection,
                 "promoted_waiting_jobs": promoted,
                 "worker_started": worker_started,
+                "prev_studio_rev": prev_studio_rev,
+                "studio_rev": studio_rev,
             }))
         }
         ReviewAction::Lock => handle_review_lock(ws, req, runtime, launcher),
@@ -478,7 +482,7 @@ pub fn handle_review(
             for raw in &ids {
                 resolved.push(resolve_candidate_id_or_badge(&store, slot_id, raw)?);
             }
-            let rejected = store.reject_candidates(slot_id, &resolved, true)?;
+            let rejected = store.reject_candidates(slot_id, &resolved)?;
             let studio_rev = store.studio_rev()?;
             Ok(json!({
                 "slot_id": slot_id,
@@ -506,15 +510,19 @@ pub fn handle_review(
                 ));
             }
             let mut store = AtelierStore::open(ws)?;
+            let prev_studio_rev = store.studio_rev()?;
             let mut resolved = Vec::with_capacity(ids.len());
             for raw in &ids {
                 resolved.push(resolve_rejected_id_or_badge(&store, slot_id, raw)?);
             }
-            let restored = store.unreject_candidates(slot_id, &resolved, true)?;
+            let restored = store.unreject_candidates(slot_id, &resolved)?;
+            let studio_rev = store.studio_rev()?;
             Ok(json!({
                 "slot_id": slot_id,
                 "restored_count": restored,
                 "selection": store.get_selection(slot_id)?,
+                "prev_studio_rev": prev_studio_rev,
+                "studio_rev": studio_rev,
             }))
         }
         ReviewAction::Reroll => {
@@ -536,8 +544,7 @@ pub fn handle_review(
                     "counts": store.queue_counts(None)?,
                 }));
             };
-            let inserted =
-                store.clear_staged_and_enqueue_batch(&target_slots, &prepared.jobs, true)?;
+            let inserted = store.clear_staged_and_enqueue_batch(&target_slots, &prepared.jobs)?;
             finish_enqueued_batch(
                 ws,
                 &store,
@@ -607,12 +614,13 @@ fn handle_review_lock(
         ));
     }
 
+    let prev_studio_rev = store.studio_rev()?;
     let tx_out = store.apply_review_decision(&ReviewDecisionTxInput {
         locks: locks_map,
         crops: crops_map,
-        by_agent: true,
         ..Default::default()
     })?;
+    let studio_rev = store.studio_rev()?;
     let worker_started = if tx_out.promoted_waiting_jobs > 0 && !store.is_paused()? {
         launch_worker(ws, runtime, launcher)?
     } else {
@@ -624,6 +632,8 @@ fn handle_review_lock(
         "promoted_waiting_jobs": tx_out.promoted_waiting_jobs,
         "worker_started": worker_started,
         "selections": tx_out.selections,
+        "prev_studio_rev": prev_studio_rev,
+        "studio_rev": studio_rev,
     }))
 }
 
@@ -654,14 +664,17 @@ fn handle_review_unlock(ws: &Path, req: &ReviewRequest) -> Result<Value> {
         ));
     }
 
+    let prev_studio_rev = store.studio_rev()?;
     let tx_out = store.apply_review_decision(&ReviewDecisionTxInput {
         unlocks,
-        by_agent: true,
         ..Default::default()
     })?;
+    let studio_rev = store.studio_rev()?;
     Ok(json!({
         "unlocked_count": tx_out.unlocked_count,
         "selections": tx_out.selections,
+        "prev_studio_rev": prev_studio_rev,
+        "studio_rev": studio_rev,
     }))
 }
 
@@ -692,14 +705,17 @@ fn handle_review_unstage(ws: &Path, req: &ReviewRequest) -> Result<Value> {
         ));
     }
 
+    let prev_studio_rev = store.studio_rev()?;
     let tx_out = store.apply_review_decision(&ReviewDecisionTxInput {
         unstages,
-        by_agent: true,
         ..Default::default()
     })?;
+    let studio_rev = store.studio_rev()?;
     Ok(json!({
         "unstaged_count": tx_out.unstaged_count,
         "selections": tx_out.selections,
+        "prev_studio_rev": prev_studio_rev,
+        "studio_rev": studio_rev,
     }))
 }
 
@@ -814,6 +830,7 @@ fn handle_review_decide(
         None
     };
 
+    let prev_studio_rev = store.studio_rev()?;
     let tx_input = ReviewDecisionTxInput {
         unlocks: req.unlocks.clone().unwrap_or_default(),
         unstages: req.unstages.clone().unwrap_or_default(),
@@ -826,9 +843,9 @@ fn handle_review_decide(
             .as_ref()
             .map(|p| p.jobs.clone())
             .unwrap_or_default(),
-        by_agent: true,
     };
     let tx_out = store.apply_review_decision(&tx_input)?;
+    let studio_rev = store.studio_rev()?;
 
     if let Some(ref prepared) = prepared_reroll {
         let reroll_batch = finish_enqueued_batch(
@@ -862,6 +879,8 @@ fn handle_review_decide(
             "worker_started": worker_started,
             "reroll_batch": reroll_batch,
             "selections": tx_out.selections,
+            "prev_studio_rev": prev_studio_rev,
+            "studio_rev": studio_rev,
         }));
     }
 
@@ -882,6 +901,8 @@ fn handle_review_decide(
         "worker_started": worker_started,
         "reroll_batch": Value::Null,
         "selections": tx_out.selections,
+        "prev_studio_rev": prev_studio_rev,
+        "studio_rev": studio_rev,
     }))
 }
 

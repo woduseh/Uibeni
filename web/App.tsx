@@ -18,6 +18,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   buildMatrixLayout,
+  buildSlotSections,
   filterSlots,
   navigateBoardKey,
   reconcileAxisSelection,
@@ -142,8 +143,6 @@ export function App({ client: injectedClient }: AppProps = {}) {
     recentWorkspaces,
     maxAnlas,
     setMaxAnlas,
-    livePreviewBySlot,
-    liveProgressBySlot,
     exportReport,
     setExportReport,
     preflightLoading,
@@ -186,8 +185,8 @@ export function App({ client: injectedClient }: AppProps = {}) {
   useEffect(() => {
     if (!workspaceKey) return;
     const names = axesKey ? axesKey.split('\u0000') : [];
-    setAxisSelection((prev) => reconcileAxisSelection(names, prev.rowAxis, prev.colAxis));
-  }, [workspaceKey, axesKey]);
+    setAxisSelection((prev) => reconcileAxisSelection(names, prev.rowAxis, prev.colAxis, allSlots));
+  }, [workspaceKey, axesKey, allSlots]);
 
   const anyModalOpen = lightboxOpen || exportOpen || preflightOpen;
   const modalToasts = errorMessage
@@ -222,6 +221,10 @@ export function App({ client: injectedClient }: AppProps = {}) {
     if (rowVal && rowAxis) {
       const ids = allSlots.filter((s) => s.axis_values?.[rowAxis] === rowVal).map((s) => s.id);
       return { ids, label: `${rowVal} 행` };
+    }
+    if (activeSlot.group) {
+      const ids = allSlots.filter((s) => s.group === activeSlot.group).map((s) => s.id);
+      return { ids, label: `${activeSlot.group} 그룹` };
     }
     return { ids: [activeSlot.id], label: undefined };
   }, [allSlots, activeSlot, rowAxis]);
@@ -447,7 +450,11 @@ export function App({ client: injectedClient }: AppProps = {}) {
       queueCounts.cancelling +
       queueCounts.waiting_anchor
     : 0;
-  const hasMatrixAxes = Object.keys(axes).length >= 2;
+  const hasGroupedSections = useMemo(
+    () => buildSlotSections(allSlots, allSlots).length > 0,
+    [allSlots],
+  );
+  const hasMatrixAxes = Boolean((rowAxis && colAxis) || hasGroupedSections);
   const hasActiveFilter =
     filter !== 'all' || scope !== 'all' || anchorsOnly || query.trim().length > 0;
   const selectedIdsArray = useMemo(() => Array.from(selectedSlotIds), [selectedSlotIds]);
@@ -918,8 +925,6 @@ export function App({ client: injectedClient }: AppProps = {}) {
             focusedSlotId={focusedSlotId}
             selectedSlotIds={selectedSlotIds}
             previewCandidateBySlot={previewCandidateBySlot}
-            livePreviewBySlot={livePreviewBySlot}
-            liveProgressBySlot={liveProgressBySlot}
             onChangeRowAxis={setRowAxis}
             onChangeColAxis={setColAxis}
             onPreviewCandidate={previewCandidate}
@@ -938,11 +943,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
       {snapshot ? (
         <QueueDrawer
           open={queueDrawerOpen}
-          queue={{
-            ...snapshot.queue,
-            live_progress: Object.values(liveProgressBySlot)[0] ?? null,
-            live_progress_by_slot: liveProgressBySlot,
-          }}
+          queue={snapshot.queue}
           busy={busy}
           statusMessage={statusMessage}
           onQueueAction={(action, discard) => void runQueueAction(action, discard)}
@@ -965,8 +966,6 @@ export function App({ client: injectedClient }: AppProps = {}) {
           autoAdvance={autoAdvance}
           groupSlotCount={activeSlotGroup.ids.length}
           groupLabel={activeSlotGroup.label}
-          livePreview={livePreviewBySlot[activeSlot.id]}
-          slotProgress={liveProgressBySlot[activeSlot.id] ?? null}
           onToggleAutoAdvance={setAutoAdvance}
           onSelectCandidate={(cid) => void handleSelectCandidate(activeSlot, cid)}
           onLock={(cid) => void handleLock(activeSlot, cid)}

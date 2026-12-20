@@ -69,7 +69,6 @@ fn offline() -> RuntimeConfig {
 fn worker_opts() -> WorkerOptions {
     WorkerOptions {
         min_jitter_floor_ms: 0,
-        enable_event_stream: false,
         ..Default::default()
     }
 }

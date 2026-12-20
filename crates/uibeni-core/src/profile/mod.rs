@@ -30,7 +30,7 @@ use crate::{
     error::{Result, UibeniError},
     manifest::{sanitize_workspace_rel_path, validate_identifier, StudioManifest},
     planner::{extract_winner_refs, ResolvedSlot},
-    store::{CropRect, JobParamsOverride},
+    store::{deserialize_optional_crop_rect, CropRect, JobParamsOverride},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -128,26 +128,6 @@ pub struct NovelAiCharacterSpec {
     pub position: Option<Position2D>,
     #[serde(default)]
     pub optional: Option<bool>,
-}
-
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(untagged)]
-enum CropRectInput {
-    Object(CropRect),
-    Tuple([f64; 4]),
-}
-
-fn deserialize_optional_crop_rect<'de, D>(
-    deserializer: D,
-) -> std::result::Result<Option<CropRect>, D::Error>
-where
-    D: serde::Deserializer<'de>,
-{
-    let opt = Option::<CropRectInput>::deserialize(deserializer)?;
-    Ok(opt.map(|input| match input {
-        CropRectInput::Object(rect) => rect,
-        CropRectInput::Tuple([x, y, w, h]) => CropRect { x, y, w, h },
-    }))
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

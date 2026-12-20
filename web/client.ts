@@ -1,38 +1,16 @@
 import {
-  controlBatch,
-  enqueueBatch,
-  explainSlotPlan,
-  exportAtelier,
-  gcAtelier,
-  getInitialWorkspace,
-  initWorkspace,
-  listRejected,
-  loadPlanPreflight,
-  loadStudioSnapshot,
-  lockAllStaged,
-  lockPick,
-  pickAtelierFolder,
-  refineBatch,
-  rejectCandidate,
-  rerollSlot,
-  setCropBatch,
-  setSlotCrop,
-  stagePick,
-  subscribeAtelierChanges,
-  subscribeAtelierJob,
-  subscribeAtelierPreview,
-  subscribeAtelierProgress,
-  subscribeAtelierThumbsReady,
-  unlockSlot,
-  unrejectCandidate,
+  invokeTauri,
+  isTauriRuntime,
+  resolveImageSrc,
+  resolveThumbSrc,
+  rpc,
+  subscribeTauriEvent,
 } from './api';
 import type {
   CropRect,
   ExplainPlanReport,
   ExportReport,
   GcReport,
-  LivePreviewEvent,
-  LiveProgressInfo,
   PreflightSummary,
   RerollOptions,
   StudioCandidateView,
@@ -40,16 +18,11 @@ import type {
   ThumbsReadyItem,
 } from './types';
 
+export { isTauriRuntime, resolveImageSrc, resolveThumbSrc };
+
 export interface StudioEventHandlers {
   onChanged?: (payload: { workspaceDir: string; changedPaths: string[] }) => void;
-  onProgress?: (payload: {
-    workspaceDir: string;
-    progress: LiveProgressInfo | null;
-    slotId?: string | null;
-  }) => void;
-  onPreview?: (payload: { workspaceDir: string; preview: LivePreviewEvent }) => void;
   onThumbsReady?: (payload: { workspaceDir: string; thumbs: ThumbsReadyItem[] }) => void;
-  onJob?: (payload: { workspaceDir: string; job: Record<string, unknown> }) => void;
 }
 
 export interface StudioClient {
@@ -109,82 +82,166 @@ export interface StudioClient {
 export class TauriStudioClient implements StudioClient {
   readonly isDesktop = true;
 
-  getInitialWorkspace() {
-    return getInitialWorkspace();
+  async getInitialWorkspace(): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    return invokeTauri<string | null>('get_initial_workspace_cmd');
   }
 
-  pickFolder() {
-    return pickAtelierFolder();
+  async pickFolder(): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    return invokeTauri<string | null>('pick_folder_cmd');
   }
 
-  loadSnapshot(workspaceDir: string) {
-    return loadStudioSnapshot(workspaceDir);
+  loadSnapshot(workspaceDir: string): Promise<StudioSnapshot> {
+    return rpc<StudioSnapshot>('load_studio_snapshot', { workspace_dir: workspaceDir });
   }
 
   initWorkspace(dir: string, name: string, targetBotDir: string | null, preset: string) {
-    return initWorkspace(dir, name, targetBotDir, preset);
+    return rpc<{ workspace_dir: string; manifest_path: string }>('plan', {
+      action: 'init',
+      workspace_dir: dir,
+      name,
+      ...(targetBotDir ? { target_dir: targetBotDir } : {}),
+      preset,
+    });
   }
 
-  stagePick(workspaceDir: string, slotId: string, candidateId: string) {
-    return stagePick(workspaceDir, slotId, candidateId);
+  async stagePick(workspaceDir: string, slotId: string, candidateId: string): Promise<void> {
+    await rpc('review', {
+      action: 'stage_pick',
+      workspace_dir: workspaceDir,
+      slot_id: slotId,
+      candidate_id: candidateId,
+    });
   }
 
-  lockPick(workspaceDir: string, slotId: string, candidateId: string) {
-    return lockPick(workspaceDir, slotId, candidateId);
+  async lockPick(workspaceDir: string, slotId: string, candidateId: string): Promise<void> {
+    await rpc('review', {
+      action: 'lock',
+      workspace_dir: workspaceDir,
+      slot_id: slotId,
+      candidate_id: candidateId,
+    });
   }
 
   lockAllStaged(workspaceDir: string) {
-    return lockAllStaged(workspaceDir);
+    return rpc<{ locked_count: number; promoted_waiting_jobs: number }>('review', {
+      action: 'lock',
+      workspace_dir: workspaceDir,
+      all_staged: true,
+    });
   }
 
-  unlockSlot(workspaceDir: string, slotId: string) {
-    return unlockSlot(workspaceDir, slotId);
+  async unlockSlot(workspaceDir: string, slotId: string): Promise<void> {
+    await rpc('review', {
+      action: 'unlock',
+      workspace_dir: workspaceDir,
+      slot_id: slotId,
+    });
   }
 
-  setSlotCrop(workspaceDir: string, slotId: string, crop: CropRect | null) {
-    return setSlotCrop(workspaceDir, slotId, crop);
+  async setSlotCrop(workspaceDir: string, slotId: string, crop: CropRect | null): Promise<void> {
+    await rpc('review', {
+      action: 'decide',
+      workspace_dir: workspaceDir,
+      crops: { [slotId]: crop },
+    });
   }
 
-  setCropBatch(workspaceDir: string, slotIds: string[], crop: CropRect | null) {
-    return setCropBatch(workspaceDir, slotIds, crop);
+  async setCropBatch(
+    workspaceDir: string,
+    slotIds: string[],
+    crop: CropRect | null,
+  ): Promise<{ updated_count: number }> {
+    const res = await rpc<{ cropped_count: number }>('review', {
+      action: 'decide',
+      workspace_dir: workspaceDir,
+      crops: Object.fromEntries(slotIds.map((id) => [id, crop])),
+    });
+    return { updated_count: res.cropped_count };
   }
 
-  rejectCandidate(workspaceDir: string, slotId: string, candidateId: string) {
-    return rejectCandidate(workspaceDir, slotId, candidateId);
+  async rejectCandidate(workspaceDir: string, slotId: string, candidateId: string): Promise<void> {
+    await rpc('review', {
+      action: 'reject',
+      workspace_dir: workspaceDir,
+      slot_id: slotId,
+      candidate_id: candidateId,
+    });
   }
 
   unrejectCandidate(workspaceDir: string, slotId: string, candidateId: string) {
-    return unrejectCandidate(workspaceDir, slotId, candidateId);
+    return rpc<{ restored_count: number }>('review', {
+      action: 'unreject',
+      workspace_dir: workspaceDir,
+      slot_id: slotId,
+      candidate_id: candidateId,
+    });
   }
 
   listRejected(workspaceDir: string, slotId: string) {
-    return listRejected(workspaceDir, slotId);
+    return rpc<StudioCandidateView[]>('list_rejected', {
+      workspace_dir: workspaceDir,
+      slot_id: slotId,
+    });
   }
 
-  rerollSlot(workspaceDir: string, slotId: string, options: RerollOptions) {
-    return rerollSlot(workspaceDir, slotId, options);
+  async rerollSlot(workspaceDir: string, slotId: string, options: RerollOptions): Promise<void> {
+    await rpc('review', {
+      action: 'reroll',
+      workspace_dir: workspaceDir,
+      slot_id: slotId,
+      samples_per_slot: options.samplesPerSlot ?? 1,
+      max_anlas: options.maxAnlas,
+      ...(options.seed !== undefined && options.seed !== null ? { seed: options.seed } : {}),
+      ...(options.paramsOverride ? { params_override: options.paramsOverride } : {}),
+    });
   }
 
   enqueueBatch(
     workspaceDir: string,
     options: { slotIds?: string[]; samplesPerSlot?: number; maxAnlas: number; maxImages?: number },
   ) {
-    return enqueueBatch(workspaceDir, options);
+    return rpc<{ enqueued: number; message?: string }>('batch', {
+      action: 'enqueue',
+      workspace_dir: workspaceDir,
+      ...(options.slotIds ? { slot_ids: options.slotIds } : {}),
+      samples_per_slot: options.samplesPerSlot ?? 1,
+      max_anlas: options.maxAnlas,
+      ...(options.maxImages !== undefined ? { max_images: options.maxImages } : {}),
+    });
   }
 
   refineBatch(
     workspaceDir: string,
     options: { slotIds?: string[]; samplesPerSlot?: number; maxAnlas: number; maxImages?: number },
   ) {
-    return refineBatch(workspaceDir, options);
+    return rpc<{ enqueued: number; message?: string }>('batch', {
+      action: 'refine',
+      workspace_dir: workspaceDir,
+      ...(options.slotIds ? { slot_ids: options.slotIds } : {}),
+      samples_per_slot: options.samplesPerSlot ?? 1,
+      max_anlas: options.maxAnlas,
+      ...(options.maxImages !== undefined ? { max_images: options.maxImages } : {}),
+    });
   }
 
   runPreflight(workspaceDir: string, refreshCache = true) {
-    return loadPlanPreflight(workspaceDir, refreshCache);
+    return rpc<PreflightSummary>('plan', {
+      action: 'plan',
+      workspace_dir: workspaceDir,
+      preflight: true,
+      refresh_cache: refreshCache,
+    });
   }
 
   explainSlot(workspaceDir: string, slotId: string) {
-    return explainSlotPlan(workspaceDir, slotId);
+    return rpc<ExplainPlanReport>('plan', {
+      action: 'explain',
+      workspace_dir: workspaceDir,
+      slot_ids: [slotId],
+      lint_tags: true,
+    });
   }
 
   controlBatch(
@@ -192,46 +249,45 @@ export class TauriStudioClient implements StudioClient {
     action: 'pause' | 'resume' | 'cancel' | 'recover',
     opts?: { acknowledgeDiscard?: boolean; slotIds?: string[] },
   ) {
-    return controlBatch(workspaceDir, action, opts);
+    return rpc<Record<string, unknown>>('batch', {
+      action,
+      workspace_dir: workspaceDir,
+      ...(opts?.acknowledgeDiscard !== undefined
+        ? { acknowledge_discard: opts.acknowledgeDiscard }
+        : {}),
+      ...(opts?.slotIds && opts.slotIds.length > 0 ? { slot_ids: opts.slotIds } : {}),
+    });
   }
 
   exportAtelier(
     workspaceDir: string,
     opts: { includeStaged: boolean; dryRun: boolean; force: boolean; pruneOrphans: boolean },
   ) {
-    return exportAtelier(
-      workspaceDir,
-      opts.includeStaged,
-      opts.dryRun,
-      opts.force,
-      opts.pruneOrphans,
-    );
+    return rpc<ExportReport>('export', {
+      workspace_dir: workspaceDir,
+      include_staged: opts.includeStaged,
+      dry_run: opts.dryRun,
+      force: opts.force,
+      prune_orphans: opts.pruneOrphans,
+    });
   }
 
   gcAtelier(workspaceDir: string, dryRun = false) {
-    return gcAtelier(workspaceDir, dryRun);
+    return rpc<GcReport>('review', {
+      action: 'gc',
+      workspace_dir: workspaceDir,
+      dry_run: dryRun,
+    });
   }
 
   async subscribeEvents(handlers: StudioEventHandlers): Promise<(() => void) | null> {
     const unsubs: Array<() => void> = [];
     if (handlers.onChanged) {
-      const fn = await subscribeAtelierChanges(handlers.onChanged);
-      if (fn) unsubs.push(fn);
-    }
-    if (handlers.onProgress) {
-      const fn = await subscribeAtelierProgress(handlers.onProgress);
-      if (fn) unsubs.push(fn);
-    }
-    if (handlers.onPreview) {
-      const fn = await subscribeAtelierPreview(handlers.onPreview);
+      const fn = await subscribeTauriEvent('atelier:changed', handlers.onChanged);
       if (fn) unsubs.push(fn);
     }
     if (handlers.onThumbsReady) {
-      const fn = await subscribeAtelierThumbsReady(handlers.onThumbsReady);
-      if (fn) unsubs.push(fn);
-    }
-    if (handlers.onJob) {
-      const fn = await subscribeAtelierJob(handlers.onJob);
+      const fn = await subscribeTauriEvent('atelier:thumbs-ready', handlers.onThumbsReady);
       if (fn) unsubs.push(fn);
     }
     if (unsubs.length === 0) return null;

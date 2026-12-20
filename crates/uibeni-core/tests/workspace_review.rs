@@ -76,7 +76,6 @@ fn changed_filter_matches_studio_and_does_not_claim_external_assets() {
                 w: 0.5,
                 h: 1.,
             }),
-            false,
         )
         .unwrap();
     assert_eq!(state(), PublishState::Changed);

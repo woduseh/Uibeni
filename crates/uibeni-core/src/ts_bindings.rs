@@ -1,12 +1,10 @@
 use crate::{
     export::{ExportReport, ExportedAssetItem},
-    live_stream::LivePreviewEvent,
     manifest::{SelectionState, SlotRole},
     planner::PreflightIssue,
     profile::PromptLintWarning,
     service::{GcReport, StudioCandidateView, StudioQueueSummary, StudioSlotView, StudioSnapshot},
     store::{CropRect, JobParamsOverride, JobRecord, JobStatus, QueueCounts, WorkerLeaseInfo},
-    worker::LiveProgressInfo,
 };
 use std::{fs, path::PathBuf};
 use ts_rs::{Config, TS};
@@ -21,8 +19,6 @@ fn render_generated_ts() -> String {
         JobParamsOverride::decl(&cfg),
         QueueCounts::decl(&cfg),
         WorkerLeaseInfo::decl(&cfg),
-        LiveProgressInfo::decl(&cfg),
-        LivePreviewEvent::decl(&cfg),
         JobRecord::decl(&cfg),
         StudioCandidateView::decl(&cfg),
         crate::service::PublishState::decl(&cfg),

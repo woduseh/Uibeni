@@ -52,8 +52,6 @@ describe('Studio UI regression suite', () => {
         colAxis="emotion"
         focusedSlotId={null}
         previewCandidateBySlot={{}}
-        livePreviewBySlot={{}}
-        liveProgressBySlot={{}}
         onChangeRowAxis={() => {}}
         onChangeColAxis={() => {}}
         onPreviewCandidate={() => {}}
@@ -373,5 +371,49 @@ describe('Studio UI regression suite', () => {
       maxAnlas: 0,
       maxImages: 80,
     });
+  });
+
+  it('groups multi-1D-axis slots into labeled sections in matrix view without falling back to ungrouped grid', () => {
+    const slots = [
+      makeSlot('BG_Town', {
+        axis_values: { bg_scenes: 'Town' },
+        selection: { state: 'locked', candidate_id: 'c_bg' },
+        candidates: [makeCandidate('c_bg', '#1')],
+      }),
+      makeSlot('CG_Ending', {
+        axis_values: { solo_cgs: 'Ending' },
+        selection: { state: 'staged', candidate_id: 'c_cg' },
+        candidates: [makeCandidate('c_cg', '#1')],
+      }),
+      makeSlot('Icon_Main', { role: 'icon' }),
+    ];
+
+    const { container } = render(
+      <SlotBoard
+        slots={slots}
+        allSlots={slots}
+        axes={{ bg_scenes: ['Town'], solo_cgs: ['Ending'] }}
+        viewMode="matrix"
+        density="m"
+        rowAxis=""
+        colAxis=""
+        focusedSlotId={null}
+        previewCandidateBySlot={{}}
+        onChangeRowAxis={() => {}}
+        onChangeColAxis={() => {}}
+        onPreviewCandidate={() => {}}
+        onFocusSlot={() => {}}
+        onOpenSlot={() => {}}
+      />,
+    );
+
+    const headings = Array.from(container.querySelectorAll('.section-heading')).map((el) =>
+      el.textContent?.trim(),
+    );
+    expect(headings).toEqual([
+      'bg_scenes (1/1 잠금)',
+      'solo_cgs (0/1 잠금)',
+      '단독 · 아이콘 슬롯 (0/1 잠금)',
+    ]);
   });
 });

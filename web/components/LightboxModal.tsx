@@ -19,14 +19,12 @@ import {
   ZoomOut,
 } from 'lucide-react';
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { resolveImageSrc, resolveThumbSrc } from '../api';
 import { candidateHistory, indexCandidateLinks } from '../boardLogic';
+import { resolveImageSrc, resolveThumbSrc } from '../client';
 import { useReviewShortcuts } from '../hooks/useReviewShortcuts';
 import type {
   CropRect,
   ExplainedSlotSpec,
-  LivePreviewEvent,
-  LiveProgressInfo,
   RerollOptions,
   StudioCandidateView,
   StudioSlotView,
@@ -52,8 +50,6 @@ interface LightboxModalProps {
   autoAdvance: boolean;
   groupSlotCount: number;
   groupLabel?: string;
-  livePreview?: LivePreviewEvent;
-  slotProgress?: LiveProgressInfo | null;
   onToggleAutoAdvance: (next: boolean) => void;
   onSelectCandidate: (candidateId: string) => void;
   onLock: (candidateId: string) => void;
@@ -92,8 +88,6 @@ export function LightboxModal({
   autoAdvance,
   groupSlotCount,
   groupLabel,
-  livePreview,
-  slotProgress,
   onToggleAutoAdvance,
   onSelectCandidate,
   onLock,
@@ -231,8 +225,6 @@ export function LightboxModal({
   const isCancelling = slot.active_job_status === 'cancelling';
   const isGenerating =
     slot.active_job_status === 'running' || slot.active_job_status === 'submitting' || isCancelling;
-  const livePreviewSrc =
-    isGenerating && livePreview ? `data:${livePreview.mime};base64,${livePreview.data_b64}` : null;
 
   const isLocked = slot.selection.state === 'locked';
   const lockedId = slot.selection.state === 'locked' ? slot.selection.candidate_id : null;
@@ -392,9 +384,6 @@ export function LightboxModal({
     const pct = ((clientX - bounds.left) / bounds.width) * 100;
     setWipePercent(Math.max(0, Math.min(100, Math.round(pct * 10) / 10)));
   }
-
-  const stepCurrent = livePreview?.step ?? slotProgress?.step ?? 0;
-  const stepMax = livePreview?.max_steps ?? slotProgress?.max_steps ?? 0;
 
   return (
     <dialog
@@ -600,9 +589,7 @@ export function LightboxModal({
         {isGenerating ? (
           <div className="lightbox-live-banner">
             <span className="num">
-              {isCancelling
-                ? '취소 요청됨 · 전송 완료된 결과를 후보로 보존 중'
-                : `실시간 생성 중${stepMax > 0 ? ` · ${stepCurrent}/${stepMax} 스텝` : ''}${slotProgress?.node ? ` (${slotProgress.node})` : ''}`}
+              {isCancelling ? '취소 요청됨 · 전송 완료된 결과를 후보로 보존 중' : '실시간 생성 중'}
             </span>
             {onCancelSlotJob && !isCancelling ? (
               <button
@@ -876,9 +863,7 @@ export function LightboxModal({
                         ? `${refTitle} 미리보기 (Space 떼면 복귀)`
                         : activeCandidate
                           ? `후보 ${activeCandidate.badge}${activeCandidate.stage !== 'final' ? ` · ${activeCandidate.stage}` : ''}${zoom > 1 ? ` · ${zoom.toFixed(1)}×` : ''}`
-                          : livePreviewSrc
-                            ? `라이브 프리뷰 (${stepCurrent}/${stepMax})`
-                            : '생성된 후보 없음'}
+                          : '생성된 후보 없음'}
                     </span>
                     <span className="pane-sub num">
                       {activeCandidate
@@ -905,13 +890,6 @@ export function LightboxModal({
                       <img
                         src={activeSrc}
                         alt={`${slot.id} 후보 ${activeCandidate?.badge ?? ''}`}
-                        draggable={false}
-                        style={zoomTransform}
-                      />
-                    ) : livePreviewSrc ? (
-                      <img
-                        src={livePreviewSrc}
-                        alt={`${slot.id} 실시간 생성 프리뷰`}
                         draggable={false}
                         style={zoomTransform}
                       />

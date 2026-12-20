@@ -2,7 +2,6 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { isSameWorkspaceDir, patchSnapshotThumbs } from '../boardLogic';
 import type { StudioClient } from '../client';
 import type { StudioSnapshot } from '../types';
-import { useAtelierProgress } from './useAtelierProgress';
 
 const RECENT_STORAGE_KEY = 'uibeni.recent_workspaces.v1';
 
@@ -45,15 +44,6 @@ export function useAtelierWorkspace(client: StudioClient, onWorkspaceSwitched: (
   const [workspaceDir, setWorkspaceDir] = useState('');
   const [snapshot, setSnapshot] = useState<StudioSnapshot | null>(null);
   const [recentWorkspaces, setRecentWorkspaces] = useState<string[]>(() => loadRecentWorkspaces());
-
-  const {
-    liveProgressBySlot,
-    livePreviewBySlot,
-    clearProgress,
-    applyPreview,
-    applyProgress,
-    syncProgress,
-  } = useAtelierProgress();
 
   const [loading, setLoading] = useState(false);
   const [statusMessage, setStatusMessage] = useState(
@@ -125,7 +115,6 @@ export function useAtelierWorkspace(client: StudioClient, onWorkspaceSwitched: (
               setErrorMessage(null);
               onWorkspaceSwitchedRef.current();
             }
-            syncProgress(next, switched);
             setSnapshot(next);
             if (read.visible) {
               setWorkspaceDir(next.workspace_dir);
@@ -151,7 +140,7 @@ export function useAtelierWorkspace(client: StudioClient, onWorkspaceSwitched: (
       })();
       return read.result;
     },
-    [client, syncProgress],
+    [client],
   );
 
   useEffect(() => {
@@ -170,23 +159,9 @@ export function useAtelierWorkspace(client: StudioClient, onWorkspaceSwitched: (
         onChanged: ({ workspaceDir }) => {
           if (accepts(workspaceDir)) void refreshWorkspace(workspaceDir, true);
         },
-        onProgress: ({ workspaceDir, progress, slotId }) => {
-          if (!accepts(workspaceDir)) return;
-          if (progress) applyProgress(progress);
-          else clearProgress(slotId);
-        },
-        onPreview: ({ workspaceDir, preview }) => {
-          if (accepts(workspaceDir)) applyPreview(preview);
-        },
         onThumbsReady: ({ workspaceDir, thumbs }) => {
           if (accepts(workspaceDir)) {
             setSnapshot((prev) => (prev ? patchSnapshotThumbs(prev, thumbs) : prev));
-          }
-        },
-        onJob: ({ workspaceDir, job }) => {
-          if (!accepts(workspaceDir) || typeof job.slot_id !== 'string') return;
-          if (['completed', 'failed', 'cancelled', 'uncertain'].includes(String(job.status))) {
-            clearProgress(job.slot_id, typeof job.job_id === 'string' ? job.job_id : undefined);
           }
         },
       })
@@ -201,7 +176,7 @@ export function useAtelierWorkspace(client: StudioClient, onWorkspaceSwitched: (
       active.current = null;
       unlisten?.();
     };
-  }, [client, refreshWorkspace, applyProgress, applyPreview, clearProgress]);
+  }, [client, refreshWorkspace]);
 
   const refreshAfterWrite = useCallback(() => {
     const dir = currentDir();
@@ -223,9 +198,6 @@ export function useAtelierWorkspace(client: StudioClient, onWorkspaceSwitched: (
     setStatusMessage,
     errorMessage,
     setErrorMessage,
-    liveProgressBySlot,
-    livePreviewBySlot,
-    clearProgress,
     refreshWorkspace,
     refreshAfterWrite,
   };

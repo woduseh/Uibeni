@@ -223,13 +223,11 @@ impl AtelierStore {
         &mut self,
         clear_slots: &[String],
         jobs: &[NewJobInput],
-        by_agent: bool,
     ) -> Result<Vec<JobRecord>> {
         let now = now_epoch_ms();
         let tx = self.write_tx()?;
         let mut mutated = false;
 
-        let actor = if by_agent { "agent" } else { "user" };
         for slot_id in clear_slots {
             let current = get_selection_in_tx(&tx, slot_id)?;
             if matches!(
@@ -237,9 +235,9 @@ impl AtelierStore {
                 SelectionState::Staged { .. } | SelectionState::Locked { .. }
             ) {
                 tx.execute(
-                    "UPDATE selections SET state = 'empty', candidate_id = NULL, updated_by = ?1, updated_at = ?2
-                     WHERE slot_id = ?3",
-                    params![actor, now, slot_id],
+                    "UPDATE selections SET state = 'empty', candidate_id = NULL, updated_by = 'user', updated_at = ?1
+                     WHERE slot_id = ?2",
+                    params![now, slot_id],
                 )?;
                 mutated = true;
             }
@@ -251,9 +249,9 @@ impl AtelierStore {
                 let current = get_selection_in_tx(&tx, &job.slot_id)?;
                 if matches!(current.state, SelectionState::Locked { .. }) {
                     tx.execute(
-                        "UPDATE selections SET state = 'staged', updated_by = ?1, updated_at = ?2
-                         WHERE slot_id = ?3",
-                        params![actor, now, job.slot_id],
+                        "UPDATE selections SET state = 'staged', updated_by = 'user', updated_at = ?1
+                         WHERE slot_id = ?2",
+                        params![now, job.slot_id],
                     )?;
                     mutated = true;
                 }

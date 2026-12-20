@@ -49,9 +49,6 @@ export function useAtelierSession({ client, onWorkspaceSwitched }: UseAtelierSes
     setStatusMessage,
     errorMessage,
     setErrorMessage,
-    liveProgressBySlot,
-    livePreviewBySlot,
-    clearProgress,
     refreshWorkspace,
     refreshAfterWrite,
   } = useAtelierWorkspace(client, () => {
@@ -434,7 +431,6 @@ export function useAtelierSession({ client, onWorkspaceSwitched }: UseAtelierSes
         (dir) => client.controlBatch(dir, 'cancel', { slotIds: [slotId] }),
         (res) => {
           const draining = Number(res.draining_running ?? 0);
-          if (draining === 0) clearProgress(slotId);
           pushToast(
             draining > 0
               ? `${slotId} 취소 요청됨 · 이미 전송된 NovelAI 결과는 후보로 보존해요.`
@@ -444,7 +440,7 @@ export function useAtelierSession({ client, onWorkspaceSwitched }: UseAtelierSes
         },
       );
     },
-    [client, clearProgress, mutate, pushToast],
+    [client, mutate, pushToast],
   );
 
   const runQueueAction = useCallback(
@@ -454,7 +450,6 @@ export function useAtelierSession({ client, onWorkspaceSwitched }: UseAtelierSes
         (res) => {
           if (action === 'cancel') {
             const draining = Number(res.draining_running ?? 0);
-            if (draining === 0) clearProgress();
             const pending = Number(res.cancelled_pending ?? 0);
             const running = Number(res.cancelled_running ?? 0);
             pushToast(
@@ -484,7 +479,7 @@ export function useAtelierSession({ client, onWorkspaceSwitched }: UseAtelierSes
         },
       );
     },
-    [client, clearProgress, mutate, pushToast],
+    [client, mutate, pushToast],
   );
 
   const runGc = useCallback(async () => {
@@ -527,8 +522,6 @@ export function useAtelierSession({ client, onWorkspaceSwitched }: UseAtelierSes
     recentWorkspaces,
     maxAnlas,
     setMaxAnlas,
-    livePreviewBySlot,
-    liveProgressBySlot,
     exportReport,
     setExportReport,
     preflightLoading,

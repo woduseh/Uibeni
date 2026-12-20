@@ -6,8 +6,6 @@ export type {
   JobParamsOverride,
   JobRecord,
   JobStatus,
-  LivePreviewEvent,
-  LiveProgressInfo,
   PreflightIssue,
   PromptLintWarning,
   QueueCounts,

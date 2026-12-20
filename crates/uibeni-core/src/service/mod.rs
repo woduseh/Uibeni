@@ -9,8 +9,7 @@ pub mod studio;
 pub use batch::{handle_batch, BatchRequest};
 pub use commands::{
     dispatch_batch_command, dispatch_env_command, dispatch_plan_command, dispatch_review_command,
-    BatchAction, BatchCommand, EnvAction, EnvCommand, EnvRequest, ExportRequest, PlanCommand,
-    ReviewAction, ReviewCommand,
+    BatchAction, BatchCommand, EnvCommand, ExportRequest, PlanCommand, ReviewAction, ReviewCommand,
 };
 pub use plan::{
     handle_explain_plan, handle_explain_plan_cached, handle_plan, handle_plan_cached,
@@ -128,16 +127,20 @@ fn probe_comfyui_status(comfy_url: &str, runtime: &RuntimeConfig) -> Value {
     }
 }
 
-pub fn handle_env(req: &EnvRequest, runtime: &RuntimeConfig) -> Result<Value> {
-    let comfy_url = match req.comfyui_url.as_deref() {
+pub fn handle_env(cmd: &EnvCommand, runtime: &RuntimeConfig) -> Result<Value> {
+    let raw_url = match cmd {
+        EnvCommand::Status { comfyui_url, .. } | EnvCommand::InspectComfyui { comfyui_url, .. } => {
+            comfyui_url.as_deref()
+        }
+    };
+    let comfy_url = match raw_url {
         Some(raw) if !raw.trim().is_empty() => validate_http_base_url(raw)?,
         _ => runtime.comfyui_url.clone(),
     };
 
-    match req.action {
-        EnvAction::Status => {
-            let target = req
-                .target
+    match cmd {
+        EnvCommand::Status { target, .. } => {
+            let target = target
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
@@ -191,10 +194,10 @@ pub fn handle_env(req: &EnvRequest, runtime: &RuntimeConfig) -> Result<Value> {
                 "comfyui": comfy_json,
             }))
         }
-        EnvAction::InspectComfyui => {
+        EnvCommand::InspectComfyui { node_classes, .. } => {
             let comfy_client =
                 ComfyUiClient::new(comfy_url, runtime.comfyui_auth_header.clone(), 30_000);
-            let report = comfy_client.inspect_environment(req.node_classes.as_deref())?;
+            let report = comfy_client.inspect_environment(node_classes.as_deref())?;
             Ok(serde_json::to_value(report)?)
         }
     }
@@ -392,10 +395,9 @@ mod tests {
         let runtime = RuntimeConfig::for_tests(nai_url, Some("pst-test-token".into()), comfy_url);
 
         let nai_only = handle_env(
-            &EnvRequest {
-                action: EnvAction::Status,
+            &EnvCommand::Status {
                 target: Some("novelai".into()),
-                ..Default::default()
+                comfyui_url: None,
             },
             &runtime,
         )
@@ -406,10 +408,9 @@ mod tests {
         assert_eq!(comfy_hits.load(Ordering::SeqCst), 0);
 
         let comfy_only = handle_env(
-            &EnvRequest {
-                action: EnvAction::Status,
+            &EnvCommand::Status {
                 target: Some("comfyui".into()),
-                ..Default::default()
+                comfyui_url: None,
             },
             &runtime,
         )
@@ -420,10 +421,9 @@ mod tests {
         assert_eq!(comfy_hits.load(Ordering::SeqCst), 1);
 
         let bad_target = handle_env(
-            &EnvRequest {
-                action: EnvAction::Status,
+            &EnvCommand::Status {
                 target: Some("unknown".into()),
-                ..Default::default()
+                comfyui_url: None,
             },
             &runtime,
         )
@@ -1006,11 +1006,12 @@ slots:
         .unwrap();
         assert_eq!(rev_out["restored_count"], json!(1));
 
-        let rpc_out = dispatch_rpc(RpcRequest::UnrejectCandidate {
+        let rpc_out = dispatch_rpc(RpcRequest::Review(Box::new(ReviewCommand::Unreject {
             workspace_dir: ws_str,
             slot_id: "Char_Home_Default".into(),
-            candidate_id: "#X1".into(),
-        })
+            candidate_id: Some("#X1".into()),
+            candidate_ids: None,
+        })))
         .unwrap();
         assert_eq!(rpc_out["restored_count"], json!(1));
 

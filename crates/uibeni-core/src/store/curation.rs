@@ -21,7 +21,6 @@ impl AtelierStore {
         input: &ReviewDecisionTxInput,
     ) -> Result<ReviewDecisionTxOutput> {
         let now = now_epoch_ms();
-        let actor = if input.by_agent { "agent" } else { "user" };
         let tx = self.write_tx()?;
 
         let mut affected_slots: BTreeSet<&str> = BTreeSet::new();
@@ -249,9 +248,9 @@ impl AtelierStore {
             let current = get_selection_in_tx(&tx, slot_id)?;
             if let SelectionState::Locked { candidate_id } = current.state {
                 tx.execute(
-                    "UPDATE selections SET state = 'staged', candidate_id = ?1, updated_by = ?2, updated_at = ?3
-                     WHERE slot_id = ?4",
-                    params![candidate_id, actor, now, slot_id],
+                    "UPDATE selections SET state = 'staged', candidate_id = ?1, updated_by = 'user', updated_at = ?2
+                     WHERE slot_id = ?3",
+                    params![candidate_id, now, slot_id],
                 )?;
                 unlocked_count += 1;
             }
@@ -265,9 +264,9 @@ impl AtelierStore {
                 SelectionState::Staged { .. } | SelectionState::Locked { .. }
             ) {
                 tx.execute(
-                    "UPDATE selections SET state = 'empty', candidate_id = NULL, updated_by = ?1, updated_at = ?2
-                     WHERE slot_id = ?3",
-                    params![actor, now, slot_id],
+                    "UPDATE selections SET state = 'empty', candidate_id = NULL, updated_by = 'user', updated_at = ?1
+                     WHERE slot_id = ?2",
+                    params![now, slot_id],
                 )?;
                 unstaged_count += 1;
             }
@@ -296,9 +295,9 @@ impl AtelierStore {
                 && !resolved_locks.contains_key(slot_id)
             {
                 tx.execute(
-                    "UPDATE selections SET state = 'empty', candidate_id = NULL, updated_by = ?1, updated_at = ?2
-                     WHERE slot_id = ?3",
-                    params![actor, now, slot_id],
+                    "UPDATE selections SET state = 'empty', candidate_id = NULL, updated_by = 'user', updated_at = ?1
+                     WHERE slot_id = ?2",
+                    params![now, slot_id],
                 )?;
             }
         }
@@ -310,13 +309,13 @@ impl AtelierStore {
             }
             tx.execute(
                 "INSERT INTO selections (slot_id, state, candidate_id, crop_json, updated_by, updated_at)
-                 VALUES (?1, 'staged', ?2, NULL, ?3, ?4)
+                 VALUES (?1, 'staged', ?2, NULL, 'user', ?3)
                  ON CONFLICT(slot_id) DO UPDATE SET
                    state = 'staged',
                    candidate_id = excluded.candidate_id,
-                   updated_by = excluded.updated_by,
+                   updated_by = 'user',
                    updated_at = excluded.updated_at",
-                params![slot_id, cid, actor, now],
+                params![slot_id, cid, now],
             )?;
             staged_count += 1;
         }
@@ -325,13 +324,13 @@ impl AtelierStore {
         for (slot_id, cid) in &resolved_locks {
             tx.execute(
                 "INSERT INTO selections (slot_id, state, candidate_id, crop_json, updated_by, updated_at)
-                 VALUES (?1, 'locked', ?2, NULL, ?3, ?4)
+                 VALUES (?1, 'locked', ?2, NULL, 'user', ?3)
                  ON CONFLICT(slot_id) DO UPDATE SET
                    state = 'locked',
                    candidate_id = excluded.candidate_id,
-                   updated_by = excluded.updated_by,
+                   updated_by = 'user',
                    updated_at = excluded.updated_at",
-                params![slot_id, cid, actor, now],
+                params![slot_id, cid, now],
             )?;
             locked_count += 1;
         }
@@ -347,12 +346,12 @@ impl AtelierStore {
             };
             tx.execute(
                 "INSERT INTO selections (slot_id, state, candidate_id, crop_json, updated_by, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 VALUES (?1, ?2, ?3, ?4, 'user', ?5)
                  ON CONFLICT(slot_id) DO UPDATE SET
                    crop_json = excluded.crop_json,
-                   updated_by = excluded.updated_by,
+                   updated_by = 'user',
                    updated_at = excluded.updated_at",
-                params![slot_id, state_str, cand_id, crop_json, actor, now],
+                params![slot_id, state_str, cand_id, crop_json, now],
             )?;
             cropped_count += 1;
         }
@@ -364,9 +363,9 @@ impl AtelierStore {
                 SelectionState::Staged { .. } | SelectionState::Locked { .. }
             ) {
                 tx.execute(
-                    "UPDATE selections SET state = 'empty', candidate_id = NULL, updated_by = ?1, updated_at = ?2
-                     WHERE slot_id = ?3",
-                    params![actor, now, slot_id],
+                    "UPDATE selections SET state = 'empty', candidate_id = NULL, updated_by = 'user', updated_at = ?1
+                     WHERE slot_id = ?2",
+                    params![now, slot_id],
                 )?;
             }
         }
@@ -474,22 +473,6 @@ impl AtelierStore {
         }
         tx.commit()?;
         Ok((results, promoted))
-    }
-
-    pub fn update_candidate_metrics(&mut self, updates: &[(String, u64, f32)]) -> Result<usize> {
-        if updates.is_empty() {
-            return Ok(0);
-        }
-        let tx = self.write_tx()?;
-        let mut changed = 0usize;
-        for (cid, dhash, sharpness) in updates {
-            changed += tx.execute(
-                "UPDATE candidates SET dhash = ?1, sharpness = ?2 WHERE id = ?3",
-                params![*dhash as i64, f64::from(*sharpness), cid],
-            )?;
-        }
-        tx.commit()?;
-        Ok(changed)
     }
 
     pub fn list_all_candidates(
@@ -673,7 +656,7 @@ impl AtelierStore {
         let row = self
             .conn
             .query_row(
-                "SELECT slot_id, state, candidate_id, crop_json, updated_by, updated_at
+                "SELECT slot_id, state, candidate_id, crop_json, updated_at
                  FROM selections WHERE slot_id = ?1",
                 params![slot_id],
                 row_to_selection,
@@ -684,7 +667,7 @@ impl AtelierStore {
 
     pub fn list_selections(&self) -> Result<BTreeMap<String, SelectionRecord>> {
         let mut stmt = self.conn.prepare(
-            "SELECT slot_id, state, candidate_id, crop_json, updated_by, updated_at FROM selections",
+            "SELECT slot_id, state, candidate_id, crop_json, updated_at FROM selections",
         )?;
         let rows = stmt.query_map([], row_to_selection)?;
         let mut map = BTreeMap::new();
@@ -757,17 +740,7 @@ impl AtelierStore {
         slot_id: &str,
         candidate_id: &str,
     ) -> Result<(SelectionRecord, usize)> {
-        self.lock_pick_with_actor(slot_id, candidate_id, false)
-    }
-
-    pub fn lock_pick_with_actor(
-        &mut self,
-        slot_id: &str,
-        candidate_id: &str,
-        by_agent: bool,
-    ) -> Result<(SelectionRecord, usize)> {
         let now = now_epoch_ms();
-        let actor = if by_agent { "agent" } else { "user" };
         let tx = self.write_tx()?;
         let cand = get_candidate_in_tx(&tx, candidate_id)?.ok_or_else(|| {
             UibeniError::NotFound(format!("candidate '{candidate_id}' not found"))
@@ -785,13 +758,13 @@ impl AtelierStore {
         }
         tx.execute(
             "INSERT INTO selections (slot_id, state, candidate_id, crop_json, updated_by, updated_at)
-             VALUES (?1, 'locked', ?2, NULL, ?3, ?4)
+             VALUES (?1, 'locked', ?2, NULL, 'user', ?3)
              ON CONFLICT(slot_id) DO UPDATE SET
                state = 'locked',
                candidate_id = excluded.candidate_id,
-               updated_by = excluded.updated_by,
+               updated_by = 'user',
                updated_at = excluded.updated_at",
-            params![slot_id, candidate_id, actor, now],
+            params![slot_id, candidate_id, now],
         )?;
         let (promoted, _) = reconcile_waiting_and_queued_in_tx(&tx, now)?;
         bump_studio_rev_in_tx(&tx)?;
@@ -801,15 +774,7 @@ impl AtelierStore {
     }
 
     pub fn lock_all_staged(&mut self) -> Result<(Vec<SelectionRecord>, usize)> {
-        self.lock_all_staged_with_actor(false)
-    }
-
-    pub fn lock_all_staged_with_actor(
-        &mut self,
-        by_agent: bool,
-    ) -> Result<(Vec<SelectionRecord>, usize)> {
         let now = now_epoch_ms();
-        let actor = if by_agent { "agent" } else { "user" };
         let tx = self.write_tx()?;
         let staged_ids: Vec<String> = {
             let mut stmt = tx.prepare(
@@ -829,9 +794,9 @@ impl AtelierStore {
 
         tx.execute(
             "UPDATE selections
-             SET state = 'locked', updated_by = ?1, updated_at = ?2
+             SET state = 'locked', updated_by = 'user', updated_at = ?1
              WHERE state = 'staged' AND candidate_id IS NOT NULL",
-            params![actor, now],
+            params![now],
         )?;
         let (promoted, _) = reconcile_waiting_and_queued_in_tx(&tx, now)?;
         bump_studio_rev_in_tx(&tx)?;
@@ -845,24 +810,15 @@ impl AtelierStore {
     }
 
     pub fn unlock_slot(&mut self, slot_id: &str) -> Result<SelectionRecord> {
-        self.unlock_slot_with_actor(slot_id, false)
-    }
-
-    pub fn unlock_slot_with_actor(
-        &mut self,
-        slot_id: &str,
-        by_agent: bool,
-    ) -> Result<SelectionRecord> {
         let now = now_epoch_ms();
-        let actor = if by_agent { "agent" } else { "user" };
         let tx = self.write_tx()?;
         let current = get_selection_in_tx(&tx, slot_id)?;
         match current.state {
             SelectionState::Locked { candidate_id } => {
                 tx.execute(
-                    "UPDATE selections SET state = 'staged', candidate_id = ?1, updated_by = ?2, updated_at = ?3
-                     WHERE slot_id = ?4",
-                    params![candidate_id, actor, now, slot_id],
+                    "UPDATE selections SET state = 'staged', candidate_id = ?1, updated_by = 'user', updated_at = ?2
+                     WHERE slot_id = ?3",
+                    params![candidate_id, now, slot_id],
                 )?;
                 bump_studio_rev_in_tx(&tx)?;
             }
@@ -873,9 +829,8 @@ impl AtelierStore {
         Ok(updated)
     }
 
-    pub fn unlock_all_locked(&mut self, by_agent: bool) -> Result<Vec<SelectionRecord>> {
+    pub fn unlock_all_locked(&mut self) -> Result<Vec<SelectionRecord>> {
         let now = now_epoch_ms();
-        let actor = if by_agent { "agent" } else { "user" };
         let tx = self.write_tx()?;
         let locked_ids: Vec<String> = {
             let mut stmt = tx.prepare(
@@ -895,9 +850,9 @@ impl AtelierStore {
 
         tx.execute(
             "UPDATE selections
-             SET state = 'staged', updated_by = ?1, updated_at = ?2
+             SET state = 'staged', updated_by = 'user', updated_at = ?1
              WHERE state = 'locked' AND candidate_id IS NOT NULL",
-            params![actor, now],
+            params![now],
         )?;
         bump_studio_rev_in_tx(&tx)?;
 
@@ -929,12 +884,7 @@ impl AtelierStore {
         Ok(())
     }
 
-    pub fn reject_candidates(
-        &mut self,
-        slot_id: &str,
-        candidate_ids: &[String],
-        by_agent: bool,
-    ) -> Result<usize> {
+    pub fn reject_candidates(&mut self, slot_id: &str, candidate_ids: &[String]) -> Result<usize> {
         let now = now_epoch_ms();
         let tx = self.write_tx()?;
         let current = get_selection_in_tx(&tx, slot_id)?;
@@ -975,9 +925,9 @@ impl AtelierStore {
         }
         if reset_staged {
             tx.execute(
-                "UPDATE selections SET state = 'empty', candidate_id = NULL, updated_by = ?1, updated_at = ?2
-                 WHERE slot_id = ?3",
-                params![if by_agent { "agent" } else { "user" }, now, slot_id],
+                "UPDATE selections SET state = 'empty', candidate_id = NULL, updated_by = 'user', updated_at = ?1
+                 WHERE slot_id = ?2",
+                params![now, slot_id],
             )?;
             let _ = reconcile_waiting_and_queued_in_tx(&tx, now)?;
         }
@@ -992,7 +942,6 @@ impl AtelierStore {
         &mut self,
         slot_id: &str,
         candidate_ids: &[String],
-        _by_agent: bool,
     ) -> Result<usize> {
         let rt_dir = self.runtime_dir();
         let tx = self.write_tx()?;
@@ -1032,9 +981,8 @@ impl AtelierStore {
         &mut self,
         slot_id: &str,
         crop: Option<CropRect>,
-        by_agent: bool,
     ) -> Result<SelectionRecord> {
-        let mut results = self.set_slot_crop_batch(&[slot_id.to_string()], crop, by_agent)?;
+        let mut results = self.set_slot_crop_batch(&[slot_id.to_string()], crop)?;
         Ok(results.remove(0))
     }
 
@@ -1042,7 +990,6 @@ impl AtelierStore {
         &mut self,
         slot_ids: &[String],
         crop: Option<CropRect>,
-        by_agent: bool,
     ) -> Result<Vec<SelectionRecord>> {
         if let Some(ref rect) = crop {
             rect.validate()?;
@@ -1052,7 +999,6 @@ impl AtelierStore {
         }
         let crop_json = crop.as_ref().map(serde_json::to_string).transpose()?;
         let now = now_epoch_ms();
-        let actor = if by_agent { "agent" } else { "user" };
         let tx = self.write_tx()?;
 
         let mut currents = Vec::with_capacity(slot_ids.len());
@@ -1070,12 +1016,12 @@ impl AtelierStore {
             };
             tx.execute(
                 "INSERT INTO selections (slot_id, state, candidate_id, crop_json, updated_by, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 VALUES (?1, ?2, ?3, ?4, 'user', ?5)
                  ON CONFLICT(slot_id) DO UPDATE SET
                    crop_json = excluded.crop_json,
-                   updated_by = excluded.updated_by,
+                   updated_by = 'user',
                    updated_at = excluded.updated_at",
-                params![slot_id, state_str, cand_id, crop_json, actor, now],
+                params![slot_id, state_str, cand_id, crop_json, now],
             )?;
             updated.push(get_selection_in_tx(&tx, slot_id)?);
         }

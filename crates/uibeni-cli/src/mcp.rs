@@ -439,6 +439,7 @@ pub fn tool_definitions() -> Value {
                     "slot_ids": { "type": "array", "items": { "type": "string" }, "description": "action=plan|explain: 특정 슬롯 ID 목록만 선택 점검" },
                     "slot_filter": { "type": "string", "description": "선택적 슬롯 ID 부분 문자열 필터" },
                     "preflight": { "type": "boolean", "description": "action=plan 전용: true 시 정적 @image 파일, 바인딩 반영 후 ComfyUI 노드·모델 실존 여부, 프롬프트 린트를 사전 점검" },
+                    "refresh_cache": { "type": "boolean", "description": "action=plan 전용: true 시 인메모리 공방 캐시를 비우고 매니페스트·프로필·ComfyUI 스키마를 다시 읽음" },
                     "lint_tags": { "type": "boolean", "description": "action=explain 전용: 태그 구두점 오타·가중치 블록 닫힘·긍정/부정 충돌 검사 실행 여부 (기본 true)" }
                 },
                 "required": ["workspace_dir"],
@@ -1525,94 +1526,12 @@ mod tests {
             store::{CropRect, JobParamsOverride},
         };
 
-        macro_rules! enum_field_extractor {
-            (
-                $fn_name:ident,
-                $ty:ident,
-                { $( $variant:ident ($action:literal) { $( $field:ident ),* $(,)? } ),* $(,)? }
-            ) => {
-                fn $fn_name(cmd: &$ty) -> (&'static str, &'static [&'static str]) {
-                    match cmd {
-                        $(
-                            $ty::$variant { $( $field: _ ),* } => (
-                                $action,
-                                &[ $( stringify!($field) ),* ],
-                            ),
-                        )*
-                    }
-                }
-            };
-        }
-
         macro_rules! struct_field_set {
             ($val:expr, $ty:ident { $( $field:ident ),* $(,)? }) => {{
                 let $ty { $( $field: _ ),* } = $val;
                 BTreeSet::from([ $( stringify!($field) ),* ])
             }};
         }
-
-        enum_field_extractor!(env_fields, EnvCommand, {
-            Status("status") { target, comfyui_url },
-            InspectComfyui("inspect_comfyui") { comfyui_url, node_classes },
-        });
-
-        enum_field_extractor!(plan_fields, PlanCommand, {
-            Init("init") { workspace_dir, name, target_dir, preset },
-            Doctor("doctor") { workspace_dir },
-            Plan("plan") { workspace_dir, profile, slot_id, slot_ids, slot_filter, preflight },
-            Explain("explain") { workspace_dir, profile, slot_id, slot_ids, slot_filter, lint_tags },
-        });
-
-        enum_field_extractor!(batch_fields, BatchCommand, {
-            Enqueue("enqueue") {
-                workspace_dir, profile, slot_id, slot_ids, samples_per_slot, max_anlas, max_images,
-                wait_ms, stage, seed, slot_seeds, params_override, vars_override,
-                bindings_override, auto_stage, auto_lock
-            },
-            Refine("refine") {
-                workspace_dir, profile, slot_id, slot_ids, samples_per_slot, max_anlas, max_images,
-                wait_ms, seed, slot_seeds, params_override, vars_override, bindings_override,
-                auto_stage, auto_lock
-            },
-            Status("status") { workspace_dir, batch_id, slot_id, slot_ids, status, limit },
-            Pause("pause") { workspace_dir, batch_id },
-            Resume("resume") { workspace_dir, batch_id },
-            Cancel("cancel") { workspace_dir, batch_id, slot_id, slot_ids },
-            Recover("recover") { workspace_dir, batch_id, slot_id, slot_ids, acknowledge_discard },
-        });
-
-        enum_field_extractor!(review_fields, ReviewCommand, {
-            Summary("summary") { workspace_dir, slot_id, slot_ids, slot_filter, include_rejected, compact, changed_only, affected_by, offset, limit },
-            ContactSheet("contact_sheet") {
-                workspace_dir, slot_id, slot_ids, slot_filter, max_slots_per_sheet,
-                include_rejected, inline_image
-            },
-            StagePick("stage_pick") { workspace_dir, slot_id, candidate_id },
-            Lock("lock") {
-                workspace_dir, all_staged, slot_id, slot_ids, candidate_id, locks, crop, clear_crop, crops
-            },
-            Unlock("unlock") { workspace_dir, all_locked, slot_id, slot_ids },
-            Unstage("unstage") { workspace_dir, all_staged, slot_id, slot_ids },
-            Inspect("inspect") { workspace_dir, slot_id, slot_ids, candidate_id, inline_image },
-            Gc("gc") { workspace_dir, dry_run },
-            Reject("reject") { workspace_dir, slot_id, candidate_id, candidate_ids },
-            Unreject("unreject") { workspace_dir, slot_id, candidate_id, candidate_ids },
-            Reroll("reroll") {
-                workspace_dir, slot_id, slot_ids, profile, samples_per_slot, max_anlas, max_images,
-                wait_ms, seed, slot_seeds, params_override, vars_override, bindings_override,
-                auto_stage, auto_lock
-            },
-            Decide("decide") {
-                workspace_dir, picks, locks, unlocks, unstages, crops, rejects, reroll_slots, profile,
-                samples_per_slot, max_anlas, max_images, wait_ms, seed, slot_seeds,
-                params_override, vars_override, bindings_override, auto_stage, auto_lock
-            },
-            PrepareEdit("prepare_edit") { workspace_dir, slot_id, slot_ids, candidate_id, stage_dir },
-            Ingest("ingest") {
-                workspace_dir, ingests, slot_id, image_path, parent_candidate_id, ref_slot_id,
-                instruction, backend, match_anchor_canvas, canvas_fit, auto_stage, auto_lock
-            },
-        });
 
         let export_fields = struct_field_set!(
             ExportRequest::default(),
@@ -1731,24 +1650,33 @@ mod tests {
             fields
         }
 
-        let expected_env_fields =
-            collect_enum_fields::<EnvCommand, _>("uibeni_env", minimal_bases, env_fields);
+        let expected_env_fields = collect_enum_fields::<EnvCommand, _>(
+            "uibeni_env",
+            minimal_bases,
+            EnvCommand::action_and_fields,
+        );
         assert_strict_object_schema(
             "uibeni_env.inputSchema",
             &tool_by_name("uibeni_env")["inputSchema"],
             &expected_env_fields,
         );
 
-        let expected_plan_fields =
-            collect_enum_fields::<PlanCommand, _>("uibeni_plan", minimal_bases, plan_fields);
+        let expected_plan_fields = collect_enum_fields::<PlanCommand, _>(
+            "uibeni_plan",
+            minimal_bases,
+            PlanCommand::action_and_fields,
+        );
         assert_strict_object_schema(
             "uibeni_plan.inputSchema",
             &tool_by_name("uibeni_plan")["inputSchema"],
             &expected_plan_fields,
         );
 
-        let expected_batch_fields =
-            collect_enum_fields::<BatchCommand, _>("uibeni_batch", minimal_bases, batch_fields);
+        let expected_batch_fields = collect_enum_fields::<BatchCommand, _>(
+            "uibeni_batch",
+            minimal_bases,
+            BatchCommand::action_and_fields,
+        );
         let batch_schema = &tool_by_name("uibeni_batch")["inputSchema"];
         assert_strict_object_schema(
             "uibeni_batch.inputSchema",
@@ -1761,8 +1689,11 @@ mod tests {
             &params_override_fields,
         );
 
-        let expected_review_fields =
-            collect_enum_fields::<ReviewCommand, _>("uibeni_review", minimal_bases, review_fields);
+        let expected_review_fields = collect_enum_fields::<ReviewCommand, _>(
+            "uibeni_review",
+            minimal_bases,
+            ReviewCommand::action_and_fields,
+        );
         let review_schema = &tool_by_name("uibeni_review")["inputSchema"];
         assert_strict_object_schema(
             "uibeni_review.inputSchema",

@@ -1122,7 +1122,6 @@ slots:
                     w: 0.5,
                     h: 0.5,
                 }),
-                false,
             )
             .unwrap();
         store.lock_pick("Main_Icon", "cand_2").unwrap();

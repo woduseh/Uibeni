@@ -79,8 +79,6 @@ export function makeSnapshot(
     queue: {
       paused: false,
       lease: null,
-      live_progress: null,
-      live_progress_by_slot: {},
       counts: {
         waiting_anchor: 0,
         queued: 0,

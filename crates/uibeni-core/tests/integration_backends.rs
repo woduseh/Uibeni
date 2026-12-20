@@ -17,7 +17,7 @@ use uibeni_core::{
     error::UibeniError,
     service::{
         handle_batch, handle_env, handle_plan_with_runtime, handle_review, BatchRequest,
-        EnvRequest, PlanRequest, ReviewRequest, WorkerLauncher,
+        EnvCommand, PlanRequest, ReviewRequest, WorkerLauncher,
     },
     store::{AtelierStore, JobStatus, NewJobInput},
     worker::WorkerOptions,
@@ -50,7 +50,6 @@ fn fast_worker_launcher() -> WorkerLauncher {
         lease_ttl_ms: 15_000,
         heartbeat_interval_ms: 200,
         min_jitter_floor_ms: 0,
-        enable_event_stream: false,
     })
 }
 
@@ -168,14 +167,7 @@ reference_images:
         "http://127.0.0.1:1".to_string(),
     );
 
-    let env_status = handle_env(
-        &EnvRequest {
-            action: uibeni_core::service::EnvAction::Status,
-            ..Default::default()
-        },
-        &runtime,
-    )
-    .unwrap();
+    let env_status = handle_env(&EnvCommand::default(), &runtime).unwrap();
     assert_eq!(env_status["novelai"]["account"]["tier"], json!("Opus"));
     assert_eq!(env_status["comfyui"]["reachable"], json!(false));
 
@@ -1012,10 +1004,9 @@ rules:
     let runtime = RuntimeConfig::for_tests("http://127.0.0.1:1".into(), None, base_url);
 
     let inspected = handle_env(
-        &EnvRequest {
-            action: uibeni_core::service::EnvAction::InspectComfyui,
+        &uibeni_core::service::EnvCommand::InspectComfyui {
+            comfyui_url: None,
             node_classes: Some(vec!["KSampler".into(), "MissingNode".into()]),
-            ..Default::default()
         },
         &runtime,
     )
@@ -1281,7 +1272,6 @@ fn dual_lane_worker_wakes_idle_comfyui_lane_while_novelai_is_running() {
                 lease_ttl_ms: 15_000,
                 heartbeat_interval_ms: 200,
                 min_jitter_floor_ms: 0,
-                enable_event_stream: true,
             },
         )
         .unwrap()
@@ -1851,7 +1841,6 @@ fn novelai_in_flight_cancel_drains_and_preserves_paid_candidate_without_auto_sta
                 lease_ttl_ms: 15_000,
                 heartbeat_interval_ms: 200,
                 min_jitter_floor_ms: 0,
-                enable_event_stream: false,
             },
         )
         .unwrap()

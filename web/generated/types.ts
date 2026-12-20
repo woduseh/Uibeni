@@ -12,11 +12,7 @@ export type JobParamsOverride = { scale?: number | null, cfg?: number | null, de
 
 export type QueueCounts = { queued: number, waiting_anchor: number, submitting: number, running: number, cancelling: number, completed: number, failed: number, cancelled: number, uncertain: number, };
 
-export type WorkerLeaseInfo = { worker_id: string, pid: number, started_at: number, heartbeat_at: number, expires_at: number, active: boolean, event_port?: number | null, };
-
-export type LiveProgressInfo = { job_id: string, slot_id: string, backend: string, node: string | null, step: number, max_steps: number, updated_at: number, };
-
-export type LivePreviewEvent = { job_id: string, slot_id: string, backend: string, step: number, max_steps: number, mime: string, data_b64: string, updated_at: number, };
+export type WorkerLeaseInfo = { worker_id: string, pid: number, started_at: number, heartbeat_at: number, expires_at: number, active: boolean, };
 
 export type JobRecord = { id: string, batch_id: string, slot_id: string, profile_path: string, backend: string, sample_index: number, seed: number, status: JobStatus, depends_on: Array<string>, estimated_anlas: number, input_hash?: string | null, batch_size: number, stage: string, parent_candidate_id?: string | null, params_override?: JobParamsOverride | null, auto_stage: boolean, auto_lock: boolean, remote_job_id: string | null, candidate_id: string | null, error_code: string | null, error_message: string | null, diagnostic: unknown | null, created_at: number, updated_at: number, };
 
@@ -26,7 +22,7 @@ export type PublishState = "unpublished" | "current" | "changed" | "unknown";
 
 export type StudioSlotView = { id: string, role: SlotRole, group?: string | null, profile: string | null, target?: string | null, export: boolean, output_rel_path: string, axis_values?: { [key in string]: string }, depends_on: Array<string>, depth: number, is_anchor: boolean, estimated_anlas: number, selection: SelectionState, crop: CropRect | null, publish_state?: PublishState | null, anchor_changed?: boolean | null, has_uncertain_job: boolean, has_unreviewed_refine: boolean, active_job_status: JobStatus | null, ref_image_path: string | null, ref_label: string | null, rejected_count: number, candidates: Array<StudioCandidateView>, };
 
-export type StudioQueueSummary = { paused: boolean, lease: WorkerLeaseInfo | null, live_progress?: LiveProgressInfo | null, live_progress_by_slot?: { [key in string]: LiveProgressInfo }, counts: QueueCounts, recent_jobs: Array<JobRecord>, };
+export type StudioQueueSummary = { paused: boolean, lease: WorkerLeaseInfo | null, counts: QueueCounts, recent_jobs: Array<JobRecord>, };
 
 export type StudioSnapshot = { workspace_dir: string, workspace_name: string, default_profile: string | null, target_bot_dir: string | null, studio_rev: number, axes?: { [key in string]: Array<string> }, total_slots: number, anchor_slots: number, empty_slots: number, staged_slots: number, locked_slots: number, uncertain_slots: number, estimated_anlas_total: number, queue: StudioQueueSummary, slots: Array<StudioSlotView>, };
 

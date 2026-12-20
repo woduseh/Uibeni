@@ -17,18 +17,6 @@ fn default_true() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct EnvRequest {
-    pub action: EnvAction,
-    #[serde(default)]
-    pub target: Option<String>,
-    #[serde(default)]
-    pub comfyui_url: Option<String>,
-    #[serde(default)]
-    pub node_classes: Option<Vec<String>>,
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExportRequest {
@@ -73,15 +61,38 @@ impl Default for ExportRequest {
     }
 }
 
-// Keep the wire action and the exhaustive internal dispatch in one declaration.
+// Keep the wire action, schema introspection, and exhaustive internal dispatch in one declaration.
 macro_rules! service_commands {
     ($command:ident, $action:ident, $request:ident, $default:ident;
-        $($kind:ident { $($field:ident : $ty:ty),* $(,)? }),* $(,)?
+        $($kind:ident ($action_str:literal) { workspace_dir: String $(, $field:ident : $ty:ty)* $(,)? }),* $(,)?
     ) => {
-        #[derive(Debug, Clone, Deserialize)]
+        #[derive(Debug, Clone, Serialize, Deserialize)]
         #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
         pub enum $command {
-            $($kind { $($field: $ty),* }),*
+            $($kind {
+                workspace_dir: String,
+                $(
+                    #[serde(default)]
+                    $field: $ty,
+                )*
+            }),*
+        }
+
+        impl $command {
+            pub fn workspace_dir(&self) -> &str {
+                match self {
+                    $(Self::$kind { workspace_dir, .. } => workspace_dir.as_str()),*
+                }
+            }
+
+            pub fn action_and_fields(&self) -> (&'static str, &'static [&'static str]) {
+                match self {
+                    $(Self::$kind { workspace_dir: _, $($field: _),* } => (
+                        $action_str,
+                        &["workspace_dir", $(stringify!($field)),*],
+                    )),*
+                }
+            }
         }
 
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -95,7 +106,8 @@ macro_rules! service_commands {
         impl From<$command> for $request {
             fn from(command: $command) -> Self {
                 match command {
-                    $($command::$kind { $($field),* } => Self {
+                    $($command::$kind { workspace_dir, $($field),* } => Self {
+                        workspace_dir,
                         action: $action::$kind,
                         $($field: $field.into(),)*
                         ..Self::default()
@@ -106,18 +118,48 @@ macro_rules! service_commands {
     };
 }
 
-service_commands! { EnvCommand, EnvAction, EnvRequest, Status;
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
+pub enum EnvCommand {
     Status {
+        #[serde(default)]
         target: Option<String>,
+        #[serde(default)]
         comfyui_url: Option<String>,
     },
     InspectComfyui {
+        #[serde(default)]
         comfyui_url: Option<String>,
+        #[serde(default)]
         node_classes: Option<Vec<String>>,
     },
 }
 
-#[derive(Debug, Clone, Deserialize)]
+impl Default for EnvCommand {
+    fn default() -> Self {
+        Self::Status {
+            target: None,
+            comfyui_url: None,
+        }
+    }
+}
+
+impl EnvCommand {
+    pub fn action_and_fields(&self) -> (&'static str, &'static [&'static str]) {
+        match self {
+            Self::Status {
+                target: _,
+                comfyui_url: _,
+            } => ("status", &["target", "comfyui_url"]),
+            Self::InspectComfyui {
+                comfyui_url: _,
+                node_classes: _,
+            } => ("inspect_comfyui", &["comfyui_url", "node_classes"]),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PlanCommand {
     Init {
@@ -144,6 +186,8 @@ pub enum PlanCommand {
         slot_filter: Option<String>,
         #[serde(default)]
         preflight: bool,
+        #[serde(default)]
+        refresh_cache: bool,
     },
     Explain {
         workspace_dir: String,
@@ -160,8 +204,69 @@ pub enum PlanCommand {
     },
 }
 
+impl PlanCommand {
+    pub fn workspace_dir(&self) -> &str {
+        match self {
+            Self::Init { workspace_dir, .. }
+            | Self::Doctor { workspace_dir }
+            | Self::Plan { workspace_dir, .. }
+            | Self::Explain { workspace_dir, .. } => workspace_dir.as_str(),
+        }
+    }
+
+    pub fn action_and_fields(&self) -> (&'static str, &'static [&'static str]) {
+        match self {
+            Self::Init {
+                workspace_dir: _,
+                name: _,
+                target_dir: _,
+                preset: _,
+            } => ("init", &["workspace_dir", "name", "target_dir", "preset"]),
+            Self::Doctor { workspace_dir: _ } => ("doctor", &["workspace_dir"]),
+            Self::Plan {
+                workspace_dir: _,
+                profile: _,
+                slot_id: _,
+                slot_ids: _,
+                slot_filter: _,
+                preflight: _,
+                refresh_cache: _,
+            } => (
+                "plan",
+                &[
+                    "workspace_dir",
+                    "profile",
+                    "slot_id",
+                    "slot_ids",
+                    "slot_filter",
+                    "preflight",
+                    "refresh_cache",
+                ],
+            ),
+            Self::Explain {
+                workspace_dir: _,
+                profile: _,
+                slot_id: _,
+                slot_ids: _,
+                slot_filter: _,
+                lint_tags: _,
+            } => (
+                "explain",
+                &[
+                    "workspace_dir",
+                    "profile",
+                    "slot_id",
+                    "slot_ids",
+                    "slot_filter",
+                    "lint_tags",
+                ],
+            ),
+        }
+    }
+}
+
 service_commands! { BatchCommand, BatchAction, BatchRequest, Status;
-    Enqueue {
+    Enqueue("enqueue") {
         workspace_dir: String,
         profile: Option<String>,
         slot_id: Option<String>,
@@ -179,7 +284,7 @@ service_commands! { BatchCommand, BatchAction, BatchRequest, Status;
         auto_stage: Option<bool>,
         auto_lock: Option<bool>,
     },
-    Refine {
+    Refine("refine") {
         workspace_dir: String,
         profile: Option<String>,
         slot_id: Option<String>,
@@ -196,7 +301,7 @@ service_commands! { BatchCommand, BatchAction, BatchRequest, Status;
         auto_stage: Option<bool>,
         auto_lock: Option<bool>,
     },
-    Status {
+    Status("status") {
         workspace_dir: String,
         batch_id: Option<String>,
         slot_id: Option<String>,
@@ -204,21 +309,21 @@ service_commands! { BatchCommand, BatchAction, BatchRequest, Status;
         status: Option<String>,
         limit: Option<usize>,
     },
-    Pause {
+    Pause("pause") {
         workspace_dir: String,
         batch_id: Option<String>,
     },
-    Resume {
+    Resume("resume") {
         workspace_dir: String,
         batch_id: Option<String>,
     },
-    Cancel {
+    Cancel("cancel") {
         workspace_dir: String,
         batch_id: Option<String>,
         slot_id: Option<String>,
         slot_ids: Option<Vec<String>>,
     },
-    Recover {
+    Recover("recover") {
         workspace_dir: String,
         batch_id: Option<String>,
         slot_id: Option<String>,
@@ -228,7 +333,7 @@ service_commands! { BatchCommand, BatchAction, BatchRequest, Status;
 }
 
 service_commands! { ReviewCommand, ReviewAction, ReviewRequest, Summary;
-    Summary {
+    Summary("summary") {
         workspace_dir: String,
         slot_id: Option<String>,
         slot_ids: Option<Vec<String>>,
@@ -240,7 +345,7 @@ service_commands! { ReviewCommand, ReviewAction, ReviewRequest, Summary;
         offset: Option<usize>,
         limit: Option<usize>,
     },
-    ContactSheet {
+    ContactSheet("contact_sheet") {
         workspace_dir: String,
         slot_id: Option<String>,
         slot_ids: Option<Vec<String>>,
@@ -249,12 +354,12 @@ service_commands! { ReviewCommand, ReviewAction, ReviewRequest, Summary;
         include_rejected: Option<bool>,
         inline_image: Option<bool>,
     },
-    StagePick {
+    StagePick("stage_pick") {
         workspace_dir: String,
         slot_id: String,
         candidate_id: String,
     },
-    Lock {
+    Lock("lock") {
         workspace_dir: String,
         all_staged: Option<bool>,
         slot_id: Option<String>,
@@ -265,42 +370,42 @@ service_commands! { ReviewCommand, ReviewAction, ReviewRequest, Summary;
         clear_crop: Option<bool>,
         crops: Option<BTreeMap<String, Option<CropRect>>>,
     },
-    Unlock {
+    Unlock("unlock") {
         workspace_dir: String,
         all_locked: Option<bool>,
         slot_id: Option<String>,
         slot_ids: Option<Vec<String>>,
     },
-    Unstage {
+    Unstage("unstage") {
         workspace_dir: String,
         all_staged: Option<bool>,
         slot_id: Option<String>,
         slot_ids: Option<Vec<String>>,
     },
-    Inspect {
+    Inspect("inspect") {
         workspace_dir: String,
         slot_id: Option<String>,
         slot_ids: Option<Vec<String>>,
         candidate_id: Option<String>,
         inline_image: Option<bool>,
     },
-    Gc {
+    Gc("gc") {
         workspace_dir: String,
         dry_run: Option<bool>,
     },
-    Reject {
+    Reject("reject") {
         workspace_dir: String,
         slot_id: String,
         candidate_id: Option<String>,
         candidate_ids: Option<Vec<String>>,
     },
-    Unreject {
+    Unreject("unreject") {
         workspace_dir: String,
         slot_id: String,
         candidate_id: Option<String>,
         candidate_ids: Option<Vec<String>>,
     },
-    Reroll {
+    Reroll("reroll") {
         workspace_dir: String,
         slot_id: Option<String>,
         slot_ids: Option<Vec<String>>,
@@ -317,7 +422,7 @@ service_commands! { ReviewCommand, ReviewAction, ReviewRequest, Summary;
         auto_stage: Option<bool>,
         auto_lock: Option<bool>,
     },
-    Decide {
+    Decide("decide") {
         workspace_dir: String,
         picks: Option<BTreeMap<String, String>>,
         locks: Option<BTreeMap<String, String>>,
@@ -339,14 +444,14 @@ service_commands! { ReviewCommand, ReviewAction, ReviewRequest, Summary;
         auto_stage: Option<bool>,
         auto_lock: Option<bool>,
     },
-    PrepareEdit {
+    PrepareEdit("prepare_edit") {
         workspace_dir: String,
         slot_id: Option<String>,
         slot_ids: Option<Vec<String>>,
         candidate_id: Option<String>,
         stage_dir: Option<String>,
     },
-    Ingest {
+    Ingest("ingest") {
         workspace_dir: String,
         ingests: Option<Vec<IngestItem>>,
         slot_id: Option<String>,
@@ -362,9 +467,23 @@ service_commands! { ReviewCommand, ReviewAction, ReviewRequest, Summary;
     },
 }
 
+impl ReviewCommand {
+    pub fn is_optimistic_self_edit(&self) -> bool {
+        match self {
+            Self::StagePick { .. }
+            | Self::Lock { .. }
+            | Self::Unlock { .. }
+            | Self::Unstage { .. }
+            | Self::Reject { .. }
+            | Self::Unreject { .. } => true,
+            Self::Decide { reroll_slots, .. } => reroll_slots.as_ref().is_none_or(Vec::is_empty),
+            _ => false,
+        }
+    }
+}
+
 pub fn dispatch_env_command(cmd: EnvCommand, runtime: &RuntimeConfig) -> Result<Value> {
-    let req: EnvRequest = cmd.into();
-    handle_env(&req, runtime)
+    handle_env(&cmd, runtime)
 }
 
 pub fn dispatch_plan_command(
@@ -427,6 +546,7 @@ pub fn dispatch_plan_command(
             slot_ids,
             slot_filter,
             preflight,
+            refresh_cache,
         } => {
             let merged_ids = super::merge_slot_ids(slot_id.as_deref(), slot_ids.as_deref());
             let plan = handle_plan_cached(
@@ -436,7 +556,7 @@ pub fn dispatch_plan_command(
                     slot_ids: merged_ids,
                     slot_filter,
                     preflight,
-                    refresh_cache: false,
+                    refresh_cache,
                 },
                 runtime_override,
                 cache,

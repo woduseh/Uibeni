@@ -17,7 +17,7 @@ use crate::{
         SelectionRecord,
     },
     worker::{
-        ensure_worker_spawned, random_seed_u64, read_live_progress, run_worker_until_idle,
+        ensure_worker_spawned, random_seed_u64, run_worker_until_idle,
         save_comfy_outputs_and_complete,
     },
 };
@@ -161,7 +161,6 @@ pub fn handle_batch(
                 Ok(json!({
                     "paused": store.is_paused()?,
                     "lease": store.read_lease()?,
-                    "live_progress": read_live_progress(ws),
                     "counts": counts,
                     "status_filter": status_filter,
                     "total_jobs": total_jobs,
@@ -172,7 +171,6 @@ pub fn handle_batch(
                 Ok(json!({
                     "paused": false,
                     "lease": Value::Null,
-                    "live_progress": read_live_progress(ws),
                     "counts": QueueCounts::default(),
                     "status_filter": status_filter,
                     "total_jobs": 0,
@@ -545,7 +543,7 @@ fn batch_enqueue(
         }));
     };
 
-    let inserted = store.clear_staged_and_enqueue_batch(&[], &prepared.jobs, true)?;
+    let inserted = store.clear_staged_and_enqueue_batch(&[], &prepared.jobs)?;
     finish_enqueued_batch(
         ws,
         &store,

@@ -15,7 +15,6 @@ use crate::{
         AtelierStore, CandidateRecord, CropRect, JobRecord, JobStatus, QueueCounts,
         WorkerLeaseInfo, UIBENI_RUNTIME_DIR,
     },
-    worker::{read_live_progress, LiveProgressInfo},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -242,10 +241,6 @@ fn default_true_export() -> bool {
 pub struct StudioQueueSummary {
     pub paused: bool,
     pub lease: Option<WorkerLeaseInfo>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub live_progress: Option<LiveProgressInfo>,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub live_progress_by_slot: BTreeMap<String, LiveProgressInfo>,
     pub counts: QueueCounts,
     pub recent_jobs: Vec<JobRecord>,
 }
@@ -632,12 +627,6 @@ pub fn handle_studio_snapshot_cached(
         .map(|(k, items)| (k.clone(), items.iter().map(|i| i.id.clone()).collect()))
         .collect();
 
-    let live_progress = read_live_progress(workspace_dir);
-    let mut live_progress_by_slot = BTreeMap::new();
-    if let Some(ref lp) = live_progress {
-        live_progress_by_slot.insert(lp.slot_id.clone(), lp.clone());
-    }
-
     let target_bot_dir = manifest.display_target_summary();
     let snapshot = StudioSnapshot {
         workspace_dir: ws_display,
@@ -656,8 +645,6 @@ pub fn handle_studio_snapshot_cached(
         queue: StudioQueueSummary {
             paused,
             lease,
-            live_progress,
-            live_progress_by_slot,
             counts: queue_counts,
             recent_jobs,
         },
