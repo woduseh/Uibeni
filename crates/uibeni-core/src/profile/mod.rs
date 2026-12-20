@@ -4,19 +4,21 @@ pub mod novelai;
 pub mod prompt;
 
 pub use comfyui::{
-    apply_resolved_json_bindings, compile_ui_workflow_to_api,
+    apply_comfy_params_override, apply_resolved_json_bindings, compile_ui_workflow_to_api,
     extract_comfy_workflow_preflight_checks, lint_comfyui_spec, load_comfy_workflow,
     parse_comfy_binding_path, parse_comfy_node_selector, parse_comfy_workflow_json,
     resolve_comfy_node_selector, resolve_comfyui_output_node, resolve_comfyui_spec,
     resolve_comfyui_spec_with_workflow,
 };
 pub use inputs::resolve_profile_graph;
-pub(crate) use inputs::{compile_slot, finish_selected_graph, NativeSpec};
+pub(crate) use inputs::{
+    compile_slot, compile_slot_with_override, finish_selected_graph, NativeSpec,
+};
 pub use novelai::{
     apply_novelai_params_override, estimate_novelai_anlas, lint_novelai_spec,
     novelai_effective_model, novelai_is_medium_effort, novelai_is_v5_precise_reference_model,
-    novelai_supports_precise_reference, novelai_variety_sigma, resolve_novelai_reference_caption,
-    resolve_novelai_spec,
+    novelai_major_version, novelai_supports_precise_reference, novelai_variety_sigma,
+    resolve_novelai_reference_caption, resolve_novelai_spec,
 };
 pub use prompt::{
     extract_and_apply_inline_negatives, lint_prompt_pair, merge_negative_prompts,
@@ -28,7 +30,7 @@ use crate::{
     error::{Result, UibeniError},
     manifest::{sanitize_workspace_rel_path, validate_identifier, StudioManifest},
     planner::{extract_winner_refs, ResolvedSlot},
-    store::CropRect,
+    store::{CropRect, JobParamsOverride},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -242,6 +244,8 @@ pub struct NovelAiProfile {
     pub img2img: Option<NovelAiImg2ImgSpec>,
     #[serde(default)]
     pub refine_profile: Option<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_params: BTreeMap<String, Value>,
 }
 
 fn default_nai_model() -> String {
@@ -380,6 +384,8 @@ pub struct ResolvedNovelAiSpec {
     pub characters: Vec<ResolvedNovelAiCharacter>,
     pub references: Vec<ResolvedNovelAiRef>,
     pub img2img: Option<ResolvedNovelAiImg2Img>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub extra_params: BTreeMap<String, Value>,
     pub estimated_anlas: u32,
 }
 
@@ -412,6 +418,8 @@ pub struct ResolvedComfyUiSpec {
     pub poll_interval_ms: u64,
     pub workflow_template: BTreeMap<String, Value>,
     pub bindings: Vec<ResolvedComfyBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub params_override: Option<Box<JobParamsOverride>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

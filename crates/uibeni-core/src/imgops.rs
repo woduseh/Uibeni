@@ -15,6 +15,7 @@ use std::{
 
 pub const THUMB_MAX_SIDE: u32 = 360;
 pub const THUMB_DIR_NAME: &str = "thumbs";
+pub const SHEET_BG_COLOR: Rgb<u8> = Rgb([16, 17, 20]);
 
 thread_local! {
     static THREAD_RESIZER: RefCell<Resizer> = RefCell::new(Resizer::new());
@@ -199,8 +200,7 @@ pub fn ensure_thumbnail_and_metrics_from_image(
     img: &DynamicImage,
 ) -> Result<(PathBuf, u64, f32)> {
     let target = thumb_abs_path(runtime_dir, sha256);
-    let rgb =
-        resize_dynamic_to_rgb_fit(img, THUMB_MAX_SIDE, Rgb([20, 23, 31]), ResizeQuality::Fast)?;
+    let rgb = resize_dynamic_to_rgb_fit(img, THUMB_MAX_SIDE, SHEET_BG_COLOR, ResizeQuality::Fast)?;
     let dhash = compute_dhash64_rgb(&rgb);
     let sharpness = compute_sharpness_rgb(&rgb);
     if !target.is_file() {
@@ -212,6 +212,16 @@ pub fn ensure_thumbnail_and_metrics_from_image(
     Ok((target, dhash, sharpness))
 }
 
+pub fn ensure_thumbnail_and_metrics_from_bytes(
+    runtime_dir: &Path,
+    sha256: &str,
+    raw_bytes: &[u8],
+) -> Result<(PathBuf, u64, f32)> {
+    let img = image::load_from_memory(raw_bytes)
+        .map_err(|err| UibeniError::Codec(format!("thumbnail decode failed: {err}")))?;
+    ensure_thumbnail_and_metrics_from_image(runtime_dir, sha256, &img)
+}
+
 pub fn ensure_thumbnail_from_image(
     runtime_dir: &Path,
     sha256: &str,
@@ -221,8 +231,7 @@ pub fn ensure_thumbnail_from_image(
     if target.is_file() {
         return Ok(target);
     }
-    let rgb =
-        resize_dynamic_to_rgb_fit(img, THUMB_MAX_SIDE, Rgb([20, 23, 31]), ResizeQuality::Fast)?;
+    let rgb = resize_dynamic_to_rgb_fit(img, THUMB_MAX_SIDE, SHEET_BG_COLOR, ResizeQuality::Fast)?;
     let encoded = webp::Encoder::from_rgb(rgb.as_raw(), rgb.width(), rgb.height())
         .encode_simple(false, 80.0)
         .map_err(|err| UibeniError::Codec(format!("thumbnail WebP encode failed: {err:?}")))?;

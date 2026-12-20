@@ -3,7 +3,8 @@ use crate::{
     imgops::{resize_rgba_crop_fast, resize_rgba_fast, CropBox, ResizeQuality},
     profile::{
         novelai_effective_model, novelai_is_medium_effort, novelai_is_v5_precise_reference_model,
-        novelai_variety_sigma, ResolvedNovelAiCharacter, ResolvedNovelAiSpec,
+        novelai_major_version, novelai_variety_sigma, ResolvedNovelAiCharacter,
+        ResolvedNovelAiSpec,
     },
     store::CropRect,
 };
@@ -340,7 +341,7 @@ pub fn parse_subscription_json(body: &Value) -> Result<NovelAiAccountStatus> {
 }
 
 fn snap_center(model: &str, value: f64) -> f64 {
-    if model.starts_with("nai-diffusion-5") {
+    if novelai_major_version(model).is_some_and(|major| major >= 5) {
         (value.clamp(0.1, 0.9) * 100.0).round() / 100.0
     } else {
         V4_GRID
@@ -856,6 +857,14 @@ pub fn build_novelai_request<B: AsRef<[u8]>>(
         );
     }
 
+    for (k, v) in &spec.extra_params {
+        if v.is_null() {
+            params.remove(k);
+        } else {
+            params.insert(k.clone(), v.clone());
+        }
+    }
+
     json!({
         "input": spec.base_caption,
         "model": effective_model,
@@ -1293,6 +1302,36 @@ characters:
                 "backend: novelai\nbase_caption: x\ncharacters:\n  - prompt: girl\n    position: left\n"
             )
             .is_err()
+        );
+
+        // 5. Open extra_params pass-through and V6+ continuous center snapping
+        let RenderProfile::Novelai(v6_prof) = parse_profile_str(
+            r#"
+backend: novelai
+model: nai-diffusion-6-full
+base_caption: "1girl"
+extra_params:
+  dynamic_thresholding: true
+  future_v6_knob: "experimental"
+  prefer_brownian: null
+characters:
+  - prompt: "heroine"
+    position: { x: 0.37, y: 0.64 }
+"#,
+        )
+        .unwrap() else {
+            panic!("expected novelai");
+        };
+        let v6_spec = resolve_novelai_spec(&v6_prof, &slot).unwrap();
+        let v6_req = build_novelai_request::<&[u8]>(&v6_spec, 42, &[], None);
+        assert_eq!(v6_req["model"], json!("nai-diffusion-6-full"));
+        let vp = &v6_req["parameters"];
+        assert_eq!(vp["dynamic_thresholding"], json!(true));
+        assert_eq!(vp["future_v6_knob"], json!("experimental"));
+        assert!(vp.get("prefer_brownian").is_none());
+        assert_eq!(
+            vp["v4_prompt"]["caption"]["char_captions"][0]["centers"][0],
+            json!({ "x": 0.37, "y": 0.64 })
         );
     }
 }

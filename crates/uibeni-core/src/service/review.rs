@@ -10,10 +10,7 @@ use crate::{
     manifest::{load_manifest, SelectionState},
     paths::{clean_display_path, join_clean_path},
     planner::resolve_slot_plan,
-    sheet::{
-        build_contact_sheet_with_options, build_lookbook, build_mega_contact_sheets_with_options,
-        build_stage_preview, ContactSheetOptions, LookbookOptions, StagePreviewOptions,
-    },
+    sheet::{build_contact_sheet, build_mega_contact_sheets},
     store::{
         AtelierStore, CropRect, JobParamsOverride, QueueCounts, ReviewDecisionTxInput,
         UIBENI_RUNTIME_DIR,
@@ -99,19 +96,13 @@ pub struct ReviewRequest {
     #[serde(default)]
     pub match_anchor_canvas: Option<bool>,
     #[serde(default)]
-    pub feather_region: Option<CropRect>,
-    #[serde(default)]
-    pub feather_ratio: Option<f32>,
+    pub canvas_fit: Option<String>,
     #[serde(default)]
     pub auto_stage: Option<bool>,
     #[serde(default)]
     pub auto_lock: Option<bool>,
     #[serde(default)]
-    pub allow_multi_hop: Option<bool>,
-    #[serde(default)]
     pub ingests: Option<Vec<IngestItem>>,
-    #[serde(default)]
-    pub inspect_roi: Option<CropRect>,
     #[serde(default)]
     pub inline_image: Option<bool>,
     #[serde(default)]
@@ -121,23 +112,9 @@ pub struct ReviewRequest {
     #[serde(default)]
     pub params_override: Option<JobParamsOverride>,
     #[serde(default)]
-    pub columns: Option<u32>,
+    pub vars_override: Option<BTreeMap<String, String>>,
     #[serde(default)]
-    pub title: Option<String>,
-    #[serde(default)]
-    pub output_path: Option<String>,
-    #[serde(default)]
-    pub copy_originals_dir: Option<String>,
-    #[serde(default)]
-    pub bg_path: Option<String>,
-    #[serde(default)]
-    pub sprite_paths: Option<Vec<String>>,
-    #[serde(default)]
-    pub labels: Option<Vec<String>>,
-    #[serde(default)]
-    pub mode: Option<String>,
-    #[serde(default)]
-    pub dialogue_bar: Option<bool>,
+    pub bindings_override: Option<BTreeMap<String, Value>>,
 }
 
 fn affected_slots(
@@ -317,6 +294,8 @@ fn reroll_request(req: &ReviewRequest, slot_ids: Vec<String>) -> BatchRequest {
         seed: req.seed,
         slot_seeds: req.slot_seeds.clone(),
         params_override: req.params_override.clone(),
+        vars_override: req.vars_override.clone(),
+        bindings_override: req.bindings_override.clone(),
         auto_stage: req.auto_stage,
         auto_lock: req.auto_lock,
         ..Default::default()
@@ -333,10 +312,6 @@ pub fn handle_review(
         ReviewAction::Summary => review_summary(req),
         ReviewAction::ContactSheet => {
             let include_rejected = req.include_rejected.unwrap_or(false);
-            let sheet_opts = ContactSheetOptions {
-                include_rejected,
-                inspect_roi: req.inspect_roi.clone(),
-            };
             if let Some(slot_id) = req
                 .slot_id
                 .as_deref()
@@ -344,7 +319,7 @@ pub fn handle_review(
                 .filter(|s| !s.is_empty())
             {
                 if req.slot_ids.as_ref().map(|v| v.is_empty()).unwrap_or(true) {
-                    let report = build_contact_sheet_with_options(ws, slot_id, &sheet_opts)?;
+                    let report = build_contact_sheet(ws, slot_id, include_rejected)?;
                     return Ok(serde_json::to_value(report)?);
                 }
             }
@@ -402,12 +377,8 @@ pub fn handle_review(
             };
 
             let max_per_sheet = req.max_slots_per_sheet.unwrap_or(8);
-            let report = build_mega_contact_sheets_with_options(
-                ws,
-                &target_ids,
-                max_per_sheet,
-                &sheet_opts,
-            )?;
+            let report =
+                build_mega_contact_sheets(ws, &target_ids, max_per_sheet, include_rejected)?;
             Ok(serde_json::to_value(report)?)
         }
         ReviewAction::Decide => handle_review_decide(ws, req, runtime, launcher),
@@ -444,11 +415,9 @@ pub fn handle_review(
                     instruction: req.instruction.clone(),
                     backend: req.backend.clone(),
                     match_anchor_canvas: req.match_anchor_canvas,
-                    feather_region: req.feather_region.clone(),
-                    feather_ratio: req.feather_ratio,
+                    canvas_fit: req.canvas_fit.clone(),
                     auto_stage: req.auto_stage,
                     auto_lock: req.auto_lock,
-                    allow_multi_hop: req.allow_multi_hop,
                 }]
             };
             let (mut report, should_start) = ingest_candidates(ws, &items)?;
@@ -578,60 +547,6 @@ pub fn handle_review(
                 runtime,
                 launcher,
             )
-        }
-        ReviewAction::Lookbook => {
-            let effective_slot_ids = req.slot_ids.clone().or_else(|| {
-                req.slot_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| vec![s.to_string()])
-            });
-            let report = build_lookbook(
-                ws,
-                &LookbookOptions {
-                    slot_ids: effective_slot_ids,
-                    slot_filter: req.slot_filter.clone(),
-                    columns: req.columns,
-                    title: req.title.clone(),
-                    output_path: req.output_path.clone(),
-                    copy_originals_dir: req.copy_originals_dir.clone(),
-                },
-            )?;
-            Ok(serde_json::to_value(report)?)
-        }
-        ReviewAction::StagePreview => {
-            let bg_path = req
-                .bg_path
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .ok_or_else(|| {
-                    UibeniError::Manifest("stage_preview requires 'bg_path'".to_string())
-                })?
-                .to_string();
-            let effective_slot_ids = req.slot_ids.clone().or_else(|| {
-                req.slot_id
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| vec![s.to_string()])
-            });
-            let report = build_stage_preview(
-                ws,
-                &StagePreviewOptions {
-                    bg_path,
-                    slot_ids: effective_slot_ids,
-                    sprite_paths: req.sprite_paths.clone(),
-                    labels: req.labels.clone(),
-                    mode: req.mode.clone(),
-                    dialogue_bar: req.dialogue_bar,
-                    columns: req.columns,
-                    title: req.title.clone(),
-                    output_path: req.output_path.clone(),
-                },
-            )?;
-            Ok(serde_json::to_value(report)?)
         }
     }
 }

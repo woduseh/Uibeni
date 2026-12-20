@@ -1,6 +1,6 @@
 use super::{
-    handle_batch, handle_danbooru, handle_env, handle_explain_plan_cached, handle_plan_cached,
-    handle_review, BatchRequest, ExplainPlanRequest, PlanRequest, ReviewRequest, WorkerLauncher,
+    handle_batch, handle_env, handle_explain_plan_cached, handle_plan_cached, handle_review,
+    BatchRequest, ExplainPlanRequest, PlanRequest, ReviewRequest, WorkerLauncher,
 };
 use crate::{
     cache::AtelierCache,
@@ -73,20 +73,6 @@ impl Default for ExportRequest {
     }
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct DanbooruRequest {
-    pub action: DanbooruAction,
-    #[serde(default)]
-    pub query: Option<String>,
-    #[serde(default)]
-    pub tags: Option<Vec<String>>,
-    #[serde(default)]
-    pub category: Option<String>,
-    #[serde(default)]
-    pub limit: Option<usize>,
-}
-
 // Keep the wire action and the exhaustive internal dispatch in one declaration.
 macro_rules! service_commands {
     ($command:ident, $action:ident, $request:ident, $default:ident;
@@ -142,8 +128,6 @@ pub enum PlanCommand {
         target_dir: Option<String>,
         #[serde(default)]
         preset: Option<String>,
-        #[serde(default)]
-        from_image: Option<String>,
     },
     Doctor {
         workspace_dir: String,
@@ -174,9 +158,6 @@ pub enum PlanCommand {
         #[serde(default = "default_true")]
         lint_tags: bool,
     },
-    InspectMeta {
-        image_path: String,
-    },
 }
 
 service_commands! { BatchCommand, BatchAction, BatchRequest, Status;
@@ -193,6 +174,8 @@ service_commands! { BatchCommand, BatchAction, BatchRequest, Status;
         seed: Option<u64>,
         slot_seeds: Option<BTreeMap<String, u64>>,
         params_override: Option<JobParamsOverride>,
+        vars_override: Option<BTreeMap<String, String>>,
+        bindings_override: Option<BTreeMap<String, Value>>,
         auto_stage: Option<bool>,
         auto_lock: Option<bool>,
     },
@@ -208,6 +191,8 @@ service_commands! { BatchCommand, BatchAction, BatchRequest, Status;
         seed: Option<u64>,
         slot_seeds: Option<BTreeMap<String, u64>>,
         params_override: Option<JobParamsOverride>,
+        vars_override: Option<BTreeMap<String, String>>,
+        bindings_override: Option<BTreeMap<String, Value>>,
         auto_stage: Option<bool>,
         auto_lock: Option<bool>,
     },
@@ -262,32 +247,6 @@ service_commands! { ReviewCommand, ReviewAction, ReviewRequest, Summary;
         slot_filter: Option<String>,
         max_slots_per_sheet: Option<usize>,
         include_rejected: Option<bool>,
-        inspect_roi: Option<CropRect>,
-        inline_image: Option<bool>,
-    },
-    Lookbook {
-        workspace_dir: String,
-        slot_id: Option<String>,
-        slot_ids: Option<Vec<String>>,
-        slot_filter: Option<String>,
-        columns: Option<u32>,
-        title: Option<String>,
-        output_path: Option<String>,
-        copy_originals_dir: Option<String>,
-        inline_image: Option<bool>,
-    },
-    StagePreview {
-        workspace_dir: String,
-        bg_path: String,
-        slot_id: Option<String>,
-        slot_ids: Option<Vec<String>>,
-        sprite_paths: Option<Vec<String>>,
-        labels: Option<Vec<String>>,
-        mode: Option<String>,
-        dialogue_bar: Option<bool>,
-        columns: Option<u32>,
-        title: Option<String>,
-        output_path: Option<String>,
         inline_image: Option<bool>,
     },
     StagePick {
@@ -353,6 +312,8 @@ service_commands! { ReviewCommand, ReviewAction, ReviewRequest, Summary;
         seed: Option<u64>,
         slot_seeds: Option<BTreeMap<String, u64>>,
         params_override: Option<JobParamsOverride>,
+        vars_override: Option<BTreeMap<String, String>>,
+        bindings_override: Option<BTreeMap<String, Value>>,
         auto_stage: Option<bool>,
         auto_lock: Option<bool>,
     },
@@ -373,6 +334,8 @@ service_commands! { ReviewCommand, ReviewAction, ReviewRequest, Summary;
         seed: Option<u64>,
         slot_seeds: Option<BTreeMap<String, u64>>,
         params_override: Option<JobParamsOverride>,
+        vars_override: Option<BTreeMap<String, String>>,
+        bindings_override: Option<BTreeMap<String, Value>>,
         auto_stage: Option<bool>,
         auto_lock: Option<bool>,
     },
@@ -393,22 +356,9 @@ service_commands! { ReviewCommand, ReviewAction, ReviewRequest, Summary;
         instruction: Option<String>,
         backend: Option<String>,
         match_anchor_canvas: Option<bool>,
-        feather_region: Option<CropRect>,
-        feather_ratio: Option<f32>,
+        canvas_fit: Option<String>,
         auto_stage: Option<bool>,
         auto_lock: Option<bool>,
-        allow_multi_hop: Option<bool>,
-    },
-}
-
-service_commands! { DanbooruCommand, DanbooruAction, DanbooruRequest, Search;
-    Search {
-        query: Option<String>,
-        category: Option<String>,
-        limit: Option<usize>,
-    },
-    Validate {
-        tags: Option<Vec<String>>,
     },
 }
 
@@ -428,7 +378,6 @@ pub fn dispatch_plan_command(
             name,
             target_dir,
             preset,
-            from_image,
         } => {
             let ws_trim = workspace_dir.trim();
             if ws_trim.is_empty() {
@@ -454,51 +403,21 @@ pub fn dispatch_plan_command(
             let parsed_preset = preset
                 .as_deref()
                 .map(crate::InitPreset::parse)
-                .transpose()?;
-            if let Some(img_raw) = from_image
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let report = crate::init_workspace_from_image(
-                    ws_path,
-                    &effective_name,
-                    target_dir.as_deref(),
-                    parsed_preset,
-                    Path::new(img_raw),
-                )?;
-                Ok(serde_json::json!({
-                    "workspace_dir": crate::paths::clean_display_path(ws_path),
-                    "manifest_path": crate::paths::path_to_clean_string(&report.manifest_path),
-                    "copied_ref_rel_path": report.copied_ref_rel_path,
-                    "imported_profile_rel_path": report.imported_profile_rel_path,
-                    "metadata": report.metadata,
-                }))
-            } else {
-                let manifest_path = crate::init_workspace_with_options(
-                    ws_path,
-                    &effective_name,
-                    target_dir.as_deref(),
-                    parsed_preset.unwrap_or_default(),
-                )?;
-                Ok(serde_json::json!({
-                    "workspace_dir": crate::paths::clean_display_path(ws_path),
-                    "manifest_path": crate::paths::path_to_clean_string(&manifest_path),
-                }))
-            }
+                .transpose()?
+                .unwrap_or_default();
+            let manifest_path = crate::init_workspace_with_options(
+                ws_path,
+                &effective_name,
+                target_dir.as_deref(),
+                parsed_preset,
+            )?;
+            Ok(serde_json::json!({
+                "workspace_dir": crate::paths::clean_display_path(ws_path),
+                "manifest_path": crate::paths::path_to_clean_string(&manifest_path),
+            }))
         }
         PlanCommand::Doctor { workspace_dir } => {
             let report = crate::doctor::inspect_workspace(Path::new(&workspace_dir))?;
-            Ok(serde_json::to_value(report)?)
-        }
-        PlanCommand::InspectMeta { image_path } => {
-            let trimmed = image_path.trim();
-            if trimmed.is_empty() {
-                return Err(UibeniError::Manifest(
-                    "inspect_meta requires non-empty 'image_path'".to_string(),
-                ));
-            }
-            let report = crate::meta::inspect_image_metadata_path(Path::new(trimmed))?;
             Ok(serde_json::to_value(report)?)
         }
         PlanCommand::Plan {
@@ -564,9 +483,4 @@ pub fn dispatch_review_command(
 ) -> Result<Value> {
     let req: ReviewRequest = cmd.into();
     handle_review(&req, runtime, launcher)
-}
-
-pub fn dispatch_danbooru_command(cmd: DanbooruCommand) -> Result<Value> {
-    let req: DanbooruRequest = cmd.into();
-    handle_danbooru(&req)
 }

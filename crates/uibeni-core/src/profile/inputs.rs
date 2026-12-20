@@ -6,8 +6,9 @@ use crate::{
     cache::WorkspaceCacheEntry,
     comfyui::sha256_hex,
     error::{Result, UibeniError},
-    manifest::{SelectionState, StudioManifest},
-    planner::{refresh_slot_graph, ResolvedSlot, SlotPlanSummary},
+    manifest::{validate_identifier, SelectionState, StudioManifest},
+    planner::{extract_winner_refs, refresh_slot_graph, ResolvedSlot, SlotPlanSummary},
+    store::JobParamsOverride,
 };
 use serde::Serialize;
 use std::{
@@ -109,17 +110,81 @@ pub(crate) fn compile_slot(
     profile: &RenderProfile,
     slot: &mut ResolvedSlot,
 ) -> Result<NativeSpec> {
+    compile_slot_with_override(ws, entry, profile, slot, None)
+}
+
+pub(crate) fn compile_slot_with_override(
+    ws: &Path,
+    entry: &mut WorkspaceCacheEntry,
+    profile: &RenderProfile,
+    slot: &mut ResolvedSlot,
+    job_override: Option<&JobParamsOverride>,
+) -> Result<NativeSpec> {
+    let mut effective = slot.params.clone().unwrap_or_default();
+    if let Some(ov) = job_override {
+        effective.merge_from(ov);
+    }
+    let effective = (!effective.is_empty()).then_some(effective);
+
+    if let Some(ref ov) = effective {
+        if !ov.vars.is_empty() {
+            for (k, v) in &ov.vars {
+                let mut cleaned = v.clone();
+                let self_token = format!("@winner({})", slot.id);
+                if cleaned.contains(&self_token) {
+                    cleaned = cleaned.replace(&self_token, "").trim().to_string();
+                }
+                if cleaned.is_empty() {
+                    slot.vars.remove(k);
+                } else {
+                    slot.vars.insert(k.clone(), cleaned);
+                }
+            }
+            slot.depends_on.clear();
+            for val in slot.vars.values() {
+                for target_id in extract_winner_refs(val) {
+                    if target_id != slot.id {
+                        validate_identifier(&target_id)?;
+                        slot.depends_on.push(target_id);
+                    }
+                }
+            }
+        }
+    }
+
     let spec = match profile {
         RenderProfile::Novelai(nai) => {
             let mut spec = resolve_novelai_spec(nai, slot)?;
-            if let Some(ref params) = slot.params {
-                super::apply_novelai_params_override(&mut spec, params)?;
+            if let Some(ref ov) = effective {
+                super::apply_novelai_params_override(&mut spec, ov)?;
             }
             NativeSpec::Novelai(Box::new(spec))
         }
         RenderProfile::Comfyui(comfy) => {
             let workflow = entry.get_or_load_comfy_workflow(ws, &comfy.workflow)?;
-            NativeSpec::Comfyui(resolve_comfyui_spec_with_workflow(comfy, slot, workflow)?)
+            let mut resolved =
+                if let Some(ov) = effective.as_ref().filter(|o| !o.bindings.is_empty()) {
+                    let mut patched = comfy.clone();
+                    for (target, raw_val) in &ov.bindings {
+                        super::parse_comfy_binding_path(target)?;
+                        if raw_val.is_null() {
+                            patched.bindings.remove(target);
+                        } else {
+                            let binding: super::ComfyBindingValue =
+                                serde_json::from_value(raw_val.clone()).map_err(|err| {
+                                    UibeniError::Binding(format!(
+                                        "invalid ComfyUI binding override '{target}': {err}"
+                                    ))
+                                })?;
+                            patched.bindings.insert(target.clone(), binding);
+                        }
+                    }
+                    resolve_comfyui_spec_with_workflow(&patched, slot, workflow)?
+                } else {
+                    resolve_comfyui_spec_with_workflow(comfy, slot, workflow)?
+                };
+            resolved.params_override = effective.map(Box::new);
+            NativeSpec::Comfyui(resolved)
         }
     };
     slot.estimated_anlas = match &spec {

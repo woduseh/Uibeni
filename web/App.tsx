@@ -109,7 +109,6 @@ export function App({ client: injectedClient }: AppProps = {}) {
   const [initName, setInitName] = useState('');
   const [initPreset, setInitPreset] = useState('nai-v5');
   const [initTargetBot, setInitTargetBot] = useState('');
-  const [initFromImage, setInitFromImage] = useState('');
 
   const resetFilters = useCallback(() => {
     setFilter('all');
@@ -326,7 +325,6 @@ export function App({ client: injectedClient }: AppProps = {}) {
       initName.trim(),
       initTargetBot.trim() || null,
       initPreset,
-      initFromImage.trim() || null,
     );
   }
 
@@ -882,28 +880,16 @@ export function App({ client: injectedClient }: AppProps = {}) {
                 <span>프리셋</span>
                 <select value={initPreset} onChange={(e) => setInitPreset(e.target.value)}>
                   <option value="nai-v5">NovelAI V5 Full (0 Anlas 기본)</option>
-                  <option value="nai-v5-spicy">NovelAI V5 Spicy (0 Anlas · 성인 팩)</option>
-                  <option value="comfy-anima-ilxl">ComfyUI Anima + ILXL 2단</option>
-                  <option value="hybrid">Hybrid (NAI V4.5 + ComfyUI)</option>
-                  <option value="nai-v45">NovelAI V4.5 Precise Reference</option>
+                  <option value="comfyui">ComfyUI 2단 워크플로 스타터</option>
                 </select>
               </label>
               <label className="field-stack">
-                <span>연결할 uifumi 봇 경로 (선택)</span>
+                <span>배포 대상 폴더 경로 (선택)</span>
                 <input
                   type="text"
                   value={initTargetBot}
                   onChange={(e) => setInitTargetBot(e.target.value)}
                   placeholder="예: ../works/bots/seo-riha"
-                />
-              </label>
-              <label className="field-stack">
-                <span>레퍼런스 이미지 부트스트랩 (선택)</span>
-                <input
-                  type="text"
-                  value={initFromImage}
-                  onChange={(e) => setInitFromImage(e.target.value)}
-                  placeholder="예: D:\refs\style_sample.png (메타·화풍 자동 추출)"
                 />
               </label>
               <button type="submit" className="btn-secondary" disabled={busy}>

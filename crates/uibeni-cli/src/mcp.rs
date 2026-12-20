@@ -8,9 +8,9 @@ use uibeni_core::{
     cache::{AtelierCache, RuntimeConfigCache},
     config::RuntimeConfig,
     service::{
-        dispatch_batch_command, dispatch_danbooru_command, dispatch_env_command,
-        dispatch_plan_command, dispatch_review_command, handle_export, BatchCommand,
-        DanbooruCommand, EnvCommand, ExportRequest, PlanCommand, ReviewCommand, WorkerLauncher,
+        dispatch_batch_command, dispatch_env_command, dispatch_plan_command,
+        dispatch_review_command, handle_export, BatchCommand, EnvCommand, ExportRequest,
+        PlanCommand, ReviewCommand, WorkerLauncher,
     },
 };
 
@@ -141,11 +141,7 @@ fn handle_tool_call(
         name == "uibeni_review" && args.get("compact").and_then(Value::as_bool) == Some(true);
     let want_inline_image = name == "uibeni_review"
         && match action {
-            Some("contact_sheet" | "lookbook" | "stage_preview") => args
-                .get("inline_image")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            Some("inspect") => args
+            Some("contact_sheet" | "inspect") => args
                 .get("inline_image")
                 .and_then(Value::as_bool)
                 .unwrap_or(true),
@@ -317,10 +313,6 @@ fn dispatch_tool_with_cache(
             let report = handle_export(&req).map_err(|e| e.to_string())?;
             serde_json::to_value(report).map_err(|e| e.to_string())
         }
-        "danbooru_tag" => {
-            let cmd: DanbooruCommand = serde_json::from_value(args).map_err(|e| e.to_string())?;
-            dispatch_danbooru_command(cmd).map_err(|e| e.to_string())
-        }
         _ => Err(format!("unknown tool: {name}")),
     }
 }
@@ -429,28 +421,27 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "uibeni_plan",
-            "description": "공방 초기화(init)·무결성 점검(doctor)·슬롯·DAG·예상 비용 점검(기본 plan)·프롬프트/바인딩 드라이런(explain)·이미지 메타 역추출(inspect_meta)을 수행합니다.",
+            "description": "공방 초기화(init)·무결성 점검(doctor)·슬롯·DAG·예상 비용 점검(기본 plan)·프롬프트/바인딩 드라이런(explain)을 수행합니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["plan", "explain", "init", "doctor", "inspect_meta"],
-                        "description": "plan(기본): 슬롯·예상 비용 점검, explain: 최종 프롬프트·바인딩·린트 드라이런, init: 새 공방 초기화, doctor: 원본·선정·배포 해시 읽기 전용 점검, inspect_meta: 이미지 메타 조회"
+                        "enum": ["plan", "explain", "init", "doctor"],
+                        "description": "plan(기본): 슬롯·예상 비용 점검, explain: 최종 프롬프트·바인딩·린트 드라이런, init: 새 공방 초기화, doctor: 원본·선정·배포 해시 읽기 전용 점검"
                     },
-                    "workspace_dir": { "type": "string", "description": "에셋 공방 폴더 절대 경로 (action=inspect_meta 시 생략 가능)" },
+                    "workspace_dir": { "type": "string", "description": "에셋 공방 폴더 절대 경로" },
                     "name": { "type": "string", "description": "action=init 전용: 공방 이름 (생략 시 폴더명 사용)" },
                     "target_dir": { "type": "string", "description": "action=init 전용: 배포 대상 폴더 경로 (선택)" },
                     "preset": { "type": "string", "description": "action=init 전용: 스타터 프리셋 (nai-v5[기본] | comfyui)" },
-                    "from_image": { "type": "string", "description": "action=init 전용: 기존 PNG/WebP 레퍼런스에서 화풍·파라미터를 역추출해 부트스트랩할 이미지 경로" },
-                    "image_path": { "type": "string", "description": "action=inspect_meta 전용: 메타데이터를 검사할 PNG/WebP/JPEG 이미지 경로" },
                     "profile": { "type": "string", "description": "선택적 렌더 프로필 상대 경로 오버라이드" },
                     "slot_id": { "type": "string", "description": "action=plan|explain: 단일 슬롯 ID만 선택 점검" },
                     "slot_ids": { "type": "array", "items": { "type": "string" }, "description": "action=plan|explain: 특정 슬롯 ID 목록만 선택 점검" },
                     "slot_filter": { "type": "string", "description": "선택적 슬롯 ID 부분 문자열 필터" },
                     "preflight": { "type": "boolean", "description": "action=plan 전용: true 시 정적 @image 파일, 바인딩 반영 후 ComfyUI 노드·모델 실존 여부, 프롬프트 린트를 사전 점검" },
-                    "lint_tags": { "type": "boolean", "description": "action=explain 전용: 오프라인 Danbooru 태그 포맷·오타 및 긍정/부정 충돌 검사 실행 여부 (기본 true)" }
+                    "lint_tags": { "type": "boolean", "description": "action=explain 전용: 태그 구두점 오타·가중치 블록 닫힘·긍정/부정 충돌 검사 실행 여부 (기본 true)" }
                 },
+                "required": ["workspace_dir"],
                 "additionalProperties": false
             }
         }),
@@ -496,7 +487,16 @@ pub fn tool_definitions() -> Value {
                         "additionalProperties": { "type": "integer", "minimum": 0 },
                         "description": "슬롯별 고정 시드 맵 (slot_id -> seed; seed·매니페스트 시드보다 최우선)"
                     },
-                    "params_override": params_override_schema("선택적 샘플링·모델·해상도 파라미터 오버라이드"),
+                    "params_override": params_override_schema("선택적 샘플링·모델·해상도·extra_params 오버라이드"),
+                    "vars_override": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "description": "파일 수정 없이 슬롯 템플릿 변수({{var}})를 일회성으로 덮어쓰는 맵"
+                    },
+                    "bindings_override": {
+                        "type": "object",
+                        "description": "파일 수정 없이 ComfyUI 노드 바인딩을 일회성으로 덮어쓰는 맵 (null 지정 시 해당 바인딩 제거)"
+                    },
                     "auto_stage": {
                         "type": "boolean",
                         "description": "enqueue·refine 전용: 완료 시 첫 후보를 자동 가승인(staged)하여 후속 @winner 슬롯을 즉시 승격 (기존 크롭 보존)"
@@ -512,19 +512,19 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "uibeni_review",
-            "description": "후보 조회(summary), 원본 직접 확인(inspect), 비교 시트(contact_sheet), 룩북(lookbook), 스테이지 합성(stage_preview), 일괄 판정·잠금·해제·선택취소·크롭 설정/해제·폐기·리롤(decide/lock/unlock/unstage/stage_pick/reject/unreject/reroll), 외부 편집 브리지(prepare_edit/ingest), 임시 파일 정리(gc)를 수행합니다.",
+            "description": "후보 조회(summary), 원본 직접 확인(inspect, 기본 인라인 이미지), 비교 시트(contact_sheet, 기본 인라인 이미지), 일괄 판정·잠금·해제·선택취소·크롭 설정/해제·폐기·리롤(decide/lock/unlock/unstage/stage_pick/reject/unreject/reroll), 외부 편집 브리지(prepare_edit/ingest), 임시 파일 정리(gc)를 수행합니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "workspace_dir": { "type": "string", "description": "에셋 공방 폴더 절대 경로" },
                     "action": {
                         "type": "string",
-                        "enum": ["summary", "inspect", "contact_sheet", "lookbook", "stage_preview", "stage_pick", "lock", "unlock", "unstage", "reject", "unreject", "reroll", "decide", "prepare_edit", "ingest", "gc"],
-                        "description": "summary: 후보 현황, inspect: 선택한 후보 원본 메타·인라인 이미지 직접 확인, contact_sheet: 비교 시트, lookbook: 대표 그리드·원본 복사, stage_preview: RGBA 합성, decide: 일괄 가승인·잠금·해제·선택취소·크롭·폐기·리롤, lock/unlock/unstage: 확정·해제·미선정 초기화, prepare_edit/ingest: 외부 편집 브리지, gc: 폐기본·고아 썸네일·임시 시트 정리"
+                        "enum": ["summary", "inspect", "contact_sheet", "stage_pick", "lock", "unlock", "unstage", "reject", "unreject", "reroll", "decide", "prepare_edit", "ingest", "gc"],
+                        "description": "summary: 후보 현황, inspect: 선택한 후보 원본 메타·인라인 이미지 직접 확인, contact_sheet: 비교 시트·인라인 이미지 반환, decide: 일괄 가승인·잠금·해제·선택취소·크롭·폐기·리롤, lock/unlock/unstage: 확정·해제·미선정 초기화, prepare_edit/ingest: 외부 편집 브리지, gc: 폐기본·고아 썸네일·임시 시트 정리"
                     },
                     "slot_id": { "type": "string", "description": "단일 슬롯 ID (contact_sheet에서 생략 시 다중 슬롯 메가 시트 모드)" },
-                    "slot_ids": { "type": "array", "items": { "type": "string" }, "description": "summary·inspect·contact_sheet·lookbook·stage_preview·lock·unlock·unstage·reroll·prepare_edit 대상 슬롯 목록" },
-                    "slot_filter": { "type": "string", "description": "summary·contact_sheet·lookbook 대상 슬롯 부분 문자열 필터" },
+                    "slot_ids": { "type": "array", "items": { "type": "string" }, "description": "summary·inspect·contact_sheet·lock·unlock·unstage·reroll·prepare_edit 대상 슬롯 목록" },
+                    "slot_filter": { "type": "string", "description": "summary·contact_sheet 대상 슬롯 부분 문자열 필터" },
                     "max_slots_per_sheet": { "type": "integer", "minimum": 1, "maximum": 64, "description": "메가 시트 1장당 최대 슬롯 행 수 (기본 8, 최대 64; WebP 높이 한계 내에서 자동 분할)" },
                     "candidate_id": { "type": "string", "description": "후보 ID 또는 시트 배지(#1, #2...; lock·inspect에서 생략 시 현재 선택/최신 후보; unreject는 X1/#X1/#n 지원)" },
                     "candidate_ids": { "type": "array", "items": { "type": "string" }, "description": "reject·unreject 전용: 폐기하거나 복원할 후보 ID 또는 배지 목록" },
@@ -605,12 +605,12 @@ pub fn tool_definitions() -> Value {
                     },
                     "match_anchor_canvas": {
                         "type": "boolean",
-                        "description": "ingest 전용: 기준 앵커·부모 해상도에 맞춰 자동 정렬(동일 비율 리사이즈, 8% 이내 미세 비율 차는 앵커와 비교해 cover/stretch 중 오차가 작은 쪽 선택; 기본 true)"
+                        "description": "ingest 전용: 기준 앵커·부모 해상도에 맞춰 자동 정렬(기본 true; false 지정 시 canvas_fit=none과 동일)"
                     },
-                    "feather_region": crop_rect_schema(Some("ingest 전용: 부분 합성 정규화 영역(0..1). 지정 시 해당 영역만 자연스럽게 교체하고 외부 픽셀은 원본 그대로 유지")),
-                    "feather_ratio": {
-                        "type": "number",
-                        "description": "ingest 전용: 경계 블렌딩 폭 비율 (기본 0.12, 범위 0.02..0.45)"
+                    "canvas_fit": {
+                        "type": "string",
+                        "enum": ["cover", "contain", "none", "stretch"],
+                        "description": "ingest 전용: 기준 캔버스 비율 맞춤 정책 (기본 cover: 왜곡 없는 중앙 크롭+리사이즈, contain: 비율 유지 패딩, none: 원본 크기 유지, stretch: 강제 비율 변형)"
                     },
                     "auto_stage": {
                         "type": "boolean",
@@ -620,10 +620,6 @@ pub fn tool_definitions() -> Value {
                         "type": "boolean",
                         "description": "ingest·reroll·decide(reroll_slots): 완료/편입 직후 자동 최종 잠금(locked) 적용 여부 (기본 false)"
                     },
-                    "allow_multi_hop": {
-                        "type": "boolean",
-                        "description": "ingest 전용: 이미 편집된 후보(hop>=1)의 다단계 연속 재편입 허용 여부 (기본 true)"
-                    },
                     "ingests": {
                         "type": "array",
                         "items": {
@@ -632,25 +628,26 @@ pub fn tool_definitions() -> Value {
                                 "slot_id": { "type": "string", "description": "편입할 대상 슬롯 ID" },
                                 "image_path": { "type": "string", "description": "편입할 외부 편집 이미지 절대 경로" },
                                 "parent_candidate_id": { "type": "string", "description": "원본 부모 후보 ID 또는 #배지" },
-                                "ref_slot_id": { "type": "string", "description": "캔버스 크기·부분 합성 기준 앵커 슬롯 ID 오버라이드" },
+                                "ref_slot_id": { "type": "string", "description": "캔버스 크기 기준 앵커 슬롯 ID 오버라이드" },
                                 "instruction": { "type": "string", "description": "편집 의도 메모" },
                                 "backend": { "type": "string", "description": "후보 출처 라벨 (기본 nanobanana)" },
-                                "match_anchor_canvas": { "type": "boolean", "description": "기준 앵커·부모 해상도에 맞춰 자동 정렬(8% 이내 미세 비율 차는 앵커와 비교해 cover/stretch 자동 선택; 기본 true)" },
-                                "feather_region": crop_rect_schema(Some("부분 합성 정규화 영역(0..1)")),
-                                "feather_ratio": { "type": "number", "description": "경계 블렌딩 폭 비율 (기본 0.12, 범위 0.02..0.45)" },
+                                "match_anchor_canvas": { "type": "boolean", "description": "기준 앵커·부모 해상도에 맞춰 자동 정렬(기본 true)" },
+                                "canvas_fit": {
+                                    "type": "string",
+                                    "enum": ["cover", "contain", "none", "stretch"],
+                                    "description": "기준 캔버스 맞춤 정책 (기본 cover)"
+                                },
                                 "auto_stage": { "type": "boolean", "description": "편입 직후 가승인(staged) 적용 여부 (기본 false)" },
-                                "auto_lock": { "type": "boolean", "description": "편입 직후 최종 잠금(locked) 적용 여부 (기본 false)" },
-                                "allow_multi_hop": { "type": "boolean", "description": "이미 편집된 후보(hop>=1)의 다단계 재편입 허용 여부 (기본 true)" }
+                                "auto_lock": { "type": "boolean", "description": "편입 직후 최종 잠금(locked) 적용 여부 (기본 false)" }
                             },
                             "required": ["slot_id", "image_path"],
                             "additionalProperties": false
                         },
                         "description": "ingest 일괄 전용: 편입 항목 객체 배열"
                     },
-                    "inspect_roi": crop_rect_schema(Some("contact_sheet 전용: 얼굴·상반신 등 세부를 확대 인셋으로 함께 보여줄 정규화 영역(0..1)")),
                     "inline_image": {
                         "type": "boolean",
-                        "description": "inspect(기본 true)·contact_sheet·lookbook·stage_preview(기본 false): true 시 이미지를 MCP image 블록으로 즉시 반환"
+                        "description": "inspect·contact_sheet(기본 true): true 시 이미지를 MCP image 블록으로 즉시 반환 (false 지정 시 파일 경로만 반환)"
                     },
                     "seed": {
                         "type": "integer",
@@ -662,47 +659,15 @@ pub fn tool_definitions() -> Value {
                         "additionalProperties": { "type": "integer", "minimum": 0 },
                         "description": "reroll·decide(reroll_slots) 시 슬롯별 고정 시드 맵 (slot_id -> seed; seed·매니페스트 시드보다 최우선)"
                     },
-                    "params_override": params_override_schema("reroll·decide(reroll_slots) 시 선택적 샘플링·모델·해상도 파라미터 오버라이드"),
-                    "columns": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": 16,
-                        "description": "lookbook(자동 2..4, 최대 16)·stage_preview(grid, 기본 2, 최대 8) 열 수 오버라이드"
+                    "params_override": params_override_schema("reroll·decide(reroll_slots) 시 선택적 샘플링·모델·해상도·extra_params 오버라이드"),
+                    "vars_override": {
+                        "type": "object",
+                        "additionalProperties": { "type": "string" },
+                        "description": "reroll·decide(reroll_slots) 시 슬롯 템플릿 변수({{var}}) 일회성 오버라이드 맵"
                     },
-                    "title": {
-                        "type": "string",
-                        "description": "lookbook·stage_preview(grid) 상단 헤더 제목"
-                    },
-                    "output_path": {
-                        "type": "string",
-                        "description": "lookbook·stage_preview 출력 PNG 경로 (생략 시 .uibeni/sheets/ 아래 타임스탬프 PNG)"
-                    },
-                    "copy_originals_dir": {
-                        "type": "string",
-                        "description": "lookbook 전용: 지정 시 각 슬롯의 대표 후보 원본을 PNG tEXt·stealth_pngcomp 메타 포함 무손실 바이트 그대로 <slot_id>.<ext>로 복사할 디렉터리"
-                    },
-                    "bg_path": {
-                        "type": "string",
-                        "description": "stage_preview 전용(필수): 배경 이미지 경로 (공방 상대 경로 또는 절대 경로)"
-                    },
-                    "sprite_paths": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "stage_preview 전용: 배경 위에 합성할 RGBA 스프라이트 이미지 경로 목록 (slot_ids와 단독 또는 병행 가능)"
-                    },
-                    "labels": {
-                        "type": "array",
-                        "items": { "type": "string" },
-                        "description": "stage_preview 전용: 각 스프라이트 프레임 상단 배너에 표시할 라벨 목록"
-                    },
-                    "mode": {
-                        "type": "string",
-                        "enum": ["ensemble", "grid"],
-                        "description": "stage_preview 전용: ensemble(기본, 1..N 스프라이트를 배경 위 하단 정렬·균등 배치) 또는 grid(각 스프라이트별 인게임 무드보드 비교 그리드)"
-                    },
-                    "dialogue_bar": {
-                        "type": "boolean",
-                        "description": "stage_preview 전용: 하단 18% 반투명 VN 대화창 바 오버레이 여부 (기본 grid=true, ensemble=false)"
+                    "bindings_override": {
+                        "type": "object",
+                        "description": "reroll·decide(reroll_slots) 시 ComfyUI 노드 바인딩 일회성 오버라이드 맵"
                     }
                 },
                 "required": ["workspace_dir", "action"],
@@ -728,30 +693,6 @@ pub fn tool_definitions() -> Value {
                     "write_lockfile": { "type": "boolean", "description": "공방 루트 uibeni.lock.yaml에 배포된 후보 시드·크롭·레시피 자동 기록 여부 (기본 true, dry_run=true 시 미기록)" }
                 },
                 "required": ["workspace_dir"],
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "danbooru_tag",
-            "description": "오프라인 Danbooru 태그 사전으로 프롬프트용 태그를 검색하거나 일괄 검증합니다.",
-            "inputSchema": {
-                "type": "object",
-                "properties": {
-                    "action": {
-                        "type": "string",
-                        "enum": ["search", "validate"],
-                        "description": "search: 태그 검색, validate: 일괄 유효성 검증 및 유사 제안"
-                    },
-                    "query": { "type": "string", "description": "search 전용: 검색어 (접두어 우선 매칭, 공백은 밑줄로 정규화)" },
-                    "tags": { "type": "array", "items": { "type": "string" }, "description": "validate 전용: 검증할 태그 문자열 목록" },
-                    "category": {
-                        "type": "string",
-                        "enum": ["general", "artist", "copyright", "character", "meta", "rating", "other"],
-                        "description": "search 전용: 태그 분류 필터"
-                    },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 500, "description": "search 전용: 최대 반환 개수 (기본 20, 최대 500)" }
-                },
-                "required": ["action"],
                 "additionalProperties": false
             }
         }),
@@ -795,29 +736,8 @@ mod tests {
                 "id": 4,
                 "method": "tools/call",
                 "params": {
-                    "name": "danbooru_tag",
-                    "arguments": { "action": "search", "query": "long_hair", "limit": 3 }
-                }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 5,
-                "method": "tools/call",
-                "params": {
                     "name": "uibeni_export",
                     "arguments": { "workspace_dir": dir.path().to_string_lossy(), "dry_run": true }
-                }
-            }),
-            json!({
-                "jsonrpc": "2.0",
-                "id": 6,
-                "method": "tools/call",
-                "params": {
-                    "name": "uibeni_plan",
-                    "arguments": {
-                        "action": "inspect_meta",
-                        "image_path": sample_img_path.to_string_lossy()
-                    }
                 }
             }),
         ];
@@ -835,7 +755,7 @@ mod tests {
             .lines()
             .map(|l| serde_json::from_str(l).unwrap())
             .collect();
-        assert_eq!(lines.len(), 6);
+        assert_eq!(lines.len(), 4);
 
         let instructions = lines[0]["result"]["instructions"].as_str().unwrap_or("");
         assert!(instructions.contains("max_anlas"));
@@ -848,7 +768,7 @@ mod tests {
         );
 
         let tools = lines[1]["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 6);
+        assert_eq!(tools.len(), 5);
         let env_tool = tools
             .iter()
             .find(|t| t["name"] == json!("uibeni_env"))
@@ -862,27 +782,13 @@ mod tests {
             .find(|t| t["name"] == json!("uibeni_batch"))
             .unwrap();
         assert!(batch_tool["inputSchema"]["properties"]["slot_seeds"].is_object());
+        assert!(batch_tool["inputSchema"]["properties"]["vars_override"].is_object());
         let review_tool = tools
             .iter()
             .find(|t| t["name"] == json!("uibeni_review"))
             .unwrap();
-        let review_actions = review_tool["inputSchema"]["properties"]["action"]["enum"]
-            .as_array()
-            .unwrap();
-        assert!(review_actions.contains(&json!("lookbook")));
-        assert!(review_actions.contains(&json!("stage_preview")));
         assert!(review_tool["inputSchema"]["properties"]["slot_seeds"].is_object());
-        assert!(review_tool["inputSchema"]["properties"]["copy_originals_dir"].is_object());
-        assert!(review_tool["inputSchema"]["properties"]["bg_path"].is_object());
-        let danbooru_tool = tools
-            .iter()
-            .find(|t| t["name"] == json!("danbooru_tag"))
-            .unwrap();
-        let cat_enum = danbooru_tool["inputSchema"]["properties"]["category"]["enum"]
-            .as_array()
-            .unwrap();
-        assert!(cat_enum.contains(&json!("general")));
-        assert!(cat_enum.contains(&json!("character")));
+        assert!(review_tool["inputSchema"]["properties"]["canvas_fit"].is_object());
 
         assert_eq!(lines[2]["result"]["isError"], json!(false));
         let plan_text = lines[2]["result"]["content"][0]["text"].as_str().unwrap();
@@ -891,50 +797,6 @@ mod tests {
         assert_eq!(plan_val["estimated_anlas_total"], json!(0));
 
         assert_eq!(lines[3]["result"]["isError"], json!(false));
-        let tag_text = lines[3]["result"]["content"][0]["text"].as_str().unwrap();
-        let tag_val: Value = serde_json::from_str(tag_text).unwrap();
-        assert_eq!(tag_val["tags"][0]["name"], json!("long_hair"));
-
-        assert_eq!(lines[4]["result"]["isError"], json!(false));
-
-        assert_eq!(lines[5]["result"]["isError"], json!(false));
-        let meta_text = lines[5]["result"]["content"][0]["text"].as_str().unwrap();
-        let meta_val: Value = serde_json::from_str(meta_text).unwrap();
-        assert_eq!(meta_val["format"], json!("png"));
-        assert_eq!(meta_val["width"], json!(1));
-        assert_eq!(meta_val["height"], json!(1));
-        assert_eq!(meta_val["source_kind"], json!("none"));
-
-        let stage_req = json!({
-            "jsonrpc": "2.0",
-            "id": 8,
-            "method": "tools/call",
-            "params": {
-                "name": "uibeni_review",
-                "arguments": {
-                    "workspace_dir": dir.path().to_string_lossy(),
-                    "action": "stage_preview",
-                    "bg_path": "refs/sample.png",
-                    "sprite_paths": ["refs/sample.png"],
-                    "mode": "ensemble",
-                    "inline_image": true
-                }
-            }
-        });
-        let mut stage_out = Vec::new();
-        run_stdio_loop(
-            Cursor::new(format!("{stage_req}\n").as_bytes()),
-            &mut stage_out,
-        )
-        .unwrap();
-        let stage_resp: Value =
-            serde_json::from_str(std::str::from_utf8(&stage_out).unwrap().trim()).unwrap();
-        assert_eq!(stage_resp["result"]["isError"], json!(false));
-        let content = stage_resp["result"]["content"].as_array().unwrap();
-        assert_eq!(content.len(), 2);
-        assert_eq!(content[1]["type"], json!("image"));
-        assert_eq!(content[1]["mimeType"], json!("image/png"));
-        assert!(!content[1]["data"].as_str().unwrap().is_empty());
 
         let extra_reqs = [
             json!({
@@ -1050,8 +912,7 @@ mod tests {
                         "workspace_dir": dir.path().to_string_lossy(),
                         "action": "contact_sheet",
                         "slot_ids": ["Char_Home_Default", "Char_Home_Smile", "Char_School_Default"],
-                        "max_slots_per_sheet": 1,
-                        "inline_image": true
+                        "max_slots_per_sheet": 1
                     }
                 }
             }),
@@ -1338,9 +1199,6 @@ mod tests {
             "uibeni_export" => serde_json::from_value::<ExportRequest>(args)
                 .map(|_| ())
                 .map_err(|e| e.to_string()),
-            "danbooru_tag" => serde_json::from_value::<DanbooruCommand>(args)
-                .map(|_| ())
-                .map_err(|e| e.to_string()),
             other => Err(format!("unhandled tool '{other}'")),
         }
     }
@@ -1397,9 +1255,9 @@ mod tests {
 
         let tools = tool_definitions();
         let tool_list = tools.as_array().expect("tool_definitions array");
-        assert_eq!(tool_list.len(), 6);
+        assert_eq!(tool_list.len(), 5);
 
-        let minimal_bases: [(&str, Vec<(&str, Value)>); 6] = [
+        let minimal_bases: [(&str, Vec<(&str, Value)>); 5] = [
             (
                 "uibeni_env",
                 vec![
@@ -1425,10 +1283,6 @@ mod tests {
                     (
                         "explain",
                         json!({ "action": "explain", "workspace_dir": "C:/ws" }),
-                    ),
-                    (
-                        "inspect_meta",
-                        json!({ "action": "inspect_meta", "image_path": "C:/a.png" }),
                     ),
                 ],
             ),
@@ -1475,14 +1329,6 @@ mod tests {
                     (
                         "contact_sheet",
                         json!({ "action": "contact_sheet", "workspace_dir": "C:/ws" }),
-                    ),
-                    (
-                        "lookbook",
-                        json!({ "action": "lookbook", "workspace_dir": "C:/ws" }),
-                    ),
-                    (
-                        "stage_preview",
-                        json!({ "action": "stage_preview", "workspace_dir": "C:/ws", "bg_path": "refs/bg.png" }),
                     ),
                     (
                         "stage_pick",
@@ -1534,13 +1380,6 @@ mod tests {
             (
                 "uibeni_export",
                 vec![("<default>", json!({ "workspace_dir": "C:/ws" }))],
-            ),
-            (
-                "danbooru_tag",
-                vec![
-                    ("search", json!({ "action": "search" })),
-                    ("validate", json!({ "action": "validate" })),
-                ],
             ),
         ];
 
@@ -1641,9 +1480,9 @@ mod tests {
                 "CropRect",
                 "uibeni_review",
                 json!({
-                    "action": "contact_sheet",
+                    "action": "lock",
                     "workspace_dir": "C:/ws",
-                    "inspect_roi": {
+                    "crop": {
                         "x": 0.0,
                         "y": 0.0,
                         "w": 0.5,
@@ -1718,21 +1557,22 @@ mod tests {
         });
 
         enum_field_extractor!(plan_fields, PlanCommand, {
-            Init("init") { workspace_dir, name, target_dir, preset, from_image },
+            Init("init") { workspace_dir, name, target_dir, preset },
             Doctor("doctor") { workspace_dir },
             Plan("plan") { workspace_dir, profile, slot_id, slot_ids, slot_filter, preflight },
             Explain("explain") { workspace_dir, profile, slot_id, slot_ids, slot_filter, lint_tags },
-            InspectMeta("inspect_meta") { image_path },
         });
 
         enum_field_extractor!(batch_fields, BatchCommand, {
             Enqueue("enqueue") {
                 workspace_dir, profile, slot_id, slot_ids, samples_per_slot, max_anlas, max_images,
-                wait_ms, stage, seed, slot_seeds, params_override, auto_stage, auto_lock
+                wait_ms, stage, seed, slot_seeds, params_override, vars_override,
+                bindings_override, auto_stage, auto_lock
             },
             Refine("refine") {
                 workspace_dir, profile, slot_id, slot_ids, samples_per_slot, max_anlas, max_images,
-                wait_ms, seed, slot_seeds, params_override, auto_stage, auto_lock
+                wait_ms, seed, slot_seeds, params_override, vars_override, bindings_override,
+                auto_stage, auto_lock
             },
             Status("status") { workspace_dir, batch_id, slot_id, slot_ids, status, limit },
             Pause("pause") { workspace_dir, batch_id },
@@ -1745,15 +1585,7 @@ mod tests {
             Summary("summary") { workspace_dir, slot_id, slot_ids, slot_filter, include_rejected, compact, changed_only, affected_by, offset, limit },
             ContactSheet("contact_sheet") {
                 workspace_dir, slot_id, slot_ids, slot_filter, max_slots_per_sheet,
-                include_rejected, inspect_roi, inline_image
-            },
-            Lookbook("lookbook") {
-                workspace_dir, slot_id, slot_ids, slot_filter, columns, title, output_path,
-                copy_originals_dir, inline_image
-            },
-            StagePreview("stage_preview") {
-                workspace_dir, bg_path, slot_id, slot_ids, sprite_paths, labels, mode,
-                dialogue_bar, columns, title, output_path, inline_image
+                include_rejected, inline_image
             },
             StagePick("stage_pick") { workspace_dir, slot_id, candidate_id },
             Lock("lock") {
@@ -1767,24 +1599,19 @@ mod tests {
             Unreject("unreject") { workspace_dir, slot_id, candidate_id, candidate_ids },
             Reroll("reroll") {
                 workspace_dir, slot_id, slot_ids, profile, samples_per_slot, max_anlas, max_images,
-                wait_ms, seed, slot_seeds, params_override, auto_stage, auto_lock
+                wait_ms, seed, slot_seeds, params_override, vars_override, bindings_override,
+                auto_stage, auto_lock
             },
             Decide("decide") {
                 workspace_dir, picks, locks, unlocks, unstages, crops, rejects, reroll_slots, profile,
                 samples_per_slot, max_anlas, max_images, wait_ms, seed, slot_seeds,
-                params_override, auto_stage, auto_lock
+                params_override, vars_override, bindings_override, auto_stage, auto_lock
             },
             PrepareEdit("prepare_edit") { workspace_dir, slot_id, slot_ids, candidate_id, stage_dir },
             Ingest("ingest") {
                 workspace_dir, ingests, slot_id, image_path, parent_candidate_id, ref_slot_id,
-                instruction, backend, match_anchor_canvas, feather_region, feather_ratio,
-                auto_stage, auto_lock, allow_multi_hop
+                instruction, backend, match_anchor_canvas, canvas_fit, auto_stage, auto_lock
             },
-        });
-
-        enum_field_extractor!(danbooru_fields, DanbooruCommand, {
-            Search("search") { query, category, limit },
-            Validate("validate") { tags },
         });
 
         let export_fields = struct_field_set!(
@@ -1813,11 +1640,9 @@ mod tests {
                 instruction,
                 backend,
                 match_anchor_canvas,
-                feather_region,
-                feather_ratio,
+                canvas_fit,
                 auto_stage,
-                auto_lock,
-                allow_multi_hop
+                auto_lock
             }
         );
         let crop_rect_fields = struct_field_set!(
@@ -1950,21 +1775,6 @@ mod tests {
             &ingest_item_fields,
         );
         assert_strict_object_schema(
-            "uibeni_review.properties.ingests.items.properties.feather_region",
-            &review_schema["properties"]["ingests"]["items"]["properties"]["feather_region"],
-            &crop_rect_fields,
-        );
-        assert_strict_object_schema(
-            "uibeni_review.properties.feather_region",
-            &review_schema["properties"]["feather_region"],
-            &crop_rect_fields,
-        );
-        assert_strict_object_schema(
-            "uibeni_review.properties.inspect_roi",
-            &review_schema["properties"]["inspect_roi"],
-            &crop_rect_fields,
-        );
-        assert_strict_object_schema(
             "uibeni_review.properties.crop",
             &review_schema["properties"]["crop"],
             &crop_rect_fields,
@@ -1984,17 +1794,6 @@ mod tests {
             "uibeni_export.inputSchema",
             &tool_by_name("uibeni_export")["inputSchema"],
             &export_fields,
-        );
-
-        let expected_danbooru_fields = collect_enum_fields::<DanbooruCommand, _>(
-            "danbooru_tag",
-            minimal_bases,
-            danbooru_fields,
-        );
-        assert_strict_object_schema(
-            "danbooru_tag.inputSchema",
-            &tool_by_name("danbooru_tag")["inputSchema"],
-            &expected_danbooru_fields,
         );
     }
 }

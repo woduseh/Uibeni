@@ -3,10 +3,10 @@ use crate::{
     error::Result,
     init_workspace_with_options,
     service::{
-        gc_workspace, handle_batch, handle_danbooru, handle_env, handle_explain_plan,
-        handle_export, handle_list_rejected, handle_plan, handle_review, handle_studio_snapshot,
-        resolve_candidate_id_or_badge, resolve_rejected_id_or_badge, BatchRequest, DanbooruRequest,
-        EnvRequest, ExplainPlanRequest, ExportRequest, PlanRequest, ReviewRequest, WorkerLauncher,
+        gc_workspace, handle_batch, handle_env, handle_explain_plan, handle_export,
+        handle_list_rejected, handle_plan, handle_review, handle_studio_snapshot,
+        resolve_candidate_id_or_badge, resolve_rejected_id_or_badge, BatchRequest, EnvRequest,
+        ExplainPlanRequest, ExportRequest, PlanRequest, ReviewRequest, WorkerLauncher,
     },
     store::{AtelierStore, CropRect},
     worker::ensure_worker_spawned,
@@ -53,7 +53,6 @@ pub enum RpcRequest {
     Batch(Box<BatchRequest>),
     Review(Box<ReviewRequest>),
     Export(ExportRequest),
-    Danbooru(DanbooruRequest),
     StagePick {
         workspace_dir: String,
         slot_id: String,
@@ -107,8 +106,6 @@ pub enum RpcRequest {
         target_bot_dir: Option<String>,
         #[serde(default)]
         preset: Option<String>,
-        #[serde(default)]
-        from_image: Option<String>,
     },
 }
 
@@ -132,7 +129,7 @@ impl RpcRequest {
             Self::Batch(req) => Some(req.workspace_dir.as_str()),
             Self::Review(req) => Some(req.workspace_dir.as_str()),
             Self::Export(req) => Some(req.workspace_dir.as_str()),
-            Self::Ping | Self::Env(_) | Self::Danbooru(_) => None,
+            Self::Ping | Self::Env(_) => None,
         }
     }
 }
@@ -194,7 +191,6 @@ pub fn dispatch_rpc(request: RpcRequest) -> Result<Value> {
             handle_review(&req, &runtime, &WorkerLauncher::SpawnDetached)
         }
         RpcRequest::Export(req) => Ok(serde_json::to_value(handle_export(&req)?)?),
-        RpcRequest::Danbooru(req) => handle_danbooru(&req),
         RpcRequest::StagePick {
             workspace_dir,
             slot_id,
@@ -360,39 +356,18 @@ pub fn dispatch_rpc(request: RpcRequest) -> Result<Value> {
             name,
             target_bot_dir,
             preset,
-            from_image,
         } => {
             let parsed_preset = InitPreset::parse(preset.as_deref().unwrap_or("nai-v5"))?;
-            if let Some(img_raw) = from_image
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                let report = crate::init_workspace_from_image(
-                    Path::new(&dir),
-                    &name,
-                    target_bot_dir.as_deref(),
-                    Some(parsed_preset),
-                    Path::new(img_raw),
-                )?;
-                Ok(json!({
-                    "workspace_dir": dir,
-                    "manifest_path": crate::paths::path_to_clean_string(&report.manifest_path),
-                    "copied_ref_rel_path": report.copied_ref_rel_path,
-                    "imported_profile_rel_path": report.imported_profile_rel_path,
-                }))
-            } else {
-                let manifest_path = init_workspace_with_options(
-                    Path::new(&dir),
-                    &name,
-                    target_bot_dir.as_deref(),
-                    parsed_preset,
-                )?;
-                Ok(json!({
-                    "workspace_dir": dir,
-                    "manifest_path": crate::paths::path_to_clean_string(&manifest_path),
-                }))
-            }
+            let manifest_path = init_workspace_with_options(
+                Path::new(&dir),
+                &name,
+                target_bot_dir.as_deref(),
+                parsed_preset,
+            )?;
+            Ok(json!({
+                "workspace_dir": dir,
+                "manifest_path": crate::paths::path_to_clean_string(&manifest_path),
+            }))
         }
     }
 }
@@ -566,7 +541,7 @@ mod tests {
     }
 
     #[test]
-    fn init_workspace_rpc_defaults_to_zero_anlas_nai_v5_and_supports_from_image() {
+    fn init_workspace_rpc_defaults_to_zero_anlas_nai_v5() {
         let dir = tempdir().unwrap();
         let ws_str = dir.path().to_string_lossy().to_string();
         let init_res = dispatch_rpc(RpcRequest::InitWorkspace {
@@ -574,7 +549,6 @@ mod tests {
             name: "ZeroAnlasDefault".into(),
             target_bot_dir: None,
             preset: None,
-            from_image: None,
         })
         .unwrap();
         assert!(init_res["manifest_path"]

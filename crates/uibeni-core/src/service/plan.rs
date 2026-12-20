@@ -78,6 +78,7 @@ pub struct CompiledComfyBinding {
 
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "backend", rename_all = "snake_case")]
+#[allow(clippy::large_enum_variant)]
 pub enum CompiledSlotSpec {
     Novelai {
         model: String,
@@ -103,6 +104,8 @@ pub enum CompiledSlotSpec {
         references: Vec<ResolvedNovelAiRef>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         img2img: Option<ResolvedNovelAiImg2Img>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        extra_params: BTreeMap<String, Value>,
     },
     Comfyui {
         workflow_rel_path: String,
@@ -479,6 +482,7 @@ pub fn handle_explain_plan_cached(
                         characters: spec.characters,
                         references: spec.references,
                         img2img: spec.img2img,
+                        extra_params: spec.extra_params,
                     });
                 }
                 NativeSpec::Comfyui(spec) => {

@@ -62,7 +62,6 @@ export interface StudioClient {
     name: string,
     targetBotDir: string | null,
     preset: string,
-    fromImage?: string | null,
   ): Promise<{ workspace_dir: string; manifest_path: string }>;
   stagePick(workspaceDir: string, slotId: string, candidateId: string): Promise<void>;
   lockPick(workspaceDir: string, slotId: string, candidateId: string): Promise<void>;
@@ -122,14 +121,8 @@ export class TauriStudioClient implements StudioClient {
     return loadStudioSnapshot(workspaceDir);
   }
 
-  initWorkspace(
-    dir: string,
-    name: string,
-    targetBotDir: string | null,
-    preset: string,
-    fromImage?: string | null,
-  ) {
-    return initWorkspace(dir, name, targetBotDir, preset, fromImage);
+  initWorkspace(dir: string, name: string, targetBotDir: string | null, preset: string) {
+    return initWorkspace(dir, name, targetBotDir, preset);
   }
 
   stagePick(workspaceDir: string, slotId: string, candidateId: string) {

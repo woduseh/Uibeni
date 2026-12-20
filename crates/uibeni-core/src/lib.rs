@@ -9,7 +9,6 @@ pub mod imgops;
 pub mod ingest;
 pub mod live_stream;
 pub mod manifest;
-pub mod meta;
 pub mod novelai;
 pub mod paths;
 pub mod planner;
@@ -108,7 +107,7 @@ pub fn init_workspace_with_options(
     target_bot_dir: Option<&str>,
     preset: InitPreset,
 ) -> Result<PathBuf> {
-    init_workspace_files(dir, name, target_bot_dir, preset, &[])
+    init_workspace_files(dir, name, target_bot_dir, preset)
 }
 
 fn starter_manifest(
@@ -189,19 +188,14 @@ fn init_workspace_files(
     name: &str,
     target_bot_dir: Option<&str>,
     preset: InitPreset,
-    imports: &[(&str, &[u8])],
 ) -> Result<PathBuf> {
     let manifest = starter_manifest(name, target_bot_dir, preset)?;
-    let mut files = imports.to_vec();
-    files.push((MANIFEST_FILENAME, manifest.as_bytes()));
-    for &(rel, _) in &files {
-        let path = dir.join(rel);
-        if path.try_exists()? {
-            return Err(UibeniError::Manifest(format!(
-                "cannot initialize workspace: '{}' already exists",
-                path.display()
-            )));
-        }
+    let manifest_path = dir.join(MANIFEST_FILENAME);
+    if manifest_path.try_exists()? {
+        return Err(UibeniError::Manifest(format!(
+            "cannot initialize workspace: '{}' already exists",
+            manifest_path.display()
+        )));
     }
 
     for folder in ["profiles", "workflows", "refs"] {
@@ -213,9 +207,9 @@ fn init_workspace_files(
         .iter()
         .copied()
         .chain([(".gitignore", ".uibeni/\n")])
-        .filter(|(rel, _)| !imports.iter().any(|(path, _)| path == rel))
         .filter(|(rel, _)| !dir.join(rel).is_file())
         .map(|(rel, content)| (rel, content.as_bytes()));
+    let files = [(MANIFEST_FILENAME, manifest.as_bytes())];
     let result = defaults.chain(files).try_for_each(|(rel, bytes)| {
         let path = dir.join(rel);
         let mut file = fs::File::create_new(&path)?;
@@ -228,59 +222,7 @@ fn init_workspace_files(
         }
         return Err(err.into());
     }
-    Ok(dir.join(MANIFEST_FILENAME))
-}
-
-#[derive(Debug, Clone)]
-pub struct InitFromImageReport {
-    pub manifest_path: PathBuf,
-    pub copied_ref_rel_path: String,
-    pub imported_profile_rel_path: String,
-    pub metadata: meta::ImageMetadataReport,
-}
-
-pub fn init_workspace_from_image(
-    dir: &Path,
-    name: &str,
-    target_bot_dir: Option<&str>,
-    preset: Option<InitPreset>,
-    image_path: &Path,
-) -> Result<InitFromImageReport> {
-    let image = meta::read_image_for_inspection(image_path)?;
-    let report = meta::inspect_image_metadata_bytes(&image)?;
-    let effective_preset = preset.unwrap_or(InitPreset::NaiV5);
-
-    let ext = match report.format.as_str() {
-        "png" => "png",
-        "webp" => "webp",
-        "jpeg" => "jpg",
-        _ => image_path
-            .extension()
-            .and_then(|s| s.to_str())
-            .filter(|s| !s.is_empty() && s.len() <= 8)
-            .unwrap_or("png"),
-    };
-    let copied_ref_rel_path = format!("refs/source.{ext}");
-    let imported_profile_rel_path = "profiles/nai_v5.yaml".to_string();
-    let profile_yaml = meta::build_imported_nai_v5_profile_yaml(&report, &copied_ref_rel_path);
-    profile::parse_profile_str(&profile_yaml)?;
-    let manifest_path = init_workspace_files(
-        dir,
-        name,
-        target_bot_dir,
-        effective_preset,
-        &[
-            (&copied_ref_rel_path, &image),
-            (&imported_profile_rel_path, profile_yaml.as_bytes()),
-        ],
-    )?;
-
-    Ok(InitFromImageReport {
-        manifest_path,
-        copied_ref_rel_path,
-        imported_profile_rel_path,
-        metadata: report,
-    })
+    Ok(manifest_path)
 }
 
 #[cfg(test)]

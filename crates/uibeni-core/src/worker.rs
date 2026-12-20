@@ -16,11 +16,12 @@ use crate::{
         normalize_nai_reference_canvas_for_model_with_crop, NovelAiClient,
     },
     profile::{
-        apply_novelai_params_override, compile_slot, novelai_is_v5_precise_reference_model,
-        NativeSpec, ResolvedComfyUiSpec, ResolvedComfyValue, NOVELAI_DEFAULT_JITTER_MIN_MS,
+        apply_comfy_params_override, compile_slot_with_override,
+        novelai_is_v5_precise_reference_model, NativeSpec, ResolvedComfyUiSpec, ResolvedComfyValue,
+        NOVELAI_DEFAULT_JITTER_MIN_MS,
     },
     store::{
-        now_epoch_ms, runtime_dir, AtelierStore, CropRect, JobParamsOverride, JobRecord, JobStatus,
+        now_epoch_ms, runtime_dir, AtelierStore, CropRect, JobRecord, JobStatus,
         DEFAULT_LEASE_TTL_MS,
     },
     write_atomic,
@@ -29,7 +30,7 @@ use base64::{engine::general_purpose::STANDARD as B64, Engine};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::HashMap,
     env, fs,
     path::{Path, PathBuf},
     process::{Command, Stdio},
@@ -344,7 +345,13 @@ impl WorkerSessionCache {
                 UibeniError::NotFound(format!("slot '{}' not found in manifest", job.slot_id))
             })?;
         let profile = self.ws_cache.get_or_load_profile(ws, &job.profile_path)?;
-        let spec = compile_slot(ws, &mut self.ws_cache, &profile, &mut slot)?;
+        let spec = compile_slot_with_override(
+            ws,
+            &mut self.ws_cache,
+            &profile,
+            &mut slot,
+            job.params_override.as_ref(),
+        )?;
         if job.remote_job_id.is_none()
             && job.input_hash.is_some()
             && job.depends_on != slot.depends_on
@@ -796,67 +803,6 @@ fn submit_next_comfy_job(
     }
 }
 
-fn apply_comfy_params_override(workflow: &mut BTreeMap<String, Value>, ov: &JobParamsOverride) {
-    if ov.is_empty() {
-        return;
-    }
-    let effective_cfg = ov.cfg.or(ov.scale);
-    let effective_denoise = ov.denoise.or(ov.strength);
-    for node_val in workflow.values_mut() {
-        let Some(obj) = node_val.as_object_mut() else {
-            continue;
-        };
-        let class_type = obj.get("class_type").and_then(Value::as_str).unwrap_or("");
-        let is_sampler = class_type.contains("Sampler") || class_type.contains("KSampler");
-        let is_latent = class_type.contains("EmptyLatent") || class_type.contains("LatentImage");
-        let Some(inputs) = obj.get_mut("inputs").and_then(Value::as_object_mut) else {
-            continue;
-        };
-        if is_sampler {
-            if let Some(cfg) = effective_cfg {
-                if inputs.get("cfg").is_some_and(|v| !v.is_array()) {
-                    inputs.insert("cfg".to_string(), json!(cfg));
-                }
-            }
-            if let Some(denoise) = effective_denoise {
-                if inputs.get("denoise").is_some_and(|v| !v.is_array()) {
-                    inputs.insert("denoise".to_string(), json!(denoise));
-                }
-            }
-            if let Some(steps) = ov.steps {
-                if inputs.get("steps").is_some_and(|v| !v.is_array()) {
-                    inputs.insert("steps".to_string(), json!(steps));
-                }
-            }
-            if let Some(ref sampler) = ov.sampler {
-                let trimmed = sampler.trim();
-                if !trimmed.is_empty() && inputs.get("sampler_name").is_some_and(|v| !v.is_array())
-                {
-                    inputs.insert("sampler_name".to_string(), json!(trimmed));
-                }
-            }
-            if let Some(ref scheduler) = ov.noise_schedule {
-                let trimmed = scheduler.trim();
-                if !trimmed.is_empty() && inputs.get("scheduler").is_some_and(|v| !v.is_array()) {
-                    inputs.insert("scheduler".to_string(), json!(trimmed));
-                }
-            }
-        }
-        if is_latent {
-            if let Some(w) = ov.width {
-                if inputs.get("width").is_some_and(|v| !v.is_array()) {
-                    inputs.insert("width".to_string(), json!(w));
-                }
-            }
-            if let Some(h) = ov.height {
-                if inputs.get("height").is_some_and(|v| !v.is_array()) {
-                    inputs.insert("height".to_string(), json!(h));
-                }
-            }
-        }
-    }
-}
-
 #[allow(clippy::too_many_arguments)]
 fn prepare_and_submit_comfy_job(
     workspace_dir: &Path,
@@ -950,7 +896,7 @@ fn prepare_and_submit_comfy_job(
         }
     }
 
-    if let Some(ref ov) = job.params_override {
+    if let Some(ref ov) = spec.params_override {
         apply_comfy_params_override(&mut workflow, ov);
     }
 
@@ -1208,7 +1154,7 @@ fn execute_novelai_job(
     cache: &mut WorkerSessionCache,
     client: Option<&NovelAiClient>,
 ) -> Result<()> {
-    let NativeSpec::Novelai(mut spec) = cache.compile_job(workspace_dir, job)? else {
+    let NativeSpec::Novelai(spec) = cache.compile_job(workspace_dir, job)? else {
         return Err(UibeniError::Profile(format!(
             "job '{}' no longer has a NovelAI profile",
             job.id
@@ -1220,9 +1166,6 @@ fn execute_novelai_job(
         message: "NovelAI API token is not configured (set NOVELAI_API_TOKEN or run 'uibeni auth set-novelai-token')".to_string(),
         uncertain: false,
     })?;
-    if let Some(ref ov) = job.params_override {
-        apply_novelai_params_override(&mut spec, ov)?;
-    }
     let mut inputs = JobInputs::new(store, job);
     inputs.verify(spec.estimated_anlas, |inputs| {
         spec.input_hash_with(|path| inputs.static_sha256(path))

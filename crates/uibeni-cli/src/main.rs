@@ -13,8 +13,7 @@ use uibeni_core::{
     config::{clear_novelai_token, resolve_novelai_token, set_novelai_token, RuntimeConfig},
     export::{export_workspace, ExportOptions},
     ingest::{ingest_candidates, IngestItem},
-    init_workspace_from_image, init_workspace_with_options,
-    meta::inspect_image_metadata_path,
+    init_workspace_with_options,
     service::{
         gc_workspace, handle_explain_plan, handle_plan, resolve_candidate_id_or_badge,
         review_summary, CompiledSlotSpec, ExplainPlanRequest, PlanRequest, ReviewRequest,
@@ -48,20 +47,9 @@ enum Command {
         /// 배포 대상 uifumi 봇 폴더 경로
         #[arg(long)]
         target: Option<String>,
-        /// 시작 프리셋 (기본 nai-v5 [0 Anlas] | nai-v5-spicy | comfy-anima-ilxl | hybrid | nai-v45)
+        /// 시작 프리셋 (기본 nai-v5 [0 Anlas] | comfyui)
         #[arg(long)]
         preset: Option<String>,
-        /// 기존 NovelAI/PNG 레퍼런스 이미지에서 화풍·파라미터를 역추출해 공방을 부트스트랩
-        #[arg(long)]
-        from_image: Option<PathBuf>,
-    },
-    /// 이미지의 PNG 청크·EXIF·NovelAI stealth_pngcomp 메타데이터를 역추출합니다.
-    InspectMeta {
-        /// 검사할 이미지 파일 경로 (PNG / WebP / JPEG)
-        image_path: PathBuf,
-        /// JSON 형식으로 출력
-        #[arg(long)]
-        json: bool,
     },
     /// 매니페스트 검증, 슬롯 전개, @winner DAG, 예상 Anlas를 확인합니다.
     Plan {
@@ -116,7 +104,7 @@ enum Command {
     Mcp,
     /// MCP 도구를 CLI에서 직접 1회 호출합니다.
     Call {
-        /// 호출할 도구 이름 (uibeni_env | uibeni_plan | uibeni_batch | uibeni_review | uibeni_export | danbooru_tag)
+        /// 호출할 도구 이름 (uibeni_env | uibeni_plan | uibeni_batch | uibeni_review | uibeni_export)
         tool: String,
         /// JSON 인자 문자열 ('-' 지정 시 stdin에서 읽기)
         #[arg(long, visible_alias = "json")]
@@ -216,24 +204,15 @@ enum Command {
         /// 기준 앵커 해상도 자동 맞춤을 끔
         #[arg(long)]
         no_match_canvas: bool,
-        /// 부분 합성 정규화 영역('x,y,w,h', 0..1; 영역 외부는 원본 픽셀 유지)
+        /// 캔버스 맞춤 정책 (cover[기본] | contain | none | stretch)
         #[arg(long)]
-        feather: Option<String>,
-        /// 부분 합성 경계 블렌딩 비율 (기본 0.12, 범위 0.02..0.45)
-        #[arg(long)]
-        feather_ratio: Option<f32>,
+        canvas_fit: Option<String>,
         /// 편입 직후 가승인(staged) 적용
         #[arg(long)]
         stage: bool,
         /// 편입 직후 최종 잠금(locked) 적용
         #[arg(long)]
         lock: bool,
-        /// 이미 편집된 후보(hop>=1)의 재편입 허용 (기본 활성화, 하위 호환용 플래그)
-        #[arg(long)]
-        allow_multi_hop: bool,
-        /// 이미 편집된 후보(hop>=1)의 다단계 재편입 차단
-        #[arg(long)]
-        no_multi_hop: bool,
     },
     /// 폐기된 후보 이미지, 고아 썸네일, 임시 컨택트 시트를 정리합니다.
     Gc {
@@ -277,96 +256,13 @@ fn run(cli: Cli) -> Result<(), String> {
             name,
             target,
             preset,
-            from_image,
         } => {
-            if let Some(image_path) = from_image {
-                let parsed_preset = preset
-                    .as_deref()
-                    .map(InitPreset::parse)
-                    .transpose()
-                    .map_err(|e| e.to_string())?;
-                let report = init_workspace_from_image(
-                    &dir,
-                    &name,
-                    target.as_deref(),
-                    parsed_preset,
-                    &image_path,
-                )
+            let parsed_preset = InitPreset::parse(preset.as_deref().unwrap_or("nai-v5"))
                 .map_err(|e| e.to_string())?;
-                println!(
-                    "initialized uibeni atelier: {}",
-                    report.manifest_path.display()
-                );
-                println!(
-                    "  copied reference: {} | profile: {} | metadata source: {} | artists: {}",
-                    report.copied_ref_rel_path,
-                    report.imported_profile_rel_path,
-                    report.metadata.source_kind,
-                    report.metadata.artist_tags.len()
-                );
-            } else {
-                let parsed_preset = InitPreset::parse(preset.as_deref().unwrap_or("nai-v5"))
+            let manifest_path =
+                init_workspace_with_options(&dir, &name, target.as_deref(), parsed_preset)
                     .map_err(|e| e.to_string())?;
-                let manifest_path =
-                    init_workspace_with_options(&dir, &name, target.as_deref(), parsed_preset)
-                        .map_err(|e| e.to_string())?;
-                println!("initialized uibeni atelier: {}", manifest_path.display());
-            }
-            Ok(())
-        }
-        Command::InspectMeta { image_path, json } => {
-            let report = inspect_image_metadata_path(&image_path).map_err(|e| e.to_string())?;
-            if json {
-                let text = serde_json::to_string_pretty(&report).map_err(|e| e.to_string())?;
-                println!("{text}");
-            } else {
-                println!(
-                    "Format: {} ({}x{}) | Source: {} | Generator: {}",
-                    report.format,
-                    report.width.map_or_else(|| "?".into(), |v| v.to_string()),
-                    report.height.map_or_else(|| "?".into(), |v| v.to_string()),
-                    report.source_kind,
-                    report.generator.as_deref().unwrap_or("unknown")
-                );
-                if let Some(ref model) = report.inferred_model {
-                    println!(
-                        "Model: {model} (source: {})",
-                        report.model_source.as_deref().unwrap_or("-")
-                    );
-                } else if let Some(ref model_src) = report.model_source {
-                    println!("Model: {model_src}");
-                }
-                if report.seed.is_some() || report.steps.is_some() || report.scale.is_some() {
-                    println!(
-                        "Params: seed={} steps={} scale={} cfg_rescale={} sampler={} schedule={} variety+={}",
-                        report.seed.map_or_else(|| "-".into(), |v| v.to_string()),
-                        report.steps.map_or_else(|| "-".into(), |v| v.to_string()),
-                        report.scale.map_or_else(|| "-".into(), |v| format!("{v:.2}")),
-                        report.cfg_rescale.map_or_else(|| "-".into(), |v| format!("{v:.2}")),
-                        report.sampler.as_deref().unwrap_or("-"),
-                        report.noise_schedule.as_deref().unwrap_or("-"),
-                        report.variety_plus.map_or_else(|| "-".into(), |v| v.to_string()),
-                    );
-                }
-                if !report.artist_tags.is_empty() {
-                    println!("Artists: {}", report.artist_tags.join(", "));
-                }
-                if !report.style_tags.is_empty() {
-                    println!("Style:   {}", report.style_tags.join(", "));
-                }
-                if let Some(ref prompt) = report.prompt {
-                    println!("Prompt:  {prompt}");
-                }
-                for (idx, ch) in report.characters.iter().enumerate() {
-                    println!("Char #{}: {}", idx + 1, ch.prompt);
-                    if !ch.negative_prompt.is_empty() {
-                        println!("  Neg:   {}", ch.negative_prompt);
-                    }
-                }
-                if let Some(ref neg) = report.negative_prompt {
-                    println!("Neg:     {neg}");
-                }
-            }
+            println!("initialized uibeni atelier: {}", manifest_path.display());
             Ok(())
         }
         Command::Plan {
@@ -874,14 +770,10 @@ fn run(cli: Cli) -> Result<(), String> {
             instruction,
             backend,
             no_match_canvas,
-            feather,
-            feather_ratio,
+            canvas_fit,
             stage,
             lock,
-            allow_multi_hop,
-            no_multi_hop,
         } => {
-            let feather_region = feather.as_deref().map(parse_crop_arg).transpose()?;
             let item = IngestItem {
                 slot_id,
                 image_path: image_path.to_string_lossy().to_string(),
@@ -890,11 +782,9 @@ fn run(cli: Cli) -> Result<(), String> {
                 instruction,
                 backend: Some(backend),
                 match_anchor_canvas: Some(!no_match_canvas),
-                feather_region,
-                feather_ratio,
+                canvas_fit,
                 auto_stage: Some(stage || lock),
                 auto_lock: Some(lock),
-                allow_multi_hop: Some(allow_multi_hop || !no_multi_hop),
             };
             let (mut report, should_start) =
                 ingest_candidates(&dir, &[item]).map_err(|e| e.to_string())?;
