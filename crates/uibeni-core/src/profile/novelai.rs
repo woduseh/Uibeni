@@ -7,8 +7,8 @@ use super::{
     ImageBindingRef, NovelAiProfile, ResolvedNovelAiCharacter, ResolvedNovelAiImg2Img,
     ResolvedNovelAiRef, ResolvedNovelAiSpec, NOVELAI_FREE_MAX_PIXELS, NOVELAI_FREE_MAX_STEPS,
     NOVELAI_MAX_CHARACTERS, NOVELAI_MEDIUM_EFFORT_MODEL, NOVELAI_REFERENCE_ANLAS,
-    NOVELAI_V45_MAX_REF_STRENGTH, NOVELAI_V5_MAX_REF_STRENGTH, NOVELAI_VARIETY_BASE_SIGMA,
-    NOVELAI_VARIETY_SIGMA_1MP,
+    NOVELAI_V45_MAX_REF_STRENGTH, NOVELAI_V5_MAX_CHARACTERS, NOVELAI_V5_MAX_REF_STRENGTH,
+    NOVELAI_VARIETY_BASE_SIGMA, NOVELAI_VARIETY_SIGMA_1MP,
 };
 use crate::{
     error::{Result, UibeniError},
@@ -22,15 +22,16 @@ pub fn novelai_major_version(model: &str) -> Option<u32> {
     major_part.parse::<u32>().ok()
 }
 
-pub fn novelai_is_v5_precise_reference_model(model: &str) -> bool {
-    let trimmed = model.trim();
-    if trimmed == NOVELAI_MEDIUM_EFFORT_MODEL
-        || trimmed.ends_with("-medium-effort")
-        || trimmed.ends_with("-medium")
-    {
-        return false;
+pub fn novelai_max_characters(model: &str) -> usize {
+    if novelai_major_version(model).is_some_and(|major| major >= 5) {
+        NOVELAI_V5_MAX_CHARACTERS
+    } else {
+        NOVELAI_MAX_CHARACTERS
     }
-    novelai_major_version(trimmed).is_some_and(|major| major >= 5)
+}
+
+pub fn novelai_is_v5_precise_reference_model(model: &str) -> bool {
+    novelai_major_version(model.trim()).is_some_and(|major| major >= 5)
 }
 
 pub fn novelai_supports_precise_reference(model: &str) -> bool {
@@ -43,12 +44,17 @@ pub fn novelai_is_medium_effort(model: &str, effort: Option<&str>) -> bool {
     trimmed == NOVELAI_MEDIUM_EFFORT_MODEL
         || trimmed.ends_with("-medium")
         || trimmed.ends_with("-medium-effort")
-        || (novelai_is_v5_precise_reference_model(trimmed) && effort == Some("medium"))
+        || (novelai_major_version(trimmed).is_some_and(|major| major >= 5)
+            && effort == Some("medium"))
 }
 
 pub fn novelai_effective_model(model: &str, effort: Option<&str>) -> String {
     let trimmed = model.trim();
-    if novelai_is_v5_precise_reference_model(trimmed) && effort == Some("medium") {
+    if effort == Some("medium")
+        && novelai_major_version(trimmed).is_some_and(|major| major >= 5)
+        && !trimmed.ends_with("-medium")
+        && !trimmed.ends_with("-medium-effort")
+    {
         format!("{trimmed}-medium")
     } else {
         trimmed.to_string()
@@ -184,7 +190,7 @@ pub(super) fn validate_novelai_profile(nai: &NovelAiProfile) -> Result<()> {
                 effort
             )));
         }
-        if eff == "medium" && !novelai_is_v5_precise_reference_model(&nai.model) {
+        if eff == "medium" && !novelai_major_version(&nai.model).is_some_and(|major| major >= 5) {
             return Err(UibeniError::Profile(format!(
                 "NovelAI effort 'medium' requires a NovelAI V5+ model, got '{}'",
                 nai.model
@@ -197,9 +203,12 @@ pub(super) fn validate_novelai_profile(nai: &NovelAiProfile) -> Result<()> {
             nai.jitter_max_ms, nai.jitter_min_ms
         )));
     }
-    if nai.characters.len() > NOVELAI_MAX_CHARACTERS {
+    let max_characters = novelai_max_characters(&nai.model);
+    if nai.characters.len() > max_characters {
         return Err(UibeniError::Profile(format!(
-            "NovelAI supports at most {NOVELAI_MAX_CHARACTERS} character prompts"
+            "NovelAI model '{}' supports at most {max_characters} character prompts, got {}",
+            nai.model,
+            nai.characters.len()
         )));
     }
     let max_ref_strength = if novelai_is_v5_precise_reference_model(&nai.model) {
@@ -262,7 +271,7 @@ pub fn estimate_novelai_anlas(
 ) -> Result<u32> {
     if active_references > 0 && !novelai_supports_precise_reference(model) {
         return Err(UibeniError::Profile(format!(
-            "Precise Reference (director_reference_images) requires NovelAI V4.5 (Full/Curated) or V5 (Full/Curated), got '{model}'"
+            "Precise Reference (director_reference_images) requires NovelAI V4.5 (Full/Curated) or V5+ (Full/Curated/Medium), got '{model}'"
         )));
     }
     let pixels = u64::from(width) * u64::from(height);
@@ -473,10 +482,20 @@ pub fn apply_novelai_params_override(
             spec.model = trimmed.to_string();
         }
     }
+    let max_characters = novelai_max_characters(&spec.model);
+    if spec.characters.len() > max_characters {
+        return Err(UibeniError::Profile(format!(
+            "NovelAI model '{}' supports at most {max_characters} character prompts, got {}",
+            spec.model,
+            spec.characters.len()
+        )));
+    }
     if let Some(ref effort) = ov.effort {
         let trimmed = effort.trim();
         if !trimmed.is_empty() {
-            if trimmed == "medium" && !novelai_is_v5_precise_reference_model(&spec.model) {
+            if trimmed == "medium"
+                && !novelai_major_version(&spec.model).is_some_and(|major| major >= 5)
+            {
                 return Err(UibeniError::Profile(format!(
                     "NovelAI effort 'medium' requires a NovelAI V5+ model, got '{}'",
                     spec.model
@@ -542,7 +561,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
-    fn v5_precise_reference_model_is_forward_compatible_for_v5_and_v6_plus() {
+    fn v5_precise_reference_model_supports_v5_medium_and_v6_plus() {
         assert!(novelai_is_v5_precise_reference_model(
             "nai-diffusion-5-full"
         ));
@@ -550,23 +569,56 @@ mod tests {
             "nai-diffusion-5-curated"
         ));
         assert!(novelai_is_v5_precise_reference_model(
+            NOVELAI_MEDIUM_EFFORT_MODEL
+        ));
+        assert!(novelai_supports_precise_reference(
+            NOVELAI_MEDIUM_EFFORT_MODEL
+        ));
+        assert!(novelai_is_v5_precise_reference_model(
             "nai-diffusion-5-inpainting"
         ));
         assert!(novelai_is_v5_precise_reference_model(
             "nai-diffusion-6-full"
         ));
-        assert!(!novelai_is_v5_precise_reference_model(
+        assert_eq!(
+            novelai_effective_model(NOVELAI_MEDIUM_EFFORT_MODEL, Some("medium")),
             NOVELAI_MEDIUM_EFFORT_MODEL
-        ));
-        assert!(!novelai_supports_precise_reference(
-            NOVELAI_MEDIUM_EFFORT_MODEL
-        ));
+        );
         assert!(!novelai_is_v5_precise_reference_model(
             "nai-diffusion-4-5-full"
         ));
         assert!(!novelai_is_v5_precise_reference_model("nai-diffusion-3"));
         assert!(novelai_supports_precise_reference("nai-diffusion-4-5-full"));
         assert!(novelai_supports_precise_reference("nai-diffusion-6-full"));
+    }
+
+    #[test]
+    fn novelai_max_characters_allows_22_on_v5_and_6_on_v4() {
+        assert_eq!(novelai_max_characters("nai-diffusion-4-5-full"), 6);
+        assert_eq!(novelai_max_characters("nai-diffusion-5-full"), 22);
+        assert_eq!(novelai_max_characters(NOVELAI_MEDIUM_EFFORT_MODEL), 22);
+        assert_eq!(novelai_max_characters("nai-diffusion-6-full"), 22);
+
+        let chars_8 = (0..8)
+            .map(|i| format!("  - prompt: \"char_{i}\"\n"))
+            .collect::<String>();
+        let v5_yaml = format!(
+            "backend: novelai\nmodel: nai-diffusion-5-full\nbase_caption: \"group\"\ncharacters:\n{chars_8}"
+        );
+        assert!(crate::profile::parse_profile_str(&v5_yaml).is_ok());
+
+        let v45_yaml = format!(
+            "backend: novelai\nmodel: nai-diffusion-4-5-full\nbase_caption: \"group\"\ncharacters:\n{chars_8}"
+        );
+        assert!(crate::profile::parse_profile_str(&v45_yaml).is_err());
+
+        let chars_23 = (0..23)
+            .map(|i| format!("  - prompt: \"char_{i}\"\n"))
+            .collect::<String>();
+        let v5_too_many = format!(
+            "backend: novelai\nmodel: nai-diffusion-5-full\nbase_caption: \"group\"\ncharacters:\n{chars_23}"
+        );
+        assert!(crate::profile::parse_profile_str(&v5_too_many).is_err());
     }
 
     #[test]

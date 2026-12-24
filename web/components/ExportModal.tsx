@@ -213,7 +213,10 @@ export function ExportModal({
                 <ul className="export-list">
                   {report.items.map((item) => (
                     <li key={item.slot_id} className="export-list-row">
-                      <span>{item.output_rel_path}</span>
+                      <span>
+                        {item.target ? `[${item.target}] ` : ''}
+                        {item.output_rel_path}
+                      </span>
                       <span className="num tone-muted">
                         {statusLabel(item.status)} · {item.width}×{item.height} ·{' '}
                         {Math.max(1, Math.round(item.bytes / 1024))} KB

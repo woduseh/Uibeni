@@ -7,7 +7,7 @@ use crate::{
         is_windows_reserved_device_name, load_manifest, sanitize_workspace_rel_path, ExportFormat,
         ExportTarget, SlotRole, StudioManifest,
     },
-    paths::path_to_clean_string,
+    paths::{path_to_clean_string, resolve_clean_abs_path},
     planner::{resolve_slot_plan, ResolvedSlot},
     store::{runtime_dir, AtelierStore, CropRect, ExportLedgerEntry},
     write_atomic,
@@ -20,7 +20,6 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fs,
     io::Cursor,
     path::{Path, PathBuf},
 };
@@ -213,15 +212,7 @@ pub(crate) fn index_ledger(
 
 pub(crate) fn normalize_target_ledger_key(target_bot_dir: &Path) -> String {
     // A new target must have the same key before and after its directory is created.
-    let absolute =
-        std::path::absolute(target_bot_dir).unwrap_or_else(|_| target_bot_dir.to_owned());
-    let resolved = absolute
-        .ancestors()
-        .find_map(|part| {
-            let ancestor = fs::canonicalize(part).ok()?;
-            Some(ancestor.join(absolute.strip_prefix(part).ok()?))
-        })
-        .unwrap_or(absolute);
+    let resolved = resolve_clean_abs_path(target_bot_dir);
     let clean = path_to_clean_string(&resolved).replace('\\', "/");
     let key = clean.trim_end_matches('/');
     if cfg!(windows) {
@@ -737,7 +728,7 @@ impl Changes {
         if !rendered.ends_with('\n') {
             rendered.push('\n');
         }
-        let display = path_to_clean_string(&path);
+        let display = path_to_clean_string(&resolve_clean_abs_path(&path));
         if existing.as_deref() != Some(rendered.as_bytes()) {
             self.files.push(FileChange {
                 path,
@@ -751,11 +742,12 @@ impl Changes {
 
 pub(crate) fn resolve_target_dir(workspace_dir: &Path, raw: &str) -> PathBuf {
     let p = PathBuf::from(raw.trim());
-    if p.is_absolute() {
+    let joined = if p.is_absolute() {
         p
     } else {
         workspace_dir.join(p)
-    }
+    };
+    resolve_clean_abs_path(&joined)
 }
 
 pub(crate) fn validate_export_output_path(output_rel_path: &str) -> Result<String> {
@@ -977,6 +969,7 @@ mod tests {
     use crate::store::{now_epoch_ms, CandidateRecord};
     use image::Rgba;
     use serde_json::json;
+    use std::fs;
     use tempfile::tempdir;
 
     fn png_with_secret_text_chunk(w: u32, h: u32, alpha: u8, secret: &str) -> Vec<u8> {

@@ -327,3 +327,34 @@ fn overwrite_external_opt_in_replaces_externally_modified_file() {
     assert_ne!(fs::read(&asset).unwrap(), edited);
     assert!(report.items[0].abs_path.is_some());
 }
+
+#[test]
+fn export_emits_clean_absolute_paths_suitable_for_uimori_filepath_upload() {
+    let dir = atelier();
+    let ws = dir.path().join("ws");
+    manifest(&ws, "slots: [{id: Hero, output_path: images/Hero.webp}]");
+    stage(&ws, "Hero", 90);
+
+    let report = export_workspace(&ws, &opts()).unwrap();
+    assert_eq!(report.exported_count, 1);
+    assert!(!report.target_bot_dir.contains(".."));
+    assert!(!report.target_bot_dir.starts_with(r"\\?\"));
+    assert!(Path::new(&report.target_bot_dir).is_absolute());
+
+    let abs = report.items[0]
+        .abs_path
+        .as_deref()
+        .expect("abs_path present on non-dry export");
+    assert!(
+        Path::new(abs).is_absolute(),
+        "expected absolute path: {abs}"
+    );
+    assert!(!abs.contains(".."), "expected no '..' segments: {abs}");
+    assert!(
+        !abs.starts_with(r"\\?\"),
+        "expected no verbatim prefix: {abs}"
+    );
+    assert!(!abs.starts_with(r"\\"), "expected no UNC prefix: {abs}");
+    assert!(Path::new(abs).is_file(), "expected file on disk: {abs}");
+    assert_eq!(report.items[0].mime, "image/webp");
+}
