@@ -17,8 +17,8 @@ pub(crate) use inputs::{
 pub use novelai::{
     apply_novelai_params_override, estimate_novelai_anlas, lint_novelai_spec,
     novelai_effective_model, novelai_is_medium_effort, novelai_is_v5_precise_reference_model,
-    novelai_major_version, novelai_supports_precise_reference, novelai_variety_sigma,
-    resolve_novelai_reference_caption, resolve_novelai_spec,
+    novelai_major_version, novelai_max_characters, novelai_supports_precise_reference,
+    novelai_variety_sigma, resolve_novelai_reference_caption, resolve_novelai_spec,
 };
 pub use prompt::{
     extract_and_apply_inline_negatives, lint_prompt_pair, merge_negative_prompts,
@@ -56,11 +56,13 @@ pub const NOVELAI_VARIETY_SIGMA_1MP: f64 = 59.04722600415217;
 // https://docs.novelai.net/en/subscription (2026-11-20): Opus free tier caps at 28 steps and 1024x1024 area.
 pub const NOVELAI_FREE_MAX_STEPS: u32 = 28;
 pub const NOVELAI_FREE_MAX_PIXELS: u64 = 1024 * 1024;
-// https://docs.novelai.net/en/image/precisereference (2026-11-30): Precise Reference supports V4.5 (Full/Curated) and V5 (Full/Curated; +5 Anlas/ref, V5 strength 0..=5).
+// https://docs.novelai.net/en/image/precisereference (2026-11-30): Precise Reference supports V4.5 (Full/Curated) and V5+ (Full/Curated/Medium; +5 Anlas/ref, V5 strength 0..=5).
 pub const NOVELAI_REFERENCE_ANLAS: u32 = 5;
 pub const NOVELAI_V45_MAX_REF_STRENGTH: f64 = 1.0;
 pub const NOVELAI_V5_MAX_REF_STRENGTH: f64 = 5.0;
+// https://docs.novelai.net/en/image/multiplecharacters (2026-11-20): V4/V4.5 accept 6 characters and V5+ accept 22.
 pub const NOVELAI_MAX_CHARACTERS: usize = 6;
+pub const NOVELAI_V5_MAX_CHARACTERS: usize = 22;
 pub const NOVELAI_DEFAULT_JITTER_MIN_MS: u64 = 1500;
 pub const NOVELAI_DEFAULT_JITTER_MAX_MS: u64 = 3500;
 
@@ -812,7 +814,7 @@ reference_images:
 
         let v5_medium_yaml = r#"
 backend: novelai
-model: nai-diffusion-5-full-medium-effort
+model: nai-diffusion-5-full-medium
 width: 832
 height: 1216
 steps: 14
@@ -822,7 +824,21 @@ reference_images:
 "#;
         let v5_medium = parse_profile_str(v5_medium_yaml).unwrap();
         assert_eq!(estimate_slot_anlas(&v5_medium, anchor_slot).unwrap(), 0);
-        assert!(estimate_slot_anlas(&v5_medium, derived_slot).is_err());
+        assert_eq!(estimate_slot_anlas(&v5_medium, derived_slot).unwrap(), 5);
+
+        let v3_ref_yaml = r#"
+backend: novelai
+model: nai-diffusion-3
+width: 832
+height: 1216
+steps: 28
+base_caption: "1girl, {{emotion_tags}}"
+reference_images:
+  - source: "{{anchor}}"
+"#;
+        let v3_ref = parse_profile_str(v3_ref_yaml).unwrap();
+        assert_eq!(estimate_slot_anlas(&v3_ref, anchor_slot).unwrap(), 0);
+        assert!(estimate_slot_anlas(&v3_ref, derived_slot).is_err());
 
         let v45_outfit_yaml = r#"
 backend: novelai

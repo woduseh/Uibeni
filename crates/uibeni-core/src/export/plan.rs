@@ -7,7 +7,7 @@ use super::{
 };
 use crate::{
     manifest::{ExportTarget, SelectionState},
-    paths::path_to_clean_string,
+    paths::join_clean_path,
     planner::ResolvedSlot,
     store::{now_epoch_ms, AtelierStore, CandidateRecord, CropRect, ExportLedgerEntry},
 };
@@ -251,7 +251,8 @@ pub(super) fn prepare_job(
     } else {
         "image/webp".to_string()
     };
-    let abs_path = (dest.has_local_target && !options.dry_run).then(|| path_to_clean_string(&path));
+    let abs_path =
+        (dest.has_local_target && !options.dry_run).then(|| join_clean_path(&dest.dir, &output));
     let asset_stem = Path::new(&output)
         .file_stem()
         .and_then(|s| s.to_str())

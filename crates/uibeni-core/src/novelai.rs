@@ -732,6 +732,7 @@ pub fn build_novelai_request<B: AsRef<[u8]>>(
     params.insert("n_samples".into(), json!(1));
     params.insert("noise_schedule".into(), json!(spec.noise_schedule));
     params.insert("dynamic_thresholding".into(), json!(false));
+    params.insert("controlnet_strength".into(), json!(1));
     params.insert("legacy".into(), json!(false));
     params.insert("add_original_image".into(), json!(false));
     params.insert("prefer_brownian".into(), json!(true));
@@ -855,6 +856,10 @@ pub fn build_novelai_request<B: AsRef<[u8]>>(
             "director_reference_secondary_strength_values".into(),
             json!(secondary),
         );
+        if !is_v5_ref {
+            params.insert("inpaintImg2ImgStrength".into(), json!(1));
+            params.insert("normalize_reference_strength_multiple".into(), json!(true));
+        }
     }
 
     for (k, v) in &spec.extra_params {
@@ -1288,6 +1293,57 @@ characters:
         );
         assert!(mp.get("skip_cfg_above_sigma").is_none());
         assert!(mp.get("cfg_rescale").is_none());
+
+        // 3b. Medium Effort V5 with Precise Reference uses V5 captions, 5 Anlas/ref, and multipart cached format
+        let RenderProfile::Novelai(medium_ref) = parse_profile_str(
+            r#"
+backend: novelai
+model: nai-diffusion-5-full
+effort: medium
+base_caption: "1girl, cafe"
+reference_images:
+  - source: "@image(refs/hero.png)"
+    description: character
+    prefer_same_outfit: true
+    strength: 1.4
+  - source: "@image(refs/outfit.png)"
+    description: outfit
+    strength: 0.9
+"#,
+        )
+        .unwrap() else {
+            panic!("expected novelai");
+        };
+        let med_ref_spec = resolve_novelai_spec(&medium_ref, &slot).unwrap();
+        assert_eq!(med_ref_spec.estimated_anlas, 10);
+        let ref_a = make_png(16, 16);
+        let ref_b = make_png(16, 16);
+        let med_ref_req = build_novelai_request(
+            &med_ref_spec,
+            101,
+            &[ref_a.as_slice(), ref_b.as_slice()],
+            None,
+        );
+        assert_eq!(med_ref_req["model"], json!("nai-diffusion-5-full-medium"));
+        assert!(uses_v5_reference_multipart(&med_ref_req));
+        assert_eq!(
+            med_ref_req["parameters"]["director_reference_descriptions"][0]["caption"]
+                ["base_caption"],
+            json!("character_mainoutfit")
+        );
+        assert_eq!(
+            med_ref_req["parameters"]["director_reference_descriptions"][1]["caption"]
+                ["base_caption"],
+            json!("costume")
+        );
+        assert_eq!(
+            med_ref_req["parameters"]["director_reference_strength_values"],
+            json!([1.4, 0.9])
+        );
+        assert_eq!(
+            med_ref_req["parameters"]["director_reference_secondary_strength_values"],
+            json!([0.0, 0.0])
+        );
 
         // 4. Accepts V4.5/V5 uc_preset 3/4, and rejects out-of-range uc_preset, medium effort on V4.5, and unknown position strings
         assert!(parse_profile_str("backend: novelai\nbase_caption: x\nuc_preset: 3\n").is_ok());

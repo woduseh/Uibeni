@@ -1,6 +1,6 @@
 use std::{
     fs,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
 };
 
 pub fn strip_win_verbatim(raw: String) -> String {
@@ -15,6 +15,37 @@ pub fn strip_win_verbatim(raw: String) -> String {
     } else {
         raw
     }
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) {
+                    out.pop();
+                } else {
+                    out.push(comp);
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    out
+}
+
+pub fn resolve_clean_abs_path(path: &Path) -> PathBuf {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let lexical = normalize_lexical(&absolute);
+    let resolved = lexical
+        .ancestors()
+        .find_map(|part| {
+            let ancestor = fs::canonicalize(part).ok()?;
+            Some(ancestor.join(lexical.strip_prefix(part).ok()?))
+        })
+        .unwrap_or(lexical);
+    PathBuf::from(strip_win_verbatim(resolved.to_string_lossy().to_string()))
 }
 
 pub fn path_to_clean_string(path: &Path) -> String {
@@ -56,6 +87,27 @@ mod tests {
         assert_eq!(
             strip_win_verbatim("/home/user/atelier".to_string()),
             "/home/user/atelier"
+        );
+    }
+
+    #[test]
+    fn resolves_clean_absolute_path_without_dot_dot_or_verbatim_prefix() {
+        let dir = tempfile::tempdir().unwrap();
+        let nested = dir.path().join("ateliers/hero");
+        fs::create_dir_all(&nested).unwrap();
+
+        let resolved = resolve_clean_abs_path(&nested.join("../../exports/native-work/images"));
+        assert!(resolved.is_absolute());
+        let text = path_to_clean_string(&resolved);
+        assert!(!text.contains(".."), "unexpected '..' in {text}");
+        assert!(!text.starts_with(r"\\?\"), "unexpected verbatim in {text}");
+        assert!(
+            text.ends_with(&format!(
+                "exports{}native-work{}images",
+                std::path::MAIN_SEPARATOR,
+                std::path::MAIN_SEPARATOR
+            )),
+            "unexpected resolved path: {text}"
         );
     }
 }

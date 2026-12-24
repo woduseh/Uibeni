@@ -15,7 +15,7 @@ use crate::{
         normalize_nai_reference_canvas_for_model_with_crop, NovelAiClient,
     },
     profile::{
-        apply_comfy_params_override, compile_slot_with_override,
+        apply_comfy_params_override, compile_slot_with_override, novelai_effective_model,
         novelai_is_v5_precise_reference_model, NativeSpec, ResolvedComfyUiSpec, ResolvedComfyValue,
         NOVELAI_DEFAULT_JITTER_MIN_MS,
     },
@@ -995,10 +995,11 @@ fn execute_novelai_job(
         }
     }
 
+    let effective_model = novelai_effective_model(&spec.model, spec.effort.as_deref());
     let mut normalized_refs = Vec::with_capacity(spec.references.len());
     for r in &spec.references {
         normalized_refs.push(cache.get_or_normalize_nai_ref(
-            &spec.model,
+            &effective_model,
             inputs.image(&r.source)?,
             r.crop.as_ref(),
         )?);

@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join, resolve } from 'node:path';
+import { isAbsolute, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const root = fileURLToPath(new URL('..', import.meta.url));
@@ -94,9 +94,8 @@ try {
   fumi('unpack', packed, unpacked, '--verify');
   assert.deepEqual(readFileSync(join(unpacked, botRel)), readFileSync(join(bot, botRel)));
 
-  // 2. Uimori Native Work plain image export + doctor verification
+  // 2. Uimori 1.x native asset staging export (clean absolute filePath + WebP pass-through + doctor)
   mkdirSync(nativeWork, { recursive: true });
-  writeFileSync(join(nativeWork, 'work.yaml'), 'version: 1\nslug: atelier-native\n', 'utf8');
   run('init', nativeAtelier, '--name', 'AtelierNative', '--target', '../native-work');
   writeFileSync(
     join(nativeAtelier, 'uibeni.yaml'),
@@ -126,12 +125,17 @@ try {
   assert.equal(existsSync(join(nativeWork, 'illustration-profiles.json')), false);
   assert.equal(existsSync(join(nativeWork, 'images/Char_Home_Default.webp')), true);
   assert.equal(nativeReport.items[0].mime, 'image/webp');
+  assert.equal(typeof nativeReport.items[0].has_alpha, 'boolean');
+  assert.equal(isAbsolute(nativeReport.items[0].abs_path), true);
+  assert.equal(nativeReport.items[0].abs_path.includes('..'), false);
+  assert.equal(nativeReport.items[0].abs_path.startsWith('\\\\?\\'), false);
+  assert.equal(existsSync(nativeReport.items[0].abs_path), true);
 
   const nativeDoctor = JSON.parse(run('doctor', nativeAtelier, '--json'));
   assert.equal(nativeDoctor.verified_outputs, 1);
   assert.deepEqual(nativeDoctor.errors, []);
   console.log(
-    'Uibeni v0.7 → RisuAI 멀티 타겟(.charx + 쇼케이스 PNG/JPEG/한국어 경로, 내부 role:reference) 및 Uimori Native Work 배포·doctor 검증 통과',
+    'Uibeni → RisuAI 멀티 타겟(.charx + 쇼케이스 PNG/JPEG/한국어 경로, 내부 role:reference) 및 Uimori 1.x 에셋 스테이징(abs_path/WebP)·doctor 검증 통과',
   );
 } finally {
   rmSync(fixture, { recursive: true, force: true });

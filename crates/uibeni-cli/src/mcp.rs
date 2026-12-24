@@ -368,7 +368,7 @@ fn params_override_schema(description: &str) -> Value {
             "variety_plus": { "type": "boolean", "description": "NovelAI Variety+ (skip_cfg_above_sigma) 오버라이드" },
             "width": { "type": "integer", "minimum": 64, "maximum": 4096, "description": "출력 가로 해상도 오버라이드 (64..4096)" },
             "height": { "type": "integer", "minimum": 64, "maximum": 4096, "description": "출력 세로 해상도 오버라이드 (64..4096)" },
-            "model": { "type": "string", "description": "NovelAI 모델 ID 오버라이드 (예: nai-diffusion-5-full, nai-diffusion-5-curated)" },
+            "model": { "type": "string", "description": "NovelAI 모델 ID 오버라이드 (예: nai-diffusion-5-full, nai-diffusion-5-full-medium, nai-diffusion-5-curated)" },
             "effort": { "type": "string", "description": "NovelAI effort 오버라이드 (예: high, medium)" },
             "vars": {
                 "type": "object",
@@ -676,7 +676,7 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "uibeni_export",
-            "description": "선별된 슬롯(기본 locked+staged; 내부 전용 role: reference 제외)을 크롭·리사이즈·메타데이터 제거 후 로컬 타겟(단일 target 또는 멀티 targets: RisuAI .charx/.risum, Uimori 네이티브 작품·페르소나·모듈·테마, 릴리스 폴더)에 WebP·PNG·JPEG로 원자적 증분 배포하고 abs_path·has_alpha가 포함된 items와 uibeni.lock.yaml을 반환합니다.",
+            "description": "선별된 슬롯(기본 locked+staged; 내부 전용 role: reference 제외)을 크롭·리사이즈·메타데이터 제거 후 로컬 타겟(단일 target 또는 멀티 targets: RisuAI .charx/.risum, Uimori 1.x 네이티브 작품·페르소나·모듈·테마, 릴리스 폴더)에 WebP·PNG·JPEG로 원자적 증분 배포합니다. 각 items[]의 정규화된 로컬 절대경로 abs_path(UNC/.. 없음)는 Uimori MCP resource_save(asset_upload|asset_upload_batch, 최대 64개, filePath=...)에 바로 전달할 수 있습니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {

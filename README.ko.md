@@ -2,10 +2,10 @@
 
 [English](README.md) · **한국어**
 
-NovelAI(V4.5/V5+)와 ComfyUI(Anima·Illustrious/ILXL 등)에 네이티브 직결해 RisuAI(`.charx`·`.risum`·`.risup`·쇼케이스 키트)와 Uimori v0.67+ 네이티브 콘텐츠(`native-work-v1`·`native-persona-v1`·`native-module-v1`·`theme-asset`)용 캐릭터·배경·CG·아이콘·배너 에셋을 생성·검수·배포하는 Windows 네이티브 Rust + Tauri v2 화실이자 초경량 5-Tool CLI·MCP 도구입니다.
+NovelAI(V4.5/V5+)와 ComfyUI(Anima·Illustrious/ILXL 등)에 네이티브 직결해 RisuAI(v2026.12 `.charx`·`.risum`·`.risup`·쇼케이스 키트)와 Uimori 1.x(`v1.0.0-rc.1+`) 네이티브 콘텐츠(`native-work-v1`·`native-persona-v1`·`native-module-v1`·`theme-asset`)용 캐릭터·배경·CG·아이콘·배너 에셋을 생성·검수·배포하는 Windows 네이티브 Rust + Tauri v2 화실이자 초경량 5-Tool CLI·MCP 도구입니다.
 
-- **평문 슬롯 공방 & 멀티 타겟 배포**: `uibeni.yaml`과 백엔드 네이티브 프로필(`profiles/`)·워크플로(`workflows/`)를 평문으로 관리하고, 실행 큐·후보 원본은 `.uibeni/`에 격리합니다. 단일 `target:`은 물론 이름 붙은 `targets:` 맵으로 언팩된 `.charx` 봇 폴더·`.risum` 모듈 폴더·Uimori 네이티브 작품/페르소나/모듈 폴더·쇼케이스 폴더에 WebP·PNG·JPEG(한국어·공백 파일명 포함)로 동시 증분 배포하며, 내부 일관성 고정용 `role: reference`(`export: false`) 앵커 슬롯을 지원합니다.
-- **다중 규칙 슬롯 플래너(DAG) & 인라인 파라미터**: 복장×감정 매트릭스, 다중 1D 축(배경·단독 CG·스탠딩), 단건 슬롯과 `@winner(<slot_id>)` 의존성을 정적 검증하고, 규칙·예외·슬롯 단위의 인라인 `params:` 오버라이드와 프롬프트·바인딩 드라이런(`uibeni plan --explain`)을 제공합니다.
+- **평문 슬롯 공방 & 멀티 타겟 배포**: `uibeni.yaml`과 백엔드 네이티브 프로필(`profiles/`)·워크플로(`workflows/`)를 평문으로 관리하고, 실행 큐·후보 원본은 `.uibeni/`에 격리합니다. 단일 `target:`은 물론 이름 붙은 `targets:` 맵으로 언팩된 `.charx` 봇 폴더·`.risum` 모듈 폴더·Uimori 에셋 스테이징 폴더·쇼케이스 폴더에 WebP·PNG·JPEG(한국어·공백 파일명 포함)로 동시 증분 배포하며, 내부 일관성 고정용 `role: reference`(`export: false`) 앵커 슬롯을 지원합니다.
+- **다중 규칙 슬롯 플래너(DAG) & 백엔드 네이티브 스펙**: 복장×감정 매트릭스, 다중 1D 축(배경·단독 CG·스탠딩), 단건 슬롯과 `@winner(<slot_id>)` 의존성을 정적 검증하고, 규칙·예외·슬롯 단위의 인라인 `params:` 오버라이드와 프롬프트·바인딩 드라이런(`uibeni plan --explain`)을 제공합니다. NovelAI V5+ 다인물 최대 22 캐릭터(`nai-diffusion-4*`는 6명), High/Medium Effort(`nai-diffusion-5-full`·`nai-diffusion-5-full-medium`·`nai-diffusion-5-curated`) Precise Reference(97개 해상도 버킷 중앙 크롭·`multipart/form-data` 캐시 참조·강도 0–5), ComfyUI UI/API 워크플로 `@title(<Node Title>).inputs.<field>` 바인딩을 지원합니다.
 - **창작 에이전트 자율성 & 열린 패스스루**: 고정 절차 없이 필요한 도구부터 바로 호출할 수 있으며, NovelAI `extra_params` 열린 패스스루(`null` 지정 시 기본 키 제거, V5+ 전방 호환), 파일 수정 없는 일회성 `vars_override`·`bindings_override` 실험, 기본 1턴 인라인 이미지 비교 시트(`contact_sheet`·`inspect`), `lock`/`unlock`/`unstage`/`decide`/`gc`, 비율 왜곡 없는 외부 보정 편입(`prepare_edit` → `ingest`, 기본 `canvas_fit: cover`)까지 에이전트가 제약 없이 주도합니다. 기본 `nai-v5` 스타터는 0 Anlas이며 `max_anlas`·`max_images`는 지정 시에만 선택 가드로 작동합니다.
 - **단일 SQLite WAL 동기화 스튜디오**: 별도 로컬 HTTP/SSE 포트나 이중 진행률 파일 없이 SQLite WAL `notify` 감시와 `StudioSnapshot` 단일 경로로 CLI·MCP·Tauri 스튜디오가 실시간 동기화되며, 2D 매트릭스와 다중 1D 축 섹션 그룹 보드·`REF`/와이프/어니언 비교 라이트박스·프레이밍 크롭을 지원합니다.
 
@@ -15,12 +15,12 @@ NovelAI(V4.5/V5+)와 ComfyUI(Anima·Illustrious/ILXL 등)에 네이티브 직결
 - **`crates/uibeni-cli` (`uibeni.exe`)**: 터미널 CLI(`init`, `plan`, `status`, `doctor`, `export`, `call`, `ingest`, `lock`/`unlock`, `gc`, `auth`), 5-Tool stdio MCP 서버(`uibeni mcp`), 분리 큐 워커(`uibeni worker`).
 - **`src-tauri` (`uibeni-studio.exe`) + `web/`**: Tauri v2 + React 19 + TypeScript 검수·선별 스튜디오.
 
-## RisuAI · Uimori 연동 (v0.67+)
+## RisuAI · Uimori 연동 (Uimori 1.x / RisuAI v2026.12)
 
 우이베니는 하위 앱의 JSON·YAML·로어북 스키마를 추측 생성하지 않고, 지정된 타겟 경로에 크롭·리사이즈·메타데이터 제거된 이미지와 `uibeni.lock.yaml`만 원자적으로 기록합니다.
 
-- **Uimori 네이티브 콘텐츠 & 테마 (`.uimori` v2–v8)**: `uibeni_export`가 반환하는 `items[]`(`abs_path`·`output_rel_path`·`asset_stem`·`has_alpha`·`mime`)는 Uimori MCP `resource_save(action="asset_upload" | "asset_upload_batch", filePath=...)`로 로컬 경로에서 곧바로 단일 리비전 일괄 업로드할 수 있으며, 네이티브 작품(`native-work-v1`)의 `portraitImageId`·`openings[].card.coverImageId`·`visuals.assets`·`projection.illustration`(`outfits[].referenceImageId`·`referenceCrop`)·`storyUi.assetAliases`, 독립 페르소나(`native-persona-v1`)·모듈(`native-module-v1`), 테마 에셋(`theme-asset`)에 바로 연결됩니다.
-- **RisuAI (`.charx` · `.risum` · `.risup` 쇼케이스)**: `targets:` 맵으로 `.charx` 본체(`assets/other/image/`), `.risum` 분리형 에셋 모듈(`assets/`), 홍보 쇼케이스 폴더에 한 공방에서 동시 배포하고, 아카이브 패킹·로어북/CBS 연결은 `uifumi`가 맡습니다.
+- **Uimori 1.x 네이티브 콘텐츠 & 테마 (`v1.0.0-rc.1+`, DB 스키마 31, `.uimori` v1–v9)**: `uibeni_export`가 반환하는 `items[]`(`abs_path`·`output_rel_path`·`asset_stem`·`has_alpha`·`mime`)의 `abs_path`는 UNC(`\\?\`)·`..`가 제거된 정규화 로컬 절대경로로, Uimori MCP `resource_save(action="asset_upload" | "asset_upload_batch", assetKind="work-image" | "theme-asset", filePath=...)`(배치 1회 최대 64개, 단일 리비전 +1·단일 `undo` 스냅샷, `expectedRevision` 선택)에 곧바로 전달할 수 있습니다. WebP 출력은 Uimori가 재압축 없이 그대로 저장하며(PNG/JPEG는 q=90 WebP 변환, 입력 한도 64 MiB·64M 픽셀·16,383px), 네이티브 작품(`native-work-v1`)의 `work.images`(ID 최대 64자)·`work.portraitImageId`·`openings[].card.coverImageId`·`visuals.assets`·`visuals.presets`·`entity.projection.illustration`(`referenceImageId`·`outfits[].referenceImageId`·`referenceCrop`)·`entity.projection.storyUi.assetAliases`(`{{img::...}}`), 독립 페르소나(`native-persona-v1`)·모듈(`native-module-v1`, `.uimori` v8/v9 `work.modules[]`)의 `images`·`portraitImageId`·`appearanceProfiles`, 테마 에셋(`theme-asset`, `var(--theme-image-<name>)`), 삽화 프리셋 미리보기(`settings_manage(action="illustration_preset_preview")`)에 바로 연결됩니다.
+- **RisuAI (v2026.12 `.charx` · `.risum` · `.risup` 쇼케이스)**: `targets:` 맵으로 `.charx` 본체(`assets/other/image/`, 온보딩 에셋 포함), `.risum` 분리형 에셋 모듈(`assets/`), 홍보 쇼케이스 폴더에 한 공방에서 동시 배포하고, 아카이브 패킹·로어북/CBS/온보딩 연결은 `uifumi`가 맡습니다.
 - **외부 생성·보정 하이브리드**: `uibeni_review(action="prepare_edit")`로 기준 앵커와 대상 후보를 내보낸 뒤 외부 이미지 모델·매팅 결과를 `ingest`(`canvas_fit: cover | contain | none | stretch`)로 편입하면 계보 추적과 증분 배포를 그대로 이어갈 수 있습니다.
 
 ## CLI 사용법
@@ -97,4 +97,4 @@ npm.cmd run verify:release
 npm.cmd run install:local
 ```
 
-PATH에 `uifumi`가 있으면 `cargo build -p uibeni-cli` 후 `npm.cmd run test:suite`로 멀티 타겟(`.charx` 봇 폴더·쇼케이스 폴더)·내부 전용 `role: reference`·한국어/PNG/JPEG/WebP 배포 및 CHARX 왕복과 Uimori 네이티브 작품(`work.yaml`) 배포·`doctor` 검증을 실행할 수 있습니다.
+PATH에 `uifumi`가 있으면 `cargo build -p uibeni-cli` 후 `npm.cmd run test:suite`로 멀티 타겟(`.charx` 봇 폴더·쇼케이스 폴더)·내부 전용 `role: reference`·한국어/PNG/JPEG/WebP 배포 및 CHARX 왕복과 Uimori 1.x 에셋 스테이징(`abs_path` 정규화 절대경로·WebP)·`doctor` 검증을 실행할 수 있습니다.
