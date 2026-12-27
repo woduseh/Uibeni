@@ -36,6 +36,10 @@ pub struct BatchRequest {
     pub workspace_dir: String,
     pub action: BatchAction,
     #[serde(default)]
+    pub dry_run: Option<bool>,
+    #[serde(default)]
+    pub compact: Option<bool>,
+    #[serde(default)]
     pub profile: Option<String>,
     #[serde(default)]
     pub slot_id: Option<String>,
@@ -93,106 +97,134 @@ fn counts_from_jobs(jobs: &[JobRecord]) -> QueueCounts {
     counts
 }
 
+fn job_report(jobs: &[JobRecord], compact: bool) -> Result<Value> {
+    if !compact {
+        return Ok(serde_json::to_value(jobs)?);
+    }
+    Ok(Value::Array(
+        jobs.iter()
+            .map(|job| {
+                let mut item = json!({
+                    "id":job.id, "slot_id":job.slot_id, "batch_id":job.batch_id,
+                    "status":job.status, "backend":job.backend, "seed":job.seed,
+                    "sample_index":job.sample_index, "batch_size":job.batch_size,
+                    "candidate_id":job.candidate_id, "error_code":job.error_code,
+                    "error_message":job.error_message,
+                });
+                item.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+                if job.status == JobStatus::WaitingAnchor {
+                    item["depends_on"] = json!(job.depends_on);
+                }
+                item
+            })
+            .collect(),
+    ))
+}
+
+fn batch_slot_ids(req: &BatchRequest) -> Result<Option<Vec<String>>> {
+    let slots = merge_slot_ids(req.slot_id.as_deref(), req.slot_ids.as_deref());
+    if slots.as_ref().is_some_and(Vec::is_empty) {
+        return Err(UibeniError::Manifest(
+            "slot_id or slot_ids must specify at least one non-blank slot ID".into(),
+        ));
+    }
+    Ok(slots)
+}
+
+pub fn batch_status(req: &BatchRequest) -> Result<Value> {
+    let ws = Path::new(&req.workspace_dir);
+    if req.limit == Some(0) {
+        return Err(UibeniError::Manifest(
+            "status limit must be positive".to_string(),
+        ));
+    }
+    let status_filter = req
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+    let statuses = match status_filter.as_deref() {
+        None => Vec::new(),
+        Some("active") => vec![
+            JobStatus::Queued,
+            JobStatus::WaitingAnchor,
+            JobStatus::Submitting,
+            JobStatus::Running,
+            JobStatus::Cancelling,
+        ],
+        Some(raw) => vec![JobStatus::parse(raw).map_err(|_| {
+            UibeniError::Manifest(format!(
+                "unsupported batch status filter '{raw}' (expected active|queued|waiting_anchor|\
+                 submitting|running|cancelling|completed|failed|cancelled|uncertain)"
+            ))
+        })?],
+    };
+    let effective_slots = merge_slot_ids(req.slot_id.as_deref(), req.slot_ids.as_deref());
+    if let Some(store) = AtelierStore::open_read_only(ws)? {
+        let _read = store.begin_read_snapshot()?;
+        let (counts, total_jobs, jobs) = store.job_page(
+            req.batch_id.as_deref(),
+            effective_slots.as_deref(),
+            &statuses,
+            req.limit,
+        )?;
+        let truncated = jobs.len() < total_jobs;
+        let mut page = json!({
+            "paused": store.is_paused()?,
+            "lease": store.read_lease()?,
+            "counts": counts,
+            "status_filter": status_filter,
+            "total_jobs": total_jobs,
+            "truncated": truncated,
+        });
+        page["jobs"] = job_report(&jobs, req.compact.unwrap_or(false))?;
+        Ok(page)
+    } else {
+        Ok(json!({
+            "paused": false,
+            "lease": Value::Null,
+            "counts": QueueCounts::default(),
+            "status_filter": status_filter,
+            "total_jobs": 0,
+            "truncated": false,
+            "jobs": [],
+        }))
+    }
+}
+
+pub(super) fn pause_batch(req: &BatchRequest) -> Result<Value> {
+    let mut store = AtelierStore::open(Path::new(&req.workspace_dir))?;
+    store.set_paused(true)?;
+    Ok(json!({
+        "paused": true,
+        "counts": store.queue_counts(req.batch_id.as_deref())?,
+    }))
+}
+
 pub fn handle_batch(
     req: &BatchRequest,
     runtime: &RuntimeConfig,
     launcher: &WorkerLauncher,
 ) -> Result<Value> {
+    if req.dry_run == Some(true) {
+        return preview_batch(req);
+    }
     let ws = Path::new(&req.workspace_dir);
     match req.action {
         BatchAction::Enqueue | BatchAction::Refine => batch_enqueue(ws, req, runtime, launcher),
-        BatchAction::Status => {
-            if req.limit == Some(0) {
-                return Err(UibeniError::Manifest(
-                    "status limit must be positive".to_string(),
-                ));
-            }
-            let status_filter = req
-                .status
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_ascii_lowercase);
-            let parsed_single_status = match status_filter.as_deref() {
-                None | Some("active") => None,
-                Some(raw) => Some(JobStatus::parse(raw).map_err(|_| {
-                    UibeniError::Manifest(format!(
-                        "unsupported batch status filter '{raw}' (expected active|queued|waiting_anchor|submitting|running|cancelling|completed|failed|cancelled|uncertain)"
-                    ))
-                })?),
-            };
-            let effective_slots = merge_slot_ids(req.slot_id.as_deref(), req.slot_ids.as_deref());
-            if let Some(store) = AtelierStore::open_read_only(ws)? {
-                let mut jobs = store.list_jobs(req.batch_id.as_deref(), None)?;
-                let counts = if let Some(ref filter_ids) = effective_slots {
-                    let filter_set: BTreeSet<&str> =
-                        filter_ids.iter().map(String::as_str).collect();
-                    jobs.retain(|j| filter_set.contains(j.slot_id.as_str()));
-                    counts_from_jobs(&jobs)
-                } else {
-                    store.queue_counts(req.batch_id.as_deref())?
-                };
-                if status_filter.as_deref() == Some("active") {
-                    jobs.retain(|j| {
-                        matches!(
-                            j.status,
-                            JobStatus::Queued
-                                | JobStatus::WaitingAnchor
-                                | JobStatus::Submitting
-                                | JobStatus::Running
-                                | JobStatus::Cancelling
-                        )
-                    });
-                } else if let Some(wanted) = parsed_single_status {
-                    jobs.retain(|j| j.status == wanted);
-                }
-                let total_jobs = jobs.len();
-                let truncated = if let Some(limit) = req.limit {
-                    if jobs.len() > limit {
-                        let start = jobs.len() - limit;
-                        jobs.drain(..start);
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                };
-                Ok(json!({
-                    "paused": store.is_paused()?,
-                    "lease": store.read_lease()?,
-                    "counts": counts,
-                    "status_filter": status_filter,
-                    "total_jobs": total_jobs,
-                    "truncated": truncated,
-                    "jobs": jobs,
-                }))
-            } else {
-                Ok(json!({
-                    "paused": false,
-                    "lease": Value::Null,
-                    "counts": QueueCounts::default(),
-                    "status_filter": status_filter,
-                    "total_jobs": 0,
-                    "truncated": false,
-                    "jobs": [],
-                }))
-            }
-        }
-        BatchAction::Pause => {
-            let mut store = AtelierStore::open(ws)?;
-            store.set_paused(true)?;
-            Ok(json!({
-                "paused": true,
-                "counts": store.queue_counts(req.batch_id.as_deref())?,
-            }))
-        }
+        BatchAction::Status => batch_status(req),
+        BatchAction::Pause => pause_batch(req),
         BatchAction::Resume => {
             let mut store = AtelierStore::open(ws)?;
             store.set_paused(false)?;
             let promoted = store.promote_waiting_jobs()?;
             let counts = store.queue_counts(req.batch_id.as_deref())?;
-            let worker_started = if counts.queued > 0 {
+            // The pause flag is workspace-wide. batch_id scopes the response
+            // only, so a finished batch must not strand another batch's work.
+            let any_queued = counts.queued > 0
+                || (req.batch_id.is_some() && store.queue_counts(None)?.queued > 0);
+            let worker_started = if any_queued {
                 launch_worker(ws, runtime, launcher)?
             } else {
                 false
@@ -205,44 +237,37 @@ pub fn handle_batch(
             }))
         }
         BatchAction::Cancel => {
-            let effective_slots = merge_slot_ids(req.slot_id.as_deref(), req.slot_ids.as_deref());
+            let effective_slots = batch_slot_ids(req)?;
             let mut store = AtelierStore::open(ws)?;
-            let (cancelled_pending, running_jobs, pending_remote_prompts) = store
+            let (cancelled_pending, running_jobs, mut remote_prompts) = store
                 .cancel_pending_and_list_running(
                     req.batch_id.as_deref(),
                     effective_slots.as_deref(),
                 )?;
-            let mut remote_cancelled = 0usize;
-            let mut draining_running = 0usize;
-            if !running_jobs.is_empty() || !pending_remote_prompts.is_empty() {
+            let draining_running = running_jobs
+                .iter()
+                .filter(|j| j.backend == "novelai")
+                .count();
+            let cancelled_running = running_jobs.len() - draining_running;
+            remote_prompts.extend(
+                running_jobs
+                    .into_iter()
+                    .filter(|j| j.backend == "comfyui")
+                    .filter_map(|j| j.remote_job_id),
+            );
+            if !remote_prompts.is_empty() {
                 let comfy = ComfyUiClient::new(
                     runtime.comfyui_url.clone(),
                     runtime.comfyui_auth_header.clone(),
                     5_000,
                 );
-                for pid in pending_remote_prompts {
+                for pid in remote_prompts {
                     let _ = comfy.cancel_prompt(&pid);
-                }
-                for job in running_jobs {
-                    if job.backend == "novelai" {
-                        if store.mark_job_cancelling(&job.id)? {
-                            draining_running += 1;
-                        }
-                        continue;
-                    }
-                    if job.backend == "comfyui" {
-                        if let Some(ref pid) = job.remote_job_id {
-                            let _ = comfy.cancel_prompt(pid);
-                        }
-                    }
-                    if store.mark_job_cancelled(&job.id)? {
-                        remote_cancelled += 1;
-                    }
                 }
             }
             Ok(json!({
                 "cancelled_pending": cancelled_pending,
-                "cancelled_running": remote_cancelled,
+                "cancelled_running": cancelled_running,
                 "draining_running": draining_running,
                 "counts": store.queue_counts(req.batch_id.as_deref())?,
             }))
@@ -291,6 +316,47 @@ pub(super) struct PreparedBatch {
     pub jobs: Vec<NewJobInput>,
     pub total_estimated_anlas: u32,
     pub max_anlas: Option<u32>,
+    compact: bool,
+    preview: BatchPreview,
+}
+
+#[derive(Default)]
+struct BatchPreview {
+    planned_images: usize,
+    planned_jobs: usize,
+    initial_waiting_anchor: usize,
+    slots: Vec<Value>,
+}
+
+pub fn preview_batch(req: &BatchRequest) -> Result<Value> {
+    if !matches!(req.action, BatchAction::Enqueue | BatchAction::Refine)
+        || req.dry_run != Some(true)
+    {
+        return Err(UibeniError::Manifest(
+            "dry_run is for enqueue and refine only".into(),
+        ));
+    }
+    let ws = Path::new(&req.workspace_dir);
+    let (selections, paused) = match AtelierStore::open_read_only(ws)? {
+        Some(store) => {
+            let _read = store.begin_read_snapshot()?;
+            (store.list_selections()?, store.is_paused()?)
+        }
+        None => (BTreeMap::new(), false),
+    };
+    let (preview, estimated) = prepare_batch_jobs(ws, req, &selections)?
+        .map(|p| (p.preview, p.total_estimated_anlas))
+        .unwrap_or_default();
+    let mut report = json!({
+        "planned_images": preview.planned_images, "planned_jobs": preview.planned_jobs,
+        "initial_waiting_anchor": preview.initial_waiting_anchor,
+        "dry_run": true, "enqueued": 0, "worker_started": false, "paused": paused,
+        "estimated_anlas": estimated, "max_anlas": req.max_anlas,
+        "auto_stage": req.auto_stage.unwrap_or(false) || req.auto_lock.unwrap_or(false),
+        "auto_lock": req.auto_lock.unwrap_or(false),
+    });
+    report["slots"] = Value::Array(preview.slots);
+    Ok(report)
 }
 
 pub(super) fn prepare_batch_jobs(
@@ -301,7 +367,7 @@ pub(super) fn prepare_batch_jobs(
     let manifest = load_manifest(ws)?;
     let mut plan = resolve_slot_plan(&manifest)?;
     let refine = req.action == BatchAction::Refine;
-    let effective_slot_ids = merge_slot_ids(req.slot_id.as_deref(), req.slot_ids.as_deref());
+    let effective_slot_ids = batch_slot_ids(req)?;
     let explicit = effective_slot_ids.is_some();
     let indices = selected_slot_indices(&plan.slots, effective_slot_ids.as_deref(), None)?;
     let mut target_slots = Vec::new();
@@ -324,17 +390,20 @@ pub(super) fn prepare_batch_jobs(
         }
     }
 
+    let samples_per_slot = req.samples_per_slot.unwrap_or(1);
+    if samples_per_slot == 0 || samples_per_slot > u32::MAX as usize {
+        return Err(UibeniError::Manifest(
+            "samples_per_slot must be positive and fit the sample index".into(),
+        ));
+    }
     if target_slots.is_empty() {
         return Ok(None);
     }
-
-    let samples_per_slot = req.samples_per_slot.unwrap_or(1).max(1);
     let auto_lock = req.auto_lock.unwrap_or(false);
     let auto_stage = req.auto_stage.unwrap_or(false) || auto_lock;
 
     let total_images = target_slots.len().saturating_mul(samples_per_slot);
-    if let Some(raw_max) = req.max_images {
-        let max_images = raw_max.max(1);
+    if let Some(max_images) = req.max_images {
         if total_images > max_images {
             return Err(UibeniError::BatchLimitExceeded {
                 requested: total_images,
@@ -350,7 +419,10 @@ pub(super) fn prepare_batch_jobs(
     )?;
     let batch_id = format!("batch_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]);
     let mut cache = WorkspaceCacheEntry::default();
-    let mut new_jobs = Vec::with_capacity(total_images);
+    let dry_run = req.dry_run.unwrap_or(false);
+    let compact = req.compact.unwrap_or(false);
+    let mut preview = BatchPreview::default();
+    let mut new_jobs = Vec::new();
     let mut total_estimated_anlas = 0u32;
     let mut anlas_reasons = Vec::new();
 
@@ -412,21 +484,59 @@ pub(super) fn prepare_batch_jobs(
         let backend = profile.backend_name().to_string();
         let native_chunk = match profile {
             RenderProfile::Comfyui(comfy) if comfy.batch_size_binding.is_some() => {
-                comfy.max_batch_size.clamp(1, 256) as usize
+                comfy.max_batch_size as usize
             }
             _ => 1,
         };
+
+        let seed = resolve_job_base_seed(&slot.id, slot.seed, req.seed, req.slot_seeds.as_ref());
+        if dry_run {
+            let jobs = samples_per_slot.div_ceil(native_chunk);
+            let waiting_for: Vec<_> = slot
+                .depends_on
+                .iter()
+                .filter(|id| {
+                    selections
+                        .get(*id)
+                        .and_then(|s| s.state.candidate_id())
+                        .is_none()
+                })
+                .collect();
+            let selection = selections
+                .get(&slot.id)
+                .map(|s| &s.state)
+                .unwrap_or(&SelectionState::Empty);
+            let mut row = json!({
+                "slot_id":slot.id, "backend":backend, "profile_path":profile_path,
+                "selection":selection, "would_unlock":matches!(selection, SelectionState::Locked { .. }),
+                "stage":stage, "seed":seed, "samples":samples_per_slot, "jobs":jobs,
+                "estimated_anlas":slot_total_anlas, "waiting_for":waiting_for,
+                "parent_candidate_id":parent_candidate_id,
+            });
+            if !compact {
+                let (compiled, warnings) = super::plan::explain_spec(&slot.id, spec, true)?;
+                row["compiled"] = serde_json::to_value(compiled)?;
+                if !warnings.is_empty() {
+                    row["lint_warnings"] = serde_json::to_value(warnings)?;
+                }
+            }
+            preview.planned_jobs += jobs;
+            preview.planned_images += samples_per_slot;
+            if !waiting_for.is_empty() {
+                preview.initial_waiting_anchor += jobs;
+            }
+            preview.slots.push(row);
+            continue;
+        }
 
         let mut remaining = samples_per_slot;
         let mut next_sample_idx = 1usize;
         while remaining > 0 {
             let chunk = remaining.min(native_chunk);
-            let job_seed =
-                match resolve_job_base_seed(&slot.id, slot.seed, req.seed, req.slot_seeds.as_ref())
-                {
-                    Some(base) => base.saturating_add((next_sample_idx - 1) as u64),
-                    None => random_seed_u64(),
-                };
+            let job_seed = match seed {
+                Some(base) => base.saturating_add((next_sample_idx - 1) as u64),
+                None => random_seed_u64(),
+            };
             new_jobs.push(NewJobInput {
                 input_hash: Some(input_hash.clone()),
                 id: format!("job_{}", &uuid::Uuid::new_v4().simple().to_string()[..12]),
@@ -466,6 +576,8 @@ pub(super) fn prepare_batch_jobs(
         jobs: new_jobs,
         total_estimated_anlas,
         max_anlas: req.max_anlas,
+        compact,
+        preview,
     }))
 }
 
@@ -475,8 +587,7 @@ pub(super) fn finish_enqueued_batch(
     prepared: &PreparedBatch,
     inserted: &[JobRecord],
     wait_ms_opt: Option<u64>,
-    runtime: &RuntimeConfig,
-    launcher: &WorkerLauncher,
+    start_worker: &dyn Fn(&Path) -> Result<bool>,
 ) -> Result<Value> {
     let queued_count = inserted
         .iter()
@@ -488,22 +599,14 @@ pub(super) fn finish_enqueued_batch(
         .count();
 
     let can_run = queued_count > 0 && !store.is_paused()?;
-    let worker_started = if can_run {
-        launch_worker(ws, runtime, launcher)?
-    } else {
-        false
-    };
+    let worker_started = if can_run { start_worker(ws)? } else { false };
 
     let wait_ms = wait_ms_opt.unwrap_or(0).min(MAX_WAIT_MS);
     if wait_ms > 0 && can_run {
         let start = Instant::now();
         let deadline = Duration::from_millis(wait_ms);
         while start.elapsed() < deadline && !store.is_paused()? {
-            let current_jobs = store.list_jobs(Some(&prepared.batch_id), None)?;
-            if current_jobs
-                .iter()
-                .all(|j| j.status.is_terminal_or_parked())
-            {
+            if !store.batch_has_pending_work(&prepared.batch_id)? {
                 break;
             }
             thread::sleep(Duration::from_millis(100));
@@ -511,9 +614,9 @@ pub(super) fn finish_enqueued_batch(
     }
 
     let final_jobs = store.list_jobs(Some(&prepared.batch_id), None)?;
-    let counts = store.queue_counts(Some(&prepared.batch_id))?;
+    let counts = counts_from_jobs(&final_jobs);
 
-    Ok(json!({
+    let mut report = json!({
         "batch_id": prepared.batch_id,
         "enqueued": inserted.len(),
         "initial_queued": queued_count,
@@ -522,8 +625,9 @@ pub(super) fn finish_enqueued_batch(
         "max_anlas": prepared.max_anlas,
         "worker_started": worker_started,
         "counts": counts,
-        "jobs": final_jobs,
-    }))
+    });
+    report["jobs"] = job_report(&final_jobs, prepared.compact)?;
+    Ok(report)
 }
 
 fn batch_enqueue(
@@ -543,16 +647,10 @@ fn batch_enqueue(
         }));
     };
 
-    let inserted = store.clear_staged_and_enqueue_batch(&[], &prepared.jobs)?;
-    finish_enqueued_batch(
-        ws,
-        &store,
-        &prepared,
-        &inserted,
-        req.wait_ms,
-        runtime,
-        launcher,
-    )
+    let inserted = store.enqueue_prepared_batch(&[], &prepared.jobs, Some(&selections))?;
+    finish_enqueued_batch(ws, &store, &prepared, &inserted, req.wait_ms, &|ws| {
+        launch_worker(ws, runtime, launcher)
+    })
 }
 
 fn batch_recover(
@@ -561,9 +659,9 @@ fn batch_recover(
     runtime: &RuntimeConfig,
     launcher: &WorkerLauncher,
 ) -> Result<Value> {
+    let effective_slots = batch_slot_ids(req)?;
     let mut store = AtelierStore::open(ws)?;
     let uncertain_jobs = store.list_jobs(req.batch_id.as_deref(), Some(JobStatus::Uncertain))?;
-    let effective_slots = merge_slot_ids(req.slot_id.as_deref(), req.slot_ids.as_deref());
     let slot_filter: Option<BTreeSet<&str>> = effective_slots
         .as_ref()
         .map(|ids| ids.iter().map(String::as_str).collect());
@@ -576,6 +674,7 @@ fn batch_recover(
     );
 
     let mut recovered_completed = Vec::new();
+    let mut promoted_waiting_jobs = 0;
     let mut still_running = Vec::new();
     let mut marked_failed = Vec::new();
     let mut unrecoverable = Vec::new();
@@ -606,49 +705,71 @@ fn batch_recover(
                         }
                         RenderProfile::Novelai(_) => None,
                     });
-                match comfy.fetch_history_once_with_limit(
-                    prompt_id,
-                    output_node.as_deref(),
-                    job.batch_size.max(1) as usize,
-                ) {
+                let history = || {
+                    comfy.fetch_history_once_with_limit(
+                        prompt_id,
+                        output_node.as_deref(),
+                        job.batch_size.max(1) as usize,
+                    )
+                };
+                let outcome = match history() {
+                    Ok(ComfyHistoryPoll::Pending) => match comfy.is_prompt_in_queue(prompt_id) {
+                        Ok(true) => {
+                            if store.requeue_comfy_job_for_reattach(&job.id, prompt_id)? {
+                                still_running.push(job.id.clone());
+                            }
+                            continue;
+                        }
+                        // A prompt can finish between /history and /queue.
+                        Ok(false) => history(),
+                        Err(err) => {
+                            unrecoverable.push(json!({
+                                "job_id": job.id,
+                                "slot_id": job.slot_id,
+                                "backend": job.backend,
+                                "reason": format!("failed to query ComfyUI queue: {err}"),
+                            }));
+                            continue;
+                        }
+                    },
+                    ready => ready,
+                };
+                match outcome {
                     Ok(ComfyHistoryPoll::Completed(images)) => {
-                        if !images.is_empty() {
-                            save_comfy_outputs_and_complete(
+                        // Downloads can outlive a concurrent recovery. Avoid writing
+                        // duplicate originals when the job has already moved on.
+                        if !images.is_empty()
+                            && store.get_job(&job.id)?.is_some_and(|current| {
+                                current.status == JobStatus::Uncertain
+                                    && current.updated_at == job.updated_at
+                                    && current.error_code == job.error_code
+                                    && current.remote_job_id == job.remote_job_id
+                            })
+                        {
+                            promoted_waiting_jobs += save_comfy_outputs_and_complete(
                                 &mut store, &job, &images, None, prompt_id, None, true,
                             )?;
                             recovered_completed.push(job.id.clone());
                         }
                     }
                     Ok(ComfyHistoryPoll::Error(msgs)) => {
-                        store.fail_job(
-                            &job.id,
+                        if store.fail_uncertain_job(
+                            &job,
                             "COMFYUI_EXECUTION_FAILED",
                             &msgs.join("; "),
-                            None,
-                        )?;
-                        marked_failed.push(job.id.clone());
-                    }
-                    Ok(ComfyHistoryPoll::Pending) => match comfy.is_prompt_in_queue(prompt_id) {
-                        Ok(true) => {
-                            store.requeue_comfy_job_for_reattach(&job.id, prompt_id)?;
-                            still_running.push(job.id.clone());
-                        }
-                        Ok(false) => {
-                            store.fail_job(
-                                &job.id,
-                                "COMFYUI_NOT_FOUND_ON_SERVER",
-                                "prompt_id not found in ComfyUI queue or history",
-                                None,
-                            )?;
+                        )? {
                             marked_failed.push(job.id.clone());
                         }
-                        Err(err) => unrecoverable.push(json!({
-                            "job_id": job.id,
-                            "slot_id": job.slot_id,
-                            "backend": job.backend,
-                            "reason": format!("failed to query ComfyUI queue: {err}"),
-                        })),
-                    },
+                    }
+                    Ok(ComfyHistoryPoll::Pending) => {
+                        if store.fail_uncertain_job(
+                            &job,
+                            "COMFYUI_NOT_FOUND_ON_SERVER",
+                            "prompt_id not found in ComfyUI queue or history",
+                        )? {
+                            marked_failed.push(job.id.clone());
+                        }
+                    }
                     Err(err) => {
                         unrecoverable.push(json!({
                             "job_id": job.id,
@@ -663,13 +784,13 @@ fn batch_recover(
         }
 
         if discard {
-            store.fail_job(
-                &job.id,
+            if store.fail_uncertain_job(
+                &job,
                 "UNCERTAIN_DISCARDED_BY_USER",
                 "uncertain job acknowledged and discarded without auto-resubmitting",
-                None,
-            )?;
-            marked_failed.push(job.id.clone());
+            )? {
+                marked_failed.push(job.id.clone());
+            }
         } else {
             unrecoverable.push(json!({
                 "job_id": job.id,
@@ -683,7 +804,7 @@ fn batch_recover(
     let paused = store.is_paused()?;
     drop(store);
 
-    let worker_started = if !still_running.is_empty() && !paused {
+    let worker_started = if (!still_running.is_empty() || promoted_waiting_jobs > 0) && !paused {
         launch_worker(ws, runtime, launcher)?
     } else {
         false
@@ -692,6 +813,7 @@ fn batch_recover(
     let store = AtelierStore::open(ws)?;
     Ok(json!({
         "recovered_completed": recovered_completed,
+        "promoted_waiting_jobs": promoted_waiting_jobs,
         "still_running": still_running,
         "marked_failed": marked_failed,
         "unrecoverable": unrecoverable,

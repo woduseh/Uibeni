@@ -3,9 +3,10 @@ use crate::{
     config::RuntimeConfig,
     error::Result,
     service::{
-        dispatch_batch_command, dispatch_env_command, dispatch_plan_command,
-        dispatch_review_command, handle_export, handle_list_rejected, handle_studio_snapshot,
-        BatchCommand, EnvCommand, ExportRequest, PlanCommand, ReviewCommand, WorkerLauncher,
+        commands::{dispatch_batch_lazy, dispatch_review_lazy},
+        dispatch_env_command, dispatch_plan_command, handle_export, handle_list_rejected,
+        handle_studio_snapshot, BatchCommand, EnvCommand, ExportRequest, PlanCommand,
+        ReviewCommand, WorkerLauncher,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -77,12 +78,10 @@ pub fn dispatch_rpc_cached(request: RpcRequest, cache: &mut AtelierCache) -> Res
             dispatch_env_command(cmd, &runtime)
         }
         RpcRequest::Batch(cmd) => {
-            let runtime = RuntimeConfig::load()?;
-            dispatch_batch_command(*cmd, &runtime, &WorkerLauncher::SpawnDetached)
+            dispatch_batch_lazy(*cmd, &WorkerLauncher::SpawnDetached, RuntimeConfig::load)
         }
         RpcRequest::Review(cmd) => {
-            let runtime = RuntimeConfig::load()?;
-            dispatch_review_command(*cmd, &runtime, &WorkerLauncher::SpawnDetached)
+            dispatch_review_lazy(*cmd, &WorkerLauncher::SpawnDetached, RuntimeConfig::load)
         }
         RpcRequest::Export(req) => Ok(serde_json::to_value(handle_export(&req)?)?),
     }
@@ -255,7 +254,10 @@ mod tests {
             workspace_dir: ws_str.clone(),
             name: Some("ZeroAnlasDefault".into()),
             target_dir: None,
+            assets_subdir: None,
             preset: None,
+            slot_id: None,
+            slot_ids: None,
         }))
         .unwrap();
         assert!(init_res["manifest_path"]

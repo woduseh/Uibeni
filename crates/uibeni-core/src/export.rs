@@ -194,6 +194,12 @@ pub(crate) fn output_ledger_key(output: &str) -> String {
     }
 }
 
+// A target key already names a normalized absolute directory. An output can
+// move between nested targets without changing its actual location on disk.
+fn output_path_key(target_key: &str, output: &str) -> String {
+    output_ledger_key(&format!("{target_key}/{output}"))
+}
+
 pub(crate) fn index_ledger(
     raw_ledger: &BTreeMap<String, ExportLedgerEntry>,
 ) -> BTreeMap<String, ExportLedgerEntry> {
@@ -240,34 +246,15 @@ fn default_virtual_target(dir: String) -> ExportTarget {
     }
 }
 
-fn slot_matches_target_filter(
-    manifest: &StudioManifest,
-    slot: &ResolvedSlot,
-    filter_target: &str,
-) -> bool {
-    match slot.target.as_deref() {
-        Some(name) => name == filter_target,
-        None => match manifest.resolve_target(None) {
-            Some((Some(name), _)) => name == filter_target,
-            Some((None, _)) => filter_target == "default",
-            None => false,
-        },
-    }
-}
-
 pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result<ExportReport> {
     let manifest = load_manifest(workspace_dir)?;
-    let override_dir = options
-        .target_dir
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let filter_target = options
-        .target
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-
+    let override_dir = options.target_dir.as_deref().map(str::trim);
+    let filter_target = options.target.as_deref().map(str::trim);
+    if override_dir == Some("") || filter_target == Some("") {
+        return Err(UibeniError::Export(
+            "target and target_dir must not be blank when specified".into(),
+        ));
+    }
     if let Some(ft) = filter_target {
         if manifest.resolve_target(Some(ft)).is_none() {
             return Err(UibeniError::Export(format!(
@@ -277,8 +264,21 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
     }
 
     let plan = resolve_slot_plan(&manifest)?;
-    let has_any_exported_slot = plan.slots.iter().any(|s| s.export);
-
+    let slot_filter = options
+        .slot_ids
+        .as_ref()
+        .map(|ids| ids.iter().map(String::as_str).collect::<BTreeSet<_>>());
+    if let Some(ids) = &slot_filter {
+        if ids.is_empty() {
+            return Err(UibeniError::Export(
+                "slot_ids must not be empty when specified".into(),
+            ));
+        }
+        let known: BTreeSet<_> = plan.slots.iter().map(|slot| slot.id.as_str()).collect();
+        if let Some(id) = ids.difference(&known).next() {
+            return Err(UibeniError::Export(format!("unknown export slot '{id}'")));
+        }
+    }
     // Ensure at least one target exists unless dry_run or override_dir is supplied.
     if override_dir.is_none()
         && manifest.target.is_none()
@@ -294,128 +294,62 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
     let mut destinations: BTreeMap<String, TargetDestination> = BTreeMap::new();
     let mut raw_ledgers_by_key: BTreeMap<String, BTreeMap<String, ExportLedgerEntry>> =
         BTreeMap::new();
-    let mut slot_targets: BTreeMap<String, (String, Option<String>)> = BTreeMap::new();
-    let mut named_targets_report: BTreeMap<String, String> = BTreeMap::new();
+    let mut named_targets_report = BTreeMap::new();
 
-    // Register manifest-configured targets first so even an empty-slot export knows its primary target dir & orphans.
-    if let Some(ov) = override_dir {
-        let base_spec = filter_target
-            .and_then(|ft| manifest.resolve_target(Some(ft)).map(|(_, t)| t.clone()))
-            .or_else(|| manifest.resolve_target(None).map(|(_, t)| t.clone()))
-            .unwrap_or_else(|| default_virtual_target(ov.to_string()));
-        let mut overridden = base_spec;
-        overridden.dir = ov.to_string();
-        let dir = resolve_target_dir(workspace_dir, &overridden.dir);
-        let key = normalize_target_ledger_key(&dir);
-        if let Some(ft) = filter_target {
-            named_targets_report.insert(ft.to_string(), path_to_clean_string(&dir));
-        }
-        destinations.insert(
-            key.clone(),
-            TargetDestination {
-                name: filter_target.map(str::to_owned),
-                target: overridden,
-                dir,
-                key,
-                has_local_target: true,
-                ledger: BTreeMap::new(),
-                planned_outputs: BTreeSet::new(),
-            },
-        );
-    } else {
-        for (name_opt, spec) in manifest.all_targets() {
-            if let Some(ft) = filter_target {
-                let effective_name = name_opt.unwrap_or("default");
-                if effective_name != ft {
-                    continue;
-                }
-            }
-            let dir = resolve_target_dir(workspace_dir, &spec.dir);
-            let key = normalize_target_ledger_key(&dir);
-            if let Some(name) = name_opt {
-                named_targets_report.insert(name.to_string(), path_to_clean_string(&dir));
-            }
-            destinations
-                .entry(key.clone())
-                .or_insert_with(|| TargetDestination {
-                    name: name_opt.map(str::to_owned),
-                    target: spec.clone(),
-                    dir,
-                    key,
-                    has_local_target: true,
-                    ledger: BTreeMap::new(),
-                    planned_outputs: BTreeSet::new(),
-                });
-        }
+    // Slots inherit encoding settings from their logical target. Only the ledger
+    // and the output namespace belong to the physical directory.
+    let mut targets = BTreeMap::new();
+    let fallback = default_virtual_target(String::new());
+    let mut entries = manifest.all_targets();
+    if entries.is_empty() {
+        entries.push((None, &fallback));
     }
-
-    for slot in &plan.slots {
-        if !slot.export {
+    for (name, spec) in entries {
+        let logical = name.unwrap_or("default");
+        let selected = filter_target.is_none_or(|ft| ft == logical);
+        let raw = if selected {
+            override_dir.unwrap_or(&spec.dir)
+        } else {
+            &spec.dir
+        };
+        let (dir, key) = if raw.is_empty() {
+            (PathBuf::new(), "__virtual__".to_string())
+        } else {
+            let dir = resolve_target_dir(workspace_dir, raw);
+            let key = normalize_target_ledger_key(&dir);
+            (dir, key)
+        };
+        targets.insert(logical, (key.clone(), spec));
+        if !selected {
             continue;
         }
-        if let Some(ft) = filter_target {
-            if !slot_matches_target_filter(&manifest, slot, ft) {
-                continue;
-            }
+        let report_name = if override_dir.is_some() {
+            filter_target
+        } else {
+            name
+        };
+        if let Some(label) = report_name {
+            named_targets_report.insert(label.to_string(), path_to_clean_string(&dir));
         }
-        if let Some(ov) = override_dir {
-            let dir = resolve_target_dir(workspace_dir, ov);
-            let key = normalize_target_ledger_key(&dir);
-            let mut spec = manifest
-                .resolve_target(slot.target.as_deref())
-                .map(|(_, t)| t.clone())
-                .unwrap_or_else(|| default_virtual_target(ov.to_string()));
-            spec.dir = ov.to_string();
-            destinations
-                .entry(key.clone())
-                .or_insert_with(|| TargetDestination {
-                    name: slot.target.clone(),
-                    target: spec,
-                    dir,
-                    key: key.clone(),
-                    has_local_target: true,
-                    ledger: BTreeMap::new(),
-                    planned_outputs: BTreeSet::new(),
-                });
-            slot_targets.insert(slot.id.clone(), (key, slot.target.clone()));
-        } else if let Some((resolved_name, spec)) = manifest.resolve_target(slot.target.as_deref())
-        {
-            let dir = resolve_target_dir(workspace_dir, &spec.dir);
-            let key = normalize_target_ledger_key(&dir);
-            destinations
-                .entry(key.clone())
-                .or_insert_with(|| TargetDestination {
-                    name: resolved_name.map(str::to_owned),
-                    target: spec.clone(),
-                    dir,
-                    key: key.clone(),
-                    has_local_target: true,
-                    ledger: BTreeMap::new(),
-                    planned_outputs: BTreeSet::new(),
-                });
-            slot_targets.insert(slot.id.clone(), (key, resolved_name.map(str::to_owned)));
-        } else if options.dry_run {
-            let key = "__virtual__".to_string();
-            destinations
-                .entry(key.clone())
-                .or_insert_with(|| TargetDestination {
-                    name: None,
-                    target: default_virtual_target(String::new()),
-                    dir: PathBuf::new(),
-                    key: key.clone(),
-                    has_local_target: false,
-                    ledger: BTreeMap::new(),
-                    planned_outputs: BTreeSet::new(),
-                });
-            slot_targets.insert(slot.id.clone(), (key, None));
-        } else if has_any_exported_slot {
-            return Err(UibeniError::Export(format!(
-                "slot '{}' has no resolved export target",
-                slot.id
-            )));
-        }
+        destinations
+            .entry(key.clone())
+            .or_insert_with(|| TargetDestination {
+                dir,
+                key,
+                has_local_target: !raw.is_empty(),
+                ledger: BTreeMap::new(),
+            });
     }
-
+    // Ledger rows have no logical target column. With a shared directory or a
+    // previous combined target_dir override, only a full export can infer orphans.
+    let shared_subset = filter_target.is_some()
+        && targets.len() > 1
+        && (override_dir.is_some()
+            || targets
+                .values()
+                .filter(|(key, _)| destinations.contains_key(key))
+                .count()
+                > 1);
     let has_local_target = destinations.values().any(|d| d.has_local_target);
     let write_local = has_local_target && !options.dry_run;
     let mut store = if write_local {
@@ -438,12 +372,12 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
 
     let pending = plan_export(
         &plan.slots,
-        &slot_targets,
-        &mut destinations,
+        &targets,
         store.as_ref(),
-        options,
+        filter_target,
+        slot_filter.as_ref(),
+        options.include_staged,
     )?;
-
     let runtime = runtime_dir(workspace_dir);
     let assets: Vec<plan::Asset> = pending
         .jobs
@@ -457,7 +391,7 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
     let mut changes = Changes::default();
     let mut items = Vec::with_capacity(assets.len());
     let mut exported_provenances: BTreeMap<String, LockedSlotProvenance> = BTreeMap::new();
-    let mut published_paths_by_key: BTreeMap<String, BTreeMap<String, String>> = BTreeMap::new();
+    let mut published_paths = BTreeMap::new();
 
     for asset in assets {
         let dest = &destinations[&asset.dest_key];
@@ -465,13 +399,14 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
             changes.files.push(change);
         }
         if dest.has_local_target {
-            let path = asset.item.output_rel_path.clone();
-            published_paths_by_key
-                .entry(asset.dest_key.clone())
-                .or_default()
-                .insert(output_ledger_key(&path), path.clone());
-            let raw_ledger = raw_ledgers_by_key.get(&asset.dest_key);
-            let previous = raw_ledger.and_then(|m| m.get(&path));
+            let path = &asset.item.output_rel_path;
+            let previous = raw_ledgers_by_key
+                .get(&asset.dest_key)
+                .and_then(|m| m.get(path));
+            published_paths.insert(
+                output_path_key(&asset.dest_key, path),
+                (asset.dest_key, path.clone()),
+            );
             if !previous.is_some_and(|prev| {
                 prev.input_hash == asset.ledger.input_hash
                     && prev.output_sha256 == asset.ledger.output_sha256
@@ -494,18 +429,26 @@ pub fn export_workspace(workspace_dir: &Path, options: &ExportOptions) -> Result
                 continue;
             }
             if let Some(raw_ledger) = raw_ledgers_by_key.get(key) {
-                if let Some(published) = published_paths_by_key.get(key) {
-                    for path in raw_ledger.keys() {
-                        if published
-                            .get(&output_ledger_key(path))
-                            .is_some_and(|new| new != path)
-                        {
-                            changes.obsolete.push((key.clone(), path.clone()));
-                        }
+                // Retire a former ledger key only when the file is actually
+                // published under its new owner (or its new case on Windows).
+                for path in raw_ledger.keys() {
+                    if published_paths
+                        .get(&output_path_key(key, path))
+                        .is_some_and(|(dir, rel)| dir != key || rel != path)
+                    {
+                        changes.obsolete.push((key.clone(), path.clone()));
                     }
                 }
             }
-            let (orphans, pruned) = changes.plan_orphans(dest, options)?;
+            if shared_subset {
+                if options.prune_orphans && slot_filter.is_none() {
+                    changes.warnings.push(
+                        "여러 타겟이 공유할 수 있는 폴더라 고아 파일을 정리하지 않았어요. 전체 타겟을 함께 배포할 때 정리할 수 있어요.".into(),
+                    );
+                }
+                continue;
+            }
+            let (orphans, pruned) = changes.plan_orphans(dest, &pending.output_owners, options)?;
             orphaned_outputs.extend(orphans);
             pruned_orphans.extend(pruned);
         }
@@ -604,6 +547,7 @@ impl Changes {
     fn plan_orphans(
         &mut self,
         dest: &TargetDestination,
+        output_owners: &BTreeMap<String, &str>,
         options: &ExportOptions,
     ) -> Result<(Vec<String>, Vec<String>)> {
         let mut orphans = Vec::new();
@@ -611,20 +555,12 @@ impl Changes {
         if options.slot_ids.is_some() {
             return Ok((orphans, pruned));
         }
-        for (key, entry) in &dest.ledger {
-            if dest.planned_outputs.contains(key) {
+        for entry in dest.ledger.values() {
+            let rel = validate_export_output_path(&entry.output_rel_path)?;
+            if output_owners.contains_key(&output_path_key(&dest.key, &rel)) {
                 continue;
             }
-            let rel = validate_export_output_path(&entry.output_rel_path)?;
-            let display_rel = match dest.name.as_deref() {
-                Some(t_name) if options.target.is_none() && dest.name.is_some() => {
-                    // Keep bare relative path for single-target compatibility when only 1 target exists
-                    let _ = t_name;
-                    rel.clone()
-                }
-                _ => rel.clone(),
-            };
-            orphans.push(display_rel.clone());
+            orphans.push(rel.clone());
             if !options.prune_orphans {
                 continue;
             }
@@ -645,7 +581,7 @@ impl Changes {
             if !options.dry_run {
                 self.obsolete
                     .push((dest.key.clone(), entry.output_rel_path.clone()));
-                pruned.push(display_rel);
+                pruned.push(rel);
             }
         }
         Ok((orphans, pruned))
@@ -687,7 +623,7 @@ impl Changes {
             return Ok(None);
         }
         let is_partial = options.slot_ids.is_some() || filter_target.is_some();
-        if !is_partial {
+        if !is_partial || !self.obsolete.is_empty() {
             let planned: BTreeSet<_> = slots
                 .iter()
                 .filter(|s| s.export)
@@ -699,8 +635,12 @@ impl Changes {
                 .map(|(k, p)| (k.clone(), output_ledger_key(p)))
                 .collect();
             lock.slots.retain(|id, prov| {
-                if !planned.contains(id.as_str()) {
+                if !is_partial && !planned.contains(id.as_str()) {
                     return false;
+                }
+                if filter_target.is_some_and(|ft| prov.target.as_deref().unwrap_or("default") != ft)
+                {
+                    return true;
                 }
                 let target_dir_opt = if let Some(ov) = override_dir {
                     Some(resolve_target_dir(workspace_dir, ov))
@@ -710,11 +650,11 @@ impl Changes {
                         .map(|(_, t)| resolve_target_dir(workspace_dir, &t.dir))
                 };
                 let Some(t_dir) = target_dir_opt else {
-                    return false;
+                    return is_partial;
                 };
                 let t_key = normalize_target_ledger_key(&t_dir);
                 !removed.contains(&(t_key, output_ledger_key(&prov.output_rel_path)))
-                    && t_dir.join(&prov.output_rel_path).is_file()
+                    && (is_partial || t_dir.join(&prov.output_rel_path).is_file())
             });
         }
         lock.workspace_name = manifest.name.clone();

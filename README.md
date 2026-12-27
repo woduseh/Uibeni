@@ -12,6 +12,16 @@ A Windows-native Rust + Tauri v2 visual asset atelier and lightweight 5-tool std
 
 Back up the atelier including `.uibeni/queue.db` (and any active `-wal`), `.uibeni/candidates/`, and `uibeni.lock.yaml`. Run `uibeni doctor <directory>` (or `uibeni_plan(action="doctor")`) to verify originals and published hashes. External edits in target directories are protected by default even under `--force`, and can be explicitly replaced with `overwrite_external=true` (`--overwrite-external`). For large boards, `uibeni_review(action="summary")` supports `compact`, `limit`/`offset`, `changed_only`, and `affected_by`, and `uibeni_batch(action="status")` supports `status` and `limit`.
 
+## CLI and MCP workflow
+
+Run `uibeni schema` to list tools and `uibeni schema uibeni_batch enqueue` to see the inputs accepted by one action. Start with `uibeni init ./demo --slot Portrait --slot Courtyard --target ../staging --assets-subdir images --json` or pass `slot_ids` and `assets_subdir` to `uibeni_plan(action="init")`. Omitting the slots creates the original sample atelier. Targets are relative to the atelier. Inline assets default to `assets/other/image` for .charx. Use `assets` for a .risum module or an empty string for the target root.
+
+1. Send `dry_run: true` to `uibeni_batch` with your actual `enqueue` or `refine` arguments. Check the compiled inputs, planned images and jobs, anchor waits, estimated cost, and `would_unlock`. Explicitly targeting a locked slot returns it to staged on submission. Keep any `max_images` and `max_anlas` limits on the live request. Use the returned batch ID for `status` with `compact: true` and `limit`. Pause and resume apply to the entire atelier.
+2. Page through `uibeni_review(action="contact_sheet")` using `limit` and `next_offset` as the next `offset`. Keep the same explicit `slot_ids` while locking between pages. Active badges start at `#1`, recoverable rejects at `X1`. Pass the sheet's candidate IDs to `inspect` and `decide` so a later rejection cannot change the identity of your pick.
+3. Direct `uibeni export` defaults to locked picks. MCP and `uibeni call uibeni_export` include staged picks by default. Set `include_staged: false` for locked picks only. Use `--changed-only` or `changed_only: true` to omit unchanged files from `items` while preserving counts. Reuse Uimori asset IDs and map each `abs_path` to `items[].filePath` in `asset_upload_batch`. The change filter tracks local files. If an upload fails, reuse the report or rerun without the filter.
+
+See the [PowerShell example](README.ko.md#에이전트가-작은-공방에서-시작하기). With Uifumi on PATH, `npm.cmd run test:suite -- (Get-Command uibeni.exe).Source` exercises a local mock backend, the installed MCP server and worker, RisuAI pack/unpack verification and Uimori staging in a temporary directory.
+
 ## Reviewing candidates
 
 Hover over a preview dot, then open the card or press Enter on the focused card. The lightbox opens the candidate on display. Left and Right move between slots. Up and Down preview candidates without changing a pick or crop. The comparison menu includes alternatives in the same slot and related originals and edits.

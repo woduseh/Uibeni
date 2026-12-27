@@ -1,5 +1,5 @@
 use super::{
-    compute_export_input_hash, encoded_image_has_alpha, output_ledger_key,
+    compute_export_input_hash, encoded_image_has_alpha, output_ledger_key, output_path_key,
     process_and_encode_image,
     publish::{read_optional, FileChange},
     sha256_hex, validate_export_output_path, ExportOptions, ExportedAssetItem,
@@ -18,17 +18,15 @@ use std::{
 };
 
 pub(super) struct TargetDestination {
-    pub name: Option<String>,
-    pub target: ExportTarget,
     pub dir: PathBuf,
     pub key: String,
     pub has_local_target: bool,
     pub ledger: BTreeMap<String, ExportLedgerEntry>,
-    pub planned_outputs: BTreeSet<String>,
 }
 
 pub(super) struct ExportPlan<'a> {
     pub jobs: Vec<ExportJob<'a>>,
+    pub output_owners: BTreeMap<String, &'a str>,
     pub missing_slots: Vec<String>,
     pub skipped_staged: usize,
 }
@@ -36,7 +34,7 @@ pub(super) struct ExportPlan<'a> {
 pub(super) struct ExportJob<'a> {
     pub slot: &'a ResolvedSlot,
     pub dest_key: String,
-    pub target_name: Option<String>,
+    pub target: &'a ExportTarget,
     pub output: String,
     pub state: &'static str,
     pub candidate: CandidateRecord,
@@ -53,47 +51,48 @@ pub(super) struct Asset {
 
 pub(super) fn plan_export<'a>(
     slots: &'a [ResolvedSlot],
-    slot_targets: &BTreeMap<String, (String, Option<String>)>,
-    destinations: &mut BTreeMap<String, TargetDestination>,
+    targets: &BTreeMap<&str, (String, &'a ExportTarget)>,
     store: Option<&AtelierStore>,
-    options: &ExportOptions,
+    filter_target: Option<&str>,
+    slot_filter: Option<&BTreeSet<&str>>,
+    include_staged: bool,
 ) -> Result<ExportPlan<'a>> {
     let selections = store
         .map(AtelierStore::list_selections)
         .transpose()?
         .unwrap_or_default();
-    let filter = options
-        .slot_ids
-        .as_ref()
-        .map(|ids| ids.iter().collect::<BTreeSet<_>>());
     let mut missing_slots = Vec::new();
     let mut skipped_staged = 0;
     let mut selected = Vec::new();
     let mut ids = Vec::new();
+    let mut output_owners = BTreeMap::new();
 
     for slot in slots {
         if !slot.export {
             continue;
         }
-        let Some((dest_key, target_name)) = slot_targets.get(&slot.id) else {
-            continue;
+        let logical = slot.target.as_deref().unwrap_or("default");
+        let (dest_key, target) = &targets[logical];
+        // A filtered export must also protect files belonging to other targets.
+        let in_scope = filter_target.is_none_or(|ft| ft == logical);
+        let output = match validate_export_output_path(&slot.output_rel_path) {
+            Err(_) if !in_scope => continue,
+            result => result?,
         };
-        let output = validate_export_output_path(&slot.output_rel_path)?;
-        let dest = destinations
-            .get_mut(dest_key)
-            .expect("destination registered for slot");
-        if !dest.planned_outputs.insert(output_ledger_key(&output)) {
+        let path = output_path_key(dest_key, &output);
+        if let Some(previous) = output_owners.insert(path, slot.id.as_str()) {
             return Err(UibeniError::Export(format!(
-                "duplicate output path '{output}'"
+                "duplicate output path '{output}' for slots '{previous}' and '{}'",
+                slot.id
             )));
         }
-        if filter.as_ref().is_some_and(|set| !set.contains(&slot.id)) {
+        if !in_scope || slot_filter.is_some_and(|set| !set.contains(slot.id.as_str())) {
             continue;
         }
         let selection = selections.get(&slot.id);
         let (state, id) = match selection.map(|s| &s.state) {
             Some(SelectionState::Locked { candidate_id }) => ("locked", candidate_id),
-            Some(SelectionState::Staged { candidate_id }) if options.include_staged => {
+            Some(SelectionState::Staged { candidate_id }) if include_staged => {
                 ("staged", candidate_id)
             }
             _ => {
@@ -107,7 +106,7 @@ pub(super) fn plan_export<'a>(
         selected.push((
             slot,
             dest_key.clone(),
-            target_name.clone(),
+            *target,
             output,
             state,
             selection.and_then(|s| s.crop.clone()),
@@ -120,7 +119,7 @@ pub(super) fn plan_export<'a>(
         .transpose()?
         .unwrap_or_default();
     let mut jobs = Vec::with_capacity(selected.len());
-    for ((slot, dest_key, target_name, output, state, crop), id) in selected.into_iter().zip(ids) {
+    for ((slot, dest_key, target, output, state, crop), id) in selected.into_iter().zip(ids) {
         let candidate = records
             .remove(&id)
             .filter(|c| c.slot_id == slot.id)
@@ -133,7 +132,7 @@ pub(super) fn plan_export<'a>(
         jobs.push(ExportJob {
             slot,
             dest_key,
-            target_name,
+            target,
             output,
             state,
             candidate,
@@ -142,6 +141,7 @@ pub(super) fn plan_export<'a>(
     }
     Ok(ExportPlan {
         jobs,
+        output_owners,
         missing_slots,
         skipped_staged,
     })
@@ -156,14 +156,14 @@ pub(super) fn prepare_job(
     let ExportJob {
         slot,
         dest_key,
-        target_name,
+        target,
         output,
         state,
         candidate: cand,
         crop,
     } = job;
-    let format = slot.export_format.as_ref().unwrap_or(&dest.target.format);
-    let max_dimension = slot.max_dimension.or(dest.target.max_dimension);
+    let format = slot.export_format.as_ref().unwrap_or(&target.format);
+    let max_dimension = slot.max_dimension.or(target.max_dimension);
     let input_hash =
         compute_export_input_hash(&cand.sha256, crop.as_ref(), max_dimension, &output, format)?;
     let prev = if dest.has_local_target {
@@ -262,7 +262,7 @@ pub(super) fn prepare_job(
     let item = ExportedAssetItem {
         slot_id: slot.id.clone(),
         role: slot.role,
-        target: target_name.clone(),
+        target: slot.target.clone(),
         selection_state: state.into(),
         candidate_id: cand.id.clone(),
         output_rel_path: output.clone(),
@@ -293,7 +293,7 @@ pub(super) fn prepare_job(
         updated_at: now_epoch_ms(),
     };
     let provenance = LockedSlotProvenance {
-        target: target_name,
+        target: slot.target.clone(),
         selection_state: state.into(),
         candidate_id: cand.id,
         output_rel_path: output,

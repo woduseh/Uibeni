@@ -12,7 +12,7 @@ NovelAI(V4.5/V5+)와 ComfyUI(Anima·Illustrious/ILXL 등)에 네이티브 직결
 ## 주요 구성
 
 - **`crates/uibeni-core`**: 매니페스트·멀티 타겟 플래너(DAG), NovelAI·ComfyUI 네이티브 실행 워커, 증분 배포 코덱, 단일 태그드 커맨드·RPC 엔진.
-- **`crates/uibeni-cli` (`uibeni.exe`)**: 터미널 CLI(`init`, `plan`, `status`, `doctor`, `export`, `call`, `ingest`, `lock`/`unlock`, `gc`, `auth`), 5-Tool stdio MCP 서버(`uibeni mcp`), 분리 큐 워커(`uibeni worker`).
+- **`crates/uibeni-cli` (`uibeni.exe`)**: 터미널 CLI(`init`, `plan`, `status`, `doctor`, `export`, `schema`, `call`, `ingest`, `lock`/`unlock`, `gc`, `auth`), 5-Tool stdio MCP 서버(`uibeni mcp`), 분리 큐 워커(`uibeni worker`).
 - **`src-tauri` (`uibeni-studio.exe`) + `web/`**: Tauri v2 + React 19 + TypeScript 검수·선별 스튜디오.
 
 ## RisuAI · Uimori 연동 (Uimori 1.x / RisuAI v2026.12)
@@ -58,6 +58,35 @@ NovelAI(V4.5/V5+)와 ComfyUI(Anima·Illustrious/ILXL 등)에 네이티브 직결
 '{"action":"status"}' | .\target\release\uibeni.exe call uibeni_env --args -
 ```
 
+## 에이전트가 작은 공방에서 시작하기
+
+설치한 CLI로 슬롯 두 개를 만들고 한 슬롯의 생성 요청을 미리 봅니다. 아래 명령은 공방 파일만 만들며 생성 큐를 시작하지 않습니다. MCP에서는 `uibeni_plan`의 `init`에 `slot_ids`를 주면 됩니다. 슬롯을 생략하면 기존 예제 공방이 생깁니다.
+
+```powershell
+uibeni schema
+uibeni schema uibeni_batch enqueue
+$atelier = uibeni init .\demo --slot Portrait --slot Courtyard --target ../staging --assets-subdir images --json | ConvertFrom-Json
+$request = @{
+    workspace_dir = $atelier.workspace_dir
+    action = 'enqueue'
+    slot_id = 'Portrait'
+    vars_override = @{ scene_prose = 'A morning in the courtyard.' }
+    samples_per_slot = 2
+    max_images = 2
+    max_anlas = 0
+    dry_run = $true
+}
+$request | ConvertTo-Json -Depth 8 -Compress | uibeni call uibeni_batch --args -
+```
+
+- **경로** — `--target`은 공방 기준으로 해석합니다. `--assets-subdir`(MCP `assets_subdir`)은 그 아래 일반 에셋 경로입니다. `.charx`는 기본값 `assets/other/image`, `.risum`은 `assets`, 위 예시는 `images`를 씁니다. 빈 문자열이면 대상 폴더 바로 아래에 기록합니다.
+- **생성** — `enqueue`·`refine`에서 `dry_run`은 일회성 변수·바인딩까지 적용한 입력, 장수와 작업 수, 대기 앵커, 예상 Anlas를 보여 줍니다. `would_unlock`이 참이면 그 슬롯을 직접 지정해 등록할 때 잠금이 가승인으로 바뀝니다. 실제 등록하려면 검토한 요청의 `dry_run`을 `false`로 바꿔 다시 보냅니다. 두 호출 사이에 공방이 달라지면 새 상태에서 계산합니다. `max_images`·`max_anlas`는 실제 요청에도 남겨 두세요.
+- **진행** — `uibeni_batch`의 `status`에 등록된 `batch_id`와 `status: "active"`, `limit: 20`, `compact: true`를 주면 진행 중인 최근 작업을 볼 수 있습니다. `counts`는 배치·슬롯 범위 전체 기준입니다. 등록 건수가 0이면 후속 배치 호출을 건너뜁니다. `pause`·`resume`은 공방 전체에 적용됩니다. `uncertain`은 재전송 전에 회수 가능 여부를 확인하세요.
+- **검수** — `uibeni schema uibeni_review contact_sheet`로 허용 필드를 확인합니다. `limit`·`offset`을 주면 `sheets[].rows[]`와 `next_offset`이 돌아옵니다. 검수 도중 잠글 때는 같은 `slot_ids` 목록으로 페이지를 넘기세요. `max_slots_per_sheet`는 한 장의 행 수입니다. 활성 후보는 `#1`, 복원 가능한 폐기본은 `X1`부터 시작합니다. 폐기·복원으로 번호가 바뀔 수 있으니 시트의 `candidate_id`를 `inspect`와 `decide`의 `locks`에 그대로 씁니다. 원본이 없을 때는 `inline_image: false`로 메타데이터를 확인할 수 있습니다.
+- **내보내기** — `uibeni export .\demo --dry-run`은 기본적으로 잠금본만 확인합니다. MCP와 `uibeni call uibeni_export`는 가승인까지 포함하므로 잠금본만 보낼 때는 `include_staged: false`를 지정하세요. 실제 배포에서 `--changed-only` 또는 `changed_only: true`를 쓰면 집계는 유지하고 `items`에서 변경 없는 파일만 뺍니다.
+
+RisuAI용 폴더는 `uifumi pack` 후 `uifumi unpack ... --verify`로 확인합니다. Uimori 작품은 `resource_save`에 `action: "asset_upload_batch"`, `assetKind: "work-image"`, `contentId`를 주고 각 `items[]`에 기존 이미지의 `assetId`와 배포 결과의 `abs_path`를 `filePath`로 전달합니다. 같은 슬롯의 ID를 고정하면 재배포할 때 같은 이미지를 교체할 수 있습니다. `changed_only`는 로컬 배포 결과만 반영합니다. 업로드가 실패했다면 저장해 둔 결과를 재사용하거나 필터 없이 경로를 다시 조회하세요.
+
 ## 공방 보존과 검수
 
 - 카드의 미리보기 점에서 고른 후보는 카드나 제목을 누르거나 Enter를 눌러도 그대로 열립니다. 확대창에서 ← →로 슬롯을 옮기고 ↑ ↓로 후보만 둘러봅니다. 비교 기준에서 같은 슬롯의 다른 후보나 원본·파생본을 고를 수 있습니다. 미리보기와 비교는 선정이나 크롭을 저장하지 않습니다.
@@ -67,7 +96,7 @@ NovelAI(V4.5/V5+)와 ComfyUI(Anima·Illustrious/ILXL 등)에 네이티브 직결
 - `uibeni doctor <공방> --json`(또는 `uibeni_plan(action="doctor")`)으로 원본과 배포 해시, 선정 기록, 미등록 원본을 대조합니다. 미등록 원본은 이미 응답을 받은 결과일 수 있으니 재생성 전에 확인 후 `ingest`로 편입하세요.
 - 등록 후 생성 입력이나 예상 비용이 달라지면 해당 요청은 전송하지 않으며, NovelAI 동시성 1 지터 페이싱·HTTP 429 백오프 재시도·`submitting`/`uncertain` 저널링으로 중복 과금을 방지합니다.
 - 배포 레저는 외부에서 직접 수정한 타겟 파일을 `--force`에서도 기본 보호합니다(명시적 교체가 필요할 때만 `overwrite_external: true` / `--overwrite-external` 사용).
-- 큰 공방에서는 `uibeni_review(action="summary", compact=true, limit=50)`와 `changed_only`·`affected_by` 필터, `uibeni_batch(action="status", status="active", limit=20)`으로 컨텍스트를 가볍게 유지할 수 있습니다.
+- 큰 공방에서는 `uibeni_review(action="summary", compact=true, limit=50)` 또는 `uibeni status .\demo --json --compact --limit 50`으로 나눠 보고 `changed_only`·`affected_by`로 변경분과 의존 슬롯을 찾을 수 있습니다. CLI는 `--changed-only`·`--affected-by`를 받습니다.
 
 ## MCP 서버 등록 (Antigravity / Claude Code / Codex)
 
@@ -100,4 +129,4 @@ npm.cmd run verify:release
 npm.cmd run install:local
 ```
 
-PATH에 `uifumi`가 있으면 `cargo build -p uibeni-cli` 후 `npm.cmd run test:suite`로 멀티 타겟(`.charx` 봇 폴더·쇼케이스 폴더)·내부 전용 `role: reference`·한국어/PNG/JPEG/WebP 배포 및 CHARX 왕복과 Uimori 1.x 에셋 스테이징(`abs_path` 정규화 절대경로·WebP)·`doctor` 검증을 실행할 수 있습니다.
+PATH에 `uifumi`가 있으면 `cargo build -p uibeni-cli` 후 `npm.cmd run test:suite`로 임시 공방에서 stdio MCP·분리 워커의 모의 생성과 검수, `.charx`·`.risum` 패킹 왕복, 쇼케이스, Uimori용 WebP 절대경로, 증분 배포와 `doctor`를 검사합니다. 설치본 검사는 `npm.cmd run test:suite -- (Get-Command uibeni.exe).Source`로 실행합니다. 유료 생성이나 실제 작품 업로드는 수행하지 않습니다.

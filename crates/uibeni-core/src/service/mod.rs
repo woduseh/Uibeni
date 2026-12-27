@@ -43,12 +43,13 @@ pub(crate) fn merge_slot_ids(
     slot_id: Option<&str>,
     slot_ids: Option<&[String]>,
 ) -> Option<Vec<String>> {
-    let single = slot_id.map(str::trim).filter(|s| !s.is_empty());
-    if single.is_none() && slot_ids.is_none() {
+    // Only omission selects the default scope. An empty template substitution
+    // must not turn a single-slot operation into a sweep of the whole atelier.
+    if slot_id.is_none() && slot_ids.is_none() {
         return None;
     }
     let mut out = Vec::new();
-    if let Some(id) = single {
+    if let Some(id) = slot_id.map(str::trim).filter(|s| !s.is_empty()) {
         out.push(id.to_string());
     }
     if let Some(list) = slot_ids {
@@ -205,7 +206,7 @@ pub fn handle_env(cmd: &EnvCommand, runtime: &RuntimeConfig) -> Result<Value> {
 
 pub fn handle_export(req: &ExportRequest) -> Result<ExportReport> {
     let slot_ids = merge_slot_ids(req.slot_id.as_deref(), req.slot_ids.as_deref());
-    export_workspace(
+    let mut report = export_workspace(
         Path::new(&req.workspace_dir),
         &ExportOptions {
             target_dir: req.target_dir.clone(),
@@ -218,7 +219,13 @@ pub fn handle_export(req: &ExportRequest) -> Result<ExportReport> {
             prune_orphans: req.prune_orphans,
             write_lockfile: req.write_lockfile,
         },
-    )
+    )?;
+    // The filter applies only to the handoff. Never drop unchanged files from
+    // the ledger, the lockfile or the checks for edits at the destination.
+    if req.changed_only {
+        report.items.retain(|item| item.status != "unchanged");
+    }
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -1026,6 +1033,127 @@ slots:
                 .unwrap()
                 .len(),
             2
+        );
+    }
+
+    #[test]
+    fn batch_admission_rechecks_sweeps_refine_parents_and_explicit_locks_in_one_commit() {
+        use crate::{
+            ingest::{ingest_candidates, IngestItem},
+            manifest::SelectionState,
+            store::CropRect,
+        };
+
+        let dir = tempdir().unwrap();
+        let ws = dir.path();
+        init_workspace_with_options(ws, "Batch", None, InitPreset::NaiV5).unwrap();
+        let first = "Char_Home_Default";
+        let last = "Char_Home_Smile";
+        let image = ws.join("sample.png");
+        image::RgbImage::new(16, 16).save(&image).unwrap();
+        let items = [first, last, last].map(|slot| IngestItem {
+            slot_id: slot.into(),
+            image_path: image.to_string_lossy().into_owned(),
+            ..Default::default()
+        });
+        let (report, _) = ingest_candidates(ws, &items).unwrap();
+        let ids: Vec<_> = report
+            .items
+            .iter()
+            .map(|i| i.candidate_id.as_str())
+            .collect();
+        let mut store = AtelierStore::open(ws).unwrap();
+        let mut reviewer = AtelierStore::open(ws).unwrap();
+        let mut req = BatchRequest {
+            workspace_dir: ws.to_string_lossy().into_owned(),
+            action: BatchAction::Enqueue,
+            ..Default::default()
+        };
+        let prepare = |store: &AtelierStore, req: &BatchRequest| {
+            let picks = store.list_selections().unwrap();
+            let prepared = batch::prepare_batch_jobs(ws, req, &picks).unwrap().unwrap();
+            (prepared.jobs, picks)
+        };
+
+        let (jobs, picks) = prepare(&store, &req);
+        reviewer.lock_pick(first, ids[0]).unwrap();
+        let rev = store.studio_rev().unwrap();
+        assert!(store
+            .enqueue_prepared_batch(&[], &jobs, Some(&picks))
+            .is_err());
+        assert_eq!(store.studio_rev().unwrap(), rev);
+
+        req.slot_ids = Some(vec![first.into(), last.into()]);
+        let (jobs, picks) = prepare(&store, &req);
+        reviewer.lock_pick(last, ids[1]).unwrap();
+        assert!(store
+            .enqueue_prepared_batch(&[], &jobs, Some(&picks))
+            .is_err());
+        let rev = store.studio_rev().unwrap();
+        for decision in [
+            crate::store::ReviewDecisionTxInput {
+                reroll_slots: req.slot_ids.clone().unwrap(),
+                reroll_jobs: jobs,
+                ..Default::default()
+            },
+            crate::store::ReviewDecisionTxInput {
+                unstages: vec![first.into(), last.into()],
+                ..Default::default()
+            },
+        ] {
+            assert!(store
+                .apply_prepared_review_decision(&decision, Some(&picks))
+                .is_err());
+        }
+        assert_eq!(store.studio_rev().unwrap(), rev);
+        assert!(store.list_jobs(None, None).unwrap().is_empty());
+        assert!(matches!(
+            store.get_selection(first).unwrap().state,
+            SelectionState::Locked { .. }
+        ));
+        assert!(matches!(
+            store.get_selection(last).unwrap().state,
+            SelectionState::Locked { .. }
+        ));
+
+        reviewer.unlock_slot(last).unwrap();
+        req.slot_ids = None;
+        req.action = BatchAction::Refine;
+        req.profile = Some("profiles/nai_v5.yaml".into());
+        let (jobs, picks) = prepare(&store, &req);
+        assert_eq!(jobs[0].parent_candidate_id.as_deref(), Some(ids[1]));
+        reviewer.stage_pick(last, ids[2]).unwrap();
+        assert!(store
+            .enqueue_prepared_batch(&[], &jobs, Some(&picks))
+            .is_err());
+        assert!(store.list_jobs(None, None).unwrap().is_empty());
+
+        // An intentional rerender of an existing lock is still allowed. A
+        // concurrent crop-only change must not be overwritten or block it.
+        req.action = BatchAction::Enqueue;
+        req.slot_ids = Some(vec![first.into()]);
+        let (jobs, picks) = prepare(&store, &req);
+        let crop = CropRect {
+            x: 0.,
+            y: 0.,
+            w: 0.75,
+            h: 1.,
+        };
+        reviewer.set_slot_crop(first, Some(crop.clone())).unwrap();
+        store
+            .enqueue_prepared_batch(&[], &jobs, Some(&picks))
+            .unwrap();
+        let now = store.get_selection(first).unwrap();
+        assert_eq!(now.crop, Some(crop));
+        assert_eq!(
+            now.state,
+            SelectionState::Staged {
+                candidate_id: ids[0].into()
+            }
+        );
+        assert_eq!(
+            store.get_selection(last).unwrap().state.candidate_id(),
+            Some(ids[2])
         );
     }
 

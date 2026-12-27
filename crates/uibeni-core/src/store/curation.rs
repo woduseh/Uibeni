@@ -15,10 +15,37 @@ use std::{
     path::PathBuf,
 };
 
+fn write_crop(
+    tx: &rusqlite::Transaction<'_>,
+    slot_id: &str,
+    crop: Option<&str>,
+    now: i64,
+) -> Result<()> {
+    // Only a new pick or lock changes the owner of a selection. In particular
+    // a crop must not turn an automatic first-sample lock into a manual lock.
+    tx.execute(
+        "INSERT INTO selections (slot_id, state, candidate_id, crop_json, updated_by, updated_at)
+         VALUES (?1, 'empty', NULL, ?2, 'user', ?3)
+         ON CONFLICT(slot_id) DO UPDATE SET
+           crop_json = excluded.crop_json,
+           updated_at = excluded.updated_at",
+        params![slot_id, crop, now],
+    )?;
+    Ok(())
+}
+
 impl AtelierStore {
     pub fn apply_review_decision(
         &mut self,
         input: &ReviewDecisionTxInput,
+    ) -> Result<ReviewDecisionTxOutput> {
+        self.apply_prepared_review_decision(input, None)
+    }
+
+    pub(crate) fn apply_prepared_review_decision(
+        &mut self,
+        input: &ReviewDecisionTxInput,
+        expected_selections: Option<&BTreeMap<String, SelectionRecord>>,
     ) -> Result<ReviewDecisionTxOutput> {
         let now = now_epoch_ms();
         let tx = self.write_tx()?;
@@ -53,6 +80,9 @@ impl AtelierStore {
         let mut initial_selections: BTreeMap<String, SelectionRecord> = BTreeMap::new();
         for slot_id in &affected_slots {
             let sel = get_selection_in_tx(&tx, slot_id)?;
+            if let Some(expected) = expected_selections {
+                sel.check_selection_unchanged(expected)?;
+            }
             initial_selections.insert((*slot_id).to_string(), sel);
         }
 
@@ -347,22 +377,8 @@ impl AtelierStore {
 
         let mut cropped_count = 0usize;
         for (slot_id, rect_opt) in &input.crops {
-            let current = get_selection_in_tx(&tx, slot_id)?;
             let crop_json = rect_opt.as_ref().map(serde_json::to_string).transpose()?;
-            let (state_str, cand_id) = match &current.state {
-                SelectionState::Empty => ("empty", None),
-                SelectionState::Staged { candidate_id } => ("staged", Some(candidate_id.as_str())),
-                SelectionState::Locked { candidate_id } => ("locked", Some(candidate_id.as_str())),
-            };
-            tx.execute(
-                "INSERT INTO selections (slot_id, state, candidate_id, crop_json, updated_by, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, 'user', ?5)
-                 ON CONFLICT(slot_id) DO UPDATE SET
-                   crop_json = excluded.crop_json,
-                   updated_by = 'user',
-                   updated_at = excluded.updated_at",
-                params![slot_id, state_str, cand_id, crop_json, now],
-            )?;
+            write_crop(&tx, slot_id, crop_json.as_deref(), now)?;
             cropped_count += 1;
         }
 
@@ -1037,28 +1053,9 @@ impl AtelierStore {
         let now = now_epoch_ms();
         let tx = self.write_tx()?;
 
-        let mut currents = Vec::with_capacity(slot_ids.len());
-        for slot_id in slot_ids {
-            let current = get_selection_in_tx(&tx, slot_id)?;
-            currents.push((slot_id.as_str(), current));
-        }
-
         let mut updated = Vec::with_capacity(slot_ids.len());
-        for (slot_id, current) in currents {
-            let (state_str, cand_id) = match &current.state {
-                SelectionState::Empty => ("empty", None),
-                SelectionState::Staged { candidate_id } => ("staged", Some(candidate_id.as_str())),
-                SelectionState::Locked { candidate_id } => ("locked", Some(candidate_id.as_str())),
-            };
-            tx.execute(
-                "INSERT INTO selections (slot_id, state, candidate_id, crop_json, updated_by, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, 'user', ?5)
-                 ON CONFLICT(slot_id) DO UPDATE SET
-                   crop_json = excluded.crop_json,
-                   updated_by = 'user',
-                   updated_at = excluded.updated_at",
-                params![slot_id, state_str, cand_id, crop_json, now],
-            )?;
+        for slot_id in slot_ids {
+            write_crop(&tx, slot_id, crop_json.as_deref(), now)?;
             updated.push(get_selection_in_tx(&tx, slot_id)?);
         }
 

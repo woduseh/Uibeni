@@ -30,6 +30,8 @@ pub struct ExportRequest {
     #[serde(default)]
     pub dry_run: bool,
     #[serde(default)]
+    pub changed_only: bool,
+    #[serde(default)]
     pub slot_id: Option<String>,
     #[serde(default)]
     pub slot_ids: Option<Vec<String>>,
@@ -51,6 +53,7 @@ impl Default for ExportRequest {
             target: None,
             include_staged: true,
             dry_run: false,
+            changed_only: false,
             slot_id: None,
             slot_ids: None,
             force: false,
@@ -59,6 +62,26 @@ impl Default for ExportRequest {
             write_lockfile: true,
         }
     }
+}
+
+// Both CLI schema discovery and contract tests use the same exhaustive list.
+macro_rules! command_fields {
+    ($command:ident; $($kind:ident ($name:literal) { $($field:ident),* }),* $(,)?) => {
+        impl $command {
+            pub fn fields_for_action(action: &str) -> Option<&'static [&'static str]> {
+                match action {
+                    $($name => Some(&[$(stringify!($field)),*]),)*
+                    _ => None,
+                }
+            }
+
+            pub fn action_and_fields(&self) -> (&'static str, &'static [&'static str]) {
+                match self {
+                    $(Self::$kind { $($field: _),* } => ($name, &[$(stringify!($field)),*])),*
+                }
+            }
+        }
+    };
 }
 
 // Keep the wire action, schema introspection, and exhaustive internal dispatch in one declaration.
@@ -85,15 +108,8 @@ macro_rules! service_commands {
                 }
             }
 
-            pub fn action_and_fields(&self) -> (&'static str, &'static [&'static str]) {
-                match self {
-                    $(Self::$kind { workspace_dir: _, $($field: _),* } => (
-                        $action_str,
-                        &["workspace_dir", $(stringify!($field)),*],
-                    )),*
-                }
-            }
         }
+        command_fields! { $command; $($kind ($action_str) { workspace_dir $(, $field)* }),* }
 
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
         #[serde(rename_all = "snake_case")]
@@ -144,19 +160,9 @@ impl Default for EnvCommand {
     }
 }
 
-impl EnvCommand {
-    pub fn action_and_fields(&self) -> (&'static str, &'static [&'static str]) {
-        match self {
-            Self::Status {
-                target: _,
-                comfyui_url: _,
-            } => ("status", &["target", "comfyui_url"]),
-            Self::InspectComfyui {
-                comfyui_url: _,
-                node_classes: _,
-            } => ("inspect_comfyui", &["comfyui_url", "node_classes"]),
-        }
-    }
+command_fields! { EnvCommand;
+    Status("status") { target, comfyui_url },
+    InspectComfyui("inspect_comfyui") { comfyui_url, node_classes },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -169,7 +175,13 @@ pub enum PlanCommand {
         #[serde(default)]
         target_dir: Option<String>,
         #[serde(default)]
+        assets_subdir: Option<String>,
+        #[serde(default)]
         preset: Option<String>,
+        #[serde(default)]
+        slot_id: Option<String>,
+        #[serde(default)]
+        slot_ids: Option<Vec<String>>,
     },
     Doctor {
         workspace_dir: String,
@@ -213,61 +225,20 @@ impl PlanCommand {
             | Self::Explain { workspace_dir, .. } => workspace_dir.as_str(),
         }
     }
+}
 
-    pub fn action_and_fields(&self) -> (&'static str, &'static [&'static str]) {
-        match self {
-            Self::Init {
-                workspace_dir: _,
-                name: _,
-                target_dir: _,
-                preset: _,
-            } => ("init", &["workspace_dir", "name", "target_dir", "preset"]),
-            Self::Doctor { workspace_dir: _ } => ("doctor", &["workspace_dir"]),
-            Self::Plan {
-                workspace_dir: _,
-                profile: _,
-                slot_id: _,
-                slot_ids: _,
-                slot_filter: _,
-                preflight: _,
-                refresh_cache: _,
-            } => (
-                "plan",
-                &[
-                    "workspace_dir",
-                    "profile",
-                    "slot_id",
-                    "slot_ids",
-                    "slot_filter",
-                    "preflight",
-                    "refresh_cache",
-                ],
-            ),
-            Self::Explain {
-                workspace_dir: _,
-                profile: _,
-                slot_id: _,
-                slot_ids: _,
-                slot_filter: _,
-                lint_tags: _,
-            } => (
-                "explain",
-                &[
-                    "workspace_dir",
-                    "profile",
-                    "slot_id",
-                    "slot_ids",
-                    "slot_filter",
-                    "lint_tags",
-                ],
-            ),
-        }
-    }
+command_fields! { PlanCommand;
+    Init("init") { workspace_dir, name, target_dir, assets_subdir, preset, slot_id, slot_ids },
+    Doctor("doctor") { workspace_dir },
+    Plan("plan") { workspace_dir, profile, slot_id, slot_ids, slot_filter, preflight, refresh_cache },
+    Explain("explain") { workspace_dir, profile, slot_id, slot_ids, slot_filter, lint_tags },
 }
 
 service_commands! { BatchCommand, BatchAction, BatchRequest, Status;
     Enqueue("enqueue") {
         workspace_dir: String,
+        dry_run: Option<bool>,
+        compact: Option<bool>,
         profile: Option<String>,
         slot_id: Option<String>,
         slot_ids: Option<Vec<String>>,
@@ -286,6 +257,8 @@ service_commands! { BatchCommand, BatchAction, BatchRequest, Status;
     },
     Refine("refine") {
         workspace_dir: String,
+        dry_run: Option<bool>,
+        compact: Option<bool>,
         profile: Option<String>,
         slot_id: Option<String>,
         slot_ids: Option<Vec<String>>,
@@ -303,6 +276,7 @@ service_commands! { BatchCommand, BatchAction, BatchRequest, Status;
     },
     Status("status") {
         workspace_dir: String,
+        compact: Option<bool>,
         batch_id: Option<String>,
         slot_id: Option<String>,
         slot_ids: Option<Vec<String>>,
@@ -351,6 +325,8 @@ service_commands! { ReviewCommand, ReviewAction, ReviewRequest, Summary;
         slot_ids: Option<Vec<String>>,
         slot_filter: Option<String>,
         max_slots_per_sheet: Option<usize>,
+        offset: Option<usize>,
+        limit: Option<usize>,
         include_rejected: Option<bool>,
         inline_image: Option<bool>,
     },
@@ -390,6 +366,7 @@ service_commands! { ReviewCommand, ReviewAction, ReviewRequest, Summary;
         slot_ids: Option<Vec<String>>,
         candidate_id: Option<String>,
         inline_image: Option<bool>,
+        compact: Option<bool>,
     },
     Gc("gc") {
         workspace_dir: String,
@@ -498,7 +475,10 @@ pub fn dispatch_plan_command(
             workspace_dir,
             name,
             target_dir,
+            assets_subdir,
             preset,
+            slot_id,
+            slot_ids,
         } => {
             let ws_trim = workspace_dir.trim();
             if ws_trim.is_empty() {
@@ -526,15 +506,18 @@ pub fn dispatch_plan_command(
                 .map(crate::InitPreset::parse)
                 .transpose()?
                 .unwrap_or_default();
-            let manifest_path = crate::init_workspace_with_options(
+            let ids = super::merge_slot_ids(slot_id.as_deref(), slot_ids.as_deref());
+            let manifest_path = crate::init_workspace_files(
                 ws_path,
                 &effective_name,
                 target_dir.as_deref(),
                 parsed_preset,
+                ids.as_deref(),
+                assets_subdir.as_deref(),
             )?;
             Ok(serde_json::json!({
                 "workspace_dir": crate::paths::clean_display_path(ws_path),
-                "manifest_path": crate::paths::path_to_clean_string(&manifest_path),
+                "manifest_path": crate::paths::clean_display_path(&manifest_path),
             }))
         }
         PlanCommand::Doctor { workspace_dir } => {
@@ -605,4 +588,40 @@ pub fn dispatch_review_command(
 ) -> Result<Value> {
     let req: ReviewRequest = cmd.into();
     handle_review(&req, runtime, launcher)
+}
+
+// CLI, MCP and Studio share this boundary. A local queue read, pause or
+// curation decision must work even if backend credentials are unavailable.
+pub fn dispatch_batch_lazy(
+    cmd: BatchCommand,
+    launcher: &WorkerLauncher,
+    load_runtime: impl FnOnce() -> Result<RuntimeConfig>,
+) -> Result<Value> {
+    let req: BatchRequest = cmd.into();
+    match req.action {
+        BatchAction::Status => super::batch::batch_status(&req),
+        BatchAction::Pause => super::batch::pause_batch(&req),
+        _ if req.dry_run == Some(true) => super::batch::preview_batch(&req),
+        _ => handle_batch(&req, &load_runtime()?, launcher),
+    }
+}
+
+pub fn dispatch_review_lazy(
+    cmd: ReviewCommand,
+    launcher: &WorkerLauncher,
+    load_runtime: impl FnOnce() -> Result<RuntimeConfig>,
+) -> Result<Value> {
+    let req: ReviewRequest = cmd.into();
+    let enqueues = req.action == ReviewAction::Reroll
+        || req.reroll_slots.as_ref().is_some_and(|ids| !ids.is_empty());
+    if enqueues || matches!(launcher, WorkerLauncher::RunInline(_)) {
+        return handle_review(&req, &load_runtime()?, launcher);
+    }
+    super::review::handle_review_with_worker(&req, &|ws| {
+        if matches!(launcher, WorkerLauncher::SpawnDetached) {
+            crate::worker::ensure_worker_spawned(ws)
+        } else {
+            Ok(false)
+        }
+    })
 }

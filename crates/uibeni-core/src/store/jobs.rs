@@ -1,7 +1,7 @@
 use super::{
     bump_studio_rev_in_tx, get_selection_in_tx, insert_candidate_in_tx, load_selected_slot_set,
     now_epoch_ms, row_to_job, AtelierStore, CandidateRecord, JobRecord, JobStatus, NewJobInput,
-    QueueCounts, SlotLastError,
+    QueueCounts, SelectionRecord, SlotLastError,
 };
 use crate::{
     error::{Result, UibeniError},
@@ -11,28 +11,32 @@ use rusqlite::{params, OptionalExtension};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-pub(super) fn list_jobs_in_tx(
-    tx: &rusqlite::Transaction<'_>,
-    batch_id: Option<&str>,
-) -> Result<Vec<JobRecord>> {
-    let (sql, binds): (&str, Vec<&str>) = if let Some(bid) = batch_id {
-        (
-            "SELECT jobs.* FROM jobs WHERE batch_id = ?1 ORDER BY created_at ASC, sample_index ASC, id ASC",
-            vec![bid],
-        )
-    } else {
-        (
-            "SELECT jobs.* FROM jobs ORDER BY created_at ASC, sample_index ASC, id ASC",
-            Vec::new(),
-        )
-    };
-    let mut stmt = tx.prepare(sql)?;
-    let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), row_to_job)?;
-    let mut out = Vec::new();
-    for row in rows {
-        out.push(row?);
+// The page and its counts must use the same batch and slot constraints. Bind
+// the slot list as one value so large ateliers do not hit SQLite's variable limit.
+fn job_scope(batch_id: Option<&str>, slot_ids: Option<&[String]>) -> Result<(String, Vec<String>)> {
+    let mut sql = String::from("FROM jobs WHERE 1=1");
+    let mut binds = Vec::new();
+    if let Some(bid) = batch_id {
+        sql.push_str(" AND batch_id = ?");
+        binds.push(bid.to_owned());
     }
-    Ok(out)
+    if let Some(ids) = slot_ids {
+        sql.push_str(" AND slot_id IN (SELECT value FROM json_each(?))");
+        binds.push(serde_json::to_string(ids)?);
+    }
+    Ok((sql, binds))
+}
+
+fn mark_cancelling_in_tx(tx: &rusqlite::Transaction<'_>, job_id: &str, now: i64) -> Result<bool> {
+    Ok(tx.execute(
+        "UPDATE jobs
+         SET status = 'cancelling',
+             error_code = 'CANCEL_DRAINING',
+             error_message = 'cancel requested after send; preserving in-flight result',
+             updated_at = ?1
+         WHERE id = ?2 AND status IN ('submitting', 'running')",
+        params![now, job_id],
+    )? > 0)
 }
 
 pub(super) fn enqueue_batch_in_tx(
@@ -224,37 +228,41 @@ impl AtelierStore {
         clear_slots: &[String],
         jobs: &[NewJobInput],
     ) -> Result<Vec<JobRecord>> {
+        self.enqueue_prepared_batch(clear_slots, jobs, None)
+    }
+
+    pub(crate) fn enqueue_prepared_batch(
+        &mut self,
+        clear_slots: &[String],
+        jobs: &[NewJobInput],
+        expected: Option<&BTreeMap<String, SelectionRecord>>,
+    ) -> Result<Vec<JobRecord>> {
         let now = now_epoch_ms();
         let tx = self.write_tx()?;
         let mut mutated = false;
 
-        for slot_id in clear_slots {
+        let clear: BTreeSet<_> = clear_slots.iter().map(String::as_str).collect();
+        let mut targets = clear.clone();
+        targets.extend(jobs.iter().map(|job| job.slot_id.as_str()));
+        for slot_id in targets {
             let current = get_selection_in_tx(&tx, slot_id)?;
-            if matches!(
-                current.state,
-                SelectionState::Staged { .. } | SelectionState::Locked { .. }
-            ) {
+            if let Some(expected) = expected {
+                current.check_selection_unchanged(expected)?;
+            }
+            if clear.contains(slot_id) && current.state != SelectionState::Empty {
                 tx.execute(
                     "UPDATE selections SET state = 'empty', candidate_id = NULL, updated_by = 'user', updated_at = ?1
                      WHERE slot_id = ?2",
                     params![now, slot_id],
                 )?;
                 mutated = true;
-            }
-        }
-
-        let mut downgraded_locked: BTreeSet<&str> = BTreeSet::new();
-        for job in jobs {
-            if downgraded_locked.insert(job.slot_id.as_str()) {
-                let current = get_selection_in_tx(&tx, &job.slot_id)?;
-                if matches!(current.state, SelectionState::Locked { .. }) {
-                    tx.execute(
-                        "UPDATE selections SET state = 'staged', updated_by = 'user', updated_at = ?1
-                         WHERE slot_id = ?2",
-                        params![now, job.slot_id],
-                    )?;
-                    mutated = true;
-                }
+            } else if matches!(current.state, SelectionState::Locked { .. }) {
+                tx.execute(
+                    "UPDATE selections SET state = 'staged', updated_by = 'user', updated_at = ?1
+                     WHERE slot_id = ?2",
+                    params![now, slot_id],
+                )?;
+                mutated = true;
             }
         }
         let inserted = enqueue_batch_in_tx(&tx, jobs, now)?;
@@ -390,7 +398,9 @@ impl AtelierStore {
                  error_code = NULL,
                  error_message = NULL,
                  updated_at = ?2
-             WHERE id = ?3 AND backend = 'comfyui' AND status = 'uncertain'",
+             WHERE id = ?3 AND backend = 'comfyui' AND status = 'uncertain'
+               AND (remote_job_id IS NULL OR remote_job_id = ?1)
+               AND error_code IS NOT 'RESULT_UNREGISTERED'",
             params![remote_job_id, now, job_id],
         )?;
         if updated > 0 {
@@ -475,7 +485,26 @@ impl AtelierStore {
             });
         }
         if !get_selection_in_tx(&tx, &slot_id)?.state.can_agent_update() {
-            return Err(UibeniError::SlotLocked(slot_id));
+            // The first sample may already have fulfilled this batch's own
+            // auto-lock. A manual lock, even of the same image, ends that exception.
+            let own_auto_lock: bool = tx.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM jobs pending
+                    JOIN selections s ON s.slot_id = pending.slot_id
+                    JOIN jobs winner ON winner.batch_id = pending.batch_id
+                        AND winner.slot_id = pending.slot_id
+                        AND winner.candidate_id = s.candidate_id
+                    WHERE pending.id = ?1 AND pending.auto_stage = 2
+                      AND s.updated_by = 'auto_lock' AND winner.auto_stage = 2
+                      AND winner.status = 'completed'
+                      AND winner.sample_index < pending.sample_index
+                 )",
+                [job_id],
+                |row| row.get(0),
+            )?;
+            if !own_auto_lock {
+                return Err(UibeniError::SlotLocked(slot_id));
+            }
         }
         if status != "queued" {
             return Err(UibeniError::Database(format!(
@@ -519,7 +548,7 @@ impl AtelierStore {
         job_id: &str,
         candidate: &CandidateRecord,
     ) -> Result<()> {
-        self.complete_job_with_candidates_guarded(job_id, std::slice::from_ref(candidate), false)
+        self.complete_job_with_candidates(job_id, std::slice::from_ref(candidate))
     }
 
     pub fn recover_job_with_candidate(
@@ -527,7 +556,7 @@ impl AtelierStore {
         job_id: &str,
         candidate: &CandidateRecord,
     ) -> Result<()> {
-        self.complete_job_with_candidates_guarded(job_id, std::slice::from_ref(candidate), true)
+        self.recover_job_with_candidates(job_id, std::slice::from_ref(candidate))
     }
 
     pub fn complete_job_with_candidates(
@@ -536,6 +565,7 @@ impl AtelierStore {
         candidates: &[CandidateRecord],
     ) -> Result<()> {
         self.complete_job_with_candidates_guarded(job_id, candidates, false)
+            .map(|_| ())
     }
 
     pub fn recover_job_with_candidates(
@@ -544,14 +574,17 @@ impl AtelierStore {
         candidates: &[CandidateRecord],
     ) -> Result<()> {
         self.complete_job_with_candidates_guarded(job_id, candidates, true)
+            .map(|_| ())
     }
 
-    fn complete_job_with_candidates_guarded(
+    // Return the promotions made by this transaction. Recovery can finish
+    // outside a worker, in which case ready dependents need a wake-up.
+    pub(crate) fn complete_job_with_candidates_guarded(
         &mut self,
         job_id: &str,
         candidates: &[CandidateRecord],
         from_uncertain: bool,
-    ) -> Result<()> {
+    ) -> Result<usize> {
         let Some(first) = candidates.first() else {
             return Err(UibeniError::Database(format!(
                 "job '{job_id}' cannot complete with zero candidates"
@@ -591,30 +624,35 @@ impl AtelierStore {
                 "job '{job_id}' changed state before completion (cancelled or lease fenced)"
             )));
         }
+        let mut promoted = 0;
         if let Some((slot_id, auto_mode, sample_index, prev_status)) = job_meta {
             if auto_mode > 0 && prev_status != "cancelling" {
                 let current = get_selection_in_tx(&tx, &slot_id)?;
                 let should_select =
                     sample_index <= 1 || matches!(current.state, SelectionState::Empty);
                 if current.state.can_agent_update() && should_select {
-                    let target_state = if auto_mode >= 2 { "locked" } else { "staged" };
+                    let (target_state, author) = if auto_mode >= 2 {
+                        ("locked", "auto_lock")
+                    } else {
+                        ("staged", "agent")
+                    };
                     tx.execute(
                         "INSERT INTO selections (slot_id, state, candidate_id, crop_json, updated_by, updated_at)
-                         VALUES (?1, ?2, ?3, NULL, 'agent', ?4)
+                         VALUES (?1, ?2, ?3, NULL, ?4, ?5)
                          ON CONFLICT(slot_id) DO UPDATE SET
                            state = excluded.state,
                            candidate_id = excluded.candidate_id,
-                           updated_by = 'agent',
+                           updated_by = excluded.updated_by,
                            updated_at = excluded.updated_at",
-                        params![slot_id, target_state, first.id, now],
+                        params![slot_id, target_state, first.id, author, now],
                     )?;
-                    let _ = reconcile_waiting_and_queued_in_tx(&tx, now)?;
+                    promoted = reconcile_waiting_and_queued_in_tx(&tx, now)?.0;
                 }
             }
         }
         bump_studio_rev_in_tx(&tx)?;
         tx.commit()?;
-        Ok(())
+        Ok(promoted)
     }
 
     pub fn fail_job(
@@ -641,6 +679,31 @@ impl AtelierStore {
         Ok(())
     }
 
+    // An older /history response must never fail a job that another recovery
+    // has already reattached, completed, or fenced again.
+    pub(crate) fn fail_uncertain_job(
+        &mut self,
+        job: &JobRecord,
+        error_code: &str,
+        error_message: &str,
+    ) -> Result<bool> {
+        let tx = self.write_tx()?;
+        let updated = tx.execute(
+            "UPDATE jobs SET status = 'failed', error_code = ?1, error_message = ?2, updated_at = ?3
+             WHERE id = ?4 AND status = 'uncertain' AND updated_at = ?5
+               AND remote_job_id IS ?6 AND error_code IS ?7",
+            params![
+                error_code, error_message, now_epoch_ms(), job.id,
+                job.updated_at, job.remote_job_id, job.error_code
+            ],
+        )?;
+        if updated > 0 {
+            bump_studio_rev_in_tx(&tx)?;
+        }
+        tx.commit()?;
+        Ok(updated > 0)
+    }
+
     pub fn fail_active_job(
         &mut self,
         job_id: &str,
@@ -658,7 +721,15 @@ impl AtelierStore {
                AND status IN ('queued', 'submitting', 'running')",
             params![error_code, error_message, diag_str, now, job_id],
         )?;
-        if updated > 0 {
+        // A definitive failure ends a draining cancellation even if the
+        // cancel committed just before this write. Uncertain jobs stay parked.
+        if updated > 0
+            || tx.execute(
+                "UPDATE jobs SET status = 'cancelled', updated_at = ?1
+                 WHERE id = ?2 AND status = 'cancelling'",
+                params![now, job_id],
+            )? > 0
+        {
             bump_studio_rev_in_tx(&tx)?;
         }
         tx.commit()?;
@@ -709,21 +780,12 @@ impl AtelierStore {
     pub fn mark_job_cancelling(&mut self, job_id: &str) -> Result<bool> {
         let now = now_epoch_ms();
         let tx = self.write_tx()?;
-        let updated = tx.execute(
-            "UPDATE jobs
-             SET status = 'cancelling',
-                 error_code = 'CANCEL_DRAINING',
-                 error_message = 'cancel requested after send; preserving in-flight result',
-                 updated_at = ?1
-             WHERE id = ?2
-               AND status IN ('submitting', 'running')",
-            params![now, job_id],
-        )?;
-        if updated > 0 {
+        let updated = mark_cancelling_in_tx(&tx, job_id, now)?;
+        if updated {
             bump_studio_rev_in_tx(&tx)?;
         }
         tx.commit()?;
-        Ok(updated > 0)
+        Ok(updated)
     }
 
     pub fn cancel_pending_and_list_running(
@@ -732,41 +794,44 @@ impl AtelierStore {
         slot_ids: Option<&[String]>,
     ) -> Result<(usize, Vec<JobRecord>, Vec<String>)> {
         let now = now_epoch_ms();
-        let slot_filter: Option<BTreeSet<&str>> =
-            slot_ids.map(|ids| ids.iter().map(String::as_str).collect());
+        let (scope, binds) = job_scope(batch_id, slot_ids)?;
         let tx = self.write_tx()?;
-
-        let jobs = list_jobs_in_tx(&tx, batch_id)?;
+        let jobs = {
+            let mut stmt = tx.prepare(&format!(
+                "SELECT jobs.* {scope} AND status IN ('queued','waiting_anchor','submitting','running')
+                 ORDER BY created_at, sample_index, id"
+            ))?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(binds), row_to_job)?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
         let mut cancelled = 0usize;
         let mut running_to_cancel = Vec::new();
         let mut remote_prompts_to_cancel = Vec::new();
 
+        // Commit the whole scope before contacting ComfyUI. A concurrent
+        // NovelAI response may still be saved, but cannot retry or auto-pick.
         for job in jobs {
-            if let Some(ref filter) = slot_filter {
-                if !filter.contains(job.slot_id.as_str()) {
-                    continue;
-                }
+            let running = matches!(job.status, JobStatus::Running | JobStatus::Submitting);
+            if running && job.backend == "novelai" {
+                mark_cancelling_in_tx(&tx, &job.id, now)?;
+            } else {
+                tx.execute(
+                    "UPDATE jobs SET status = 'cancelled', updated_at = ?1 WHERE id = ?2",
+                    params![now, job.id],
+                )?;
             }
-            match job.status {
-                JobStatus::Queued | JobStatus::WaitingAnchor => {
-                    tx.execute(
-                        "UPDATE jobs SET status = 'cancelled', updated_at = ?1 WHERE id = ?2",
-                        params![now, job.id],
-                    )?;
-                    if job.backend == "comfyui" {
-                        if let Some(pid) = job.remote_job_id {
-                            remote_prompts_to_cancel.push(pid);
-                        }
+            if running {
+                running_to_cancel.push(job);
+            } else {
+                if job.backend == "comfyui" {
+                    if let Some(pid) = job.remote_job_id {
+                        remote_prompts_to_cancel.push(pid);
                     }
-                    cancelled += 1;
                 }
-                JobStatus::Running | JobStatus::Submitting => {
-                    running_to_cancel.push(job);
-                }
-                _ => {}
+                cancelled += 1;
             }
         }
-        if cancelled > 0 {
+        if cancelled > 0 || !running_to_cancel.is_empty() {
             bump_studio_rev_in_tx(&tx)?;
         }
         tx.commit()?;
@@ -778,32 +843,91 @@ impl AtelierStore {
         batch_id: Option<&str>,
         status_filter: Option<JobStatus>,
     ) -> Result<Vec<JobRecord>> {
-        let mut sql = String::from("SELECT jobs.* FROM jobs WHERE 1=1");
-        let mut binds: Vec<String> = Vec::new();
-        if let Some(bid) = batch_id {
-            sql.push_str(" AND batch_id = ?");
-            binds.push(bid.to_string());
-        }
-        if let Some(st) = status_filter {
-            sql.push_str(" AND status = ?");
-            binds.push(st.as_str().to_string());
-        }
-        sql.push_str(" ORDER BY created_at ASC, sample_index ASC, id ASC");
+        let (scope, binds) = job_scope(batch_id, None)?;
+        self.query_jobs(&scope, binds, status_filter.as_slice(), None)
+    }
 
-        let mut stmt = self.conn.prepare(&sql)?;
-        let rows = stmt.query_map(rusqlite::params_from_iter(binds.iter()), row_to_job)?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
+    pub(crate) fn batch_has_pending_work(&self, batch_id: &str) -> Result<bool> {
+        // A parked job cannot progress without a new anchor selection.
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM jobs WHERE batch_id = ?1
+             AND status IN ('queued', 'submitting', 'running', 'cancelling'))",
+            [batch_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    pub(crate) fn job_page(
+        &self,
+        batch_id: Option<&str>,
+        slot_ids: Option<&[String]>,
+        statuses: &[JobStatus],
+        limit: Option<usize>,
+    ) -> Result<(QueueCounts, usize, Vec<JobRecord>)> {
+        let (scope, binds) = job_scope(batch_id, slot_ids)?;
+        let (counts, matched) = self.count_jobs(&scope, &binds, statuses)?;
+        let jobs = self.query_jobs(&scope, binds, statuses, limit)?;
+        Ok((counts, matched, jobs))
+    }
+
+    fn query_jobs(
+        &self,
+        scope: &str,
+        mut binds: Vec<String>,
+        statuses: &[JobStatus],
+        limit: Option<usize>,
+    ) -> Result<Vec<JobRecord>> {
+        let mut scope = scope.to_owned();
+        if !statuses.is_empty() {
+            let placeholders = vec!["?"; statuses.len()].join(", ");
+            scope.push_str(&format!(" AND status IN ({placeholders})"));
+            binds.extend(statuses.iter().map(|s| s.as_str().to_owned()));
         }
-        Ok(out)
+        let sql = if let Some(limit) = limit {
+            // Keep the sort small even when a whole batch has one timestamp.
+            // Read the large input/diagnostic JSON only for the newest N rows,
+            // and preserve chronological order in the returned page.
+            binds.push(limit.min(i64::MAX as usize).to_string());
+            format!(
+                "SELECT jobs.* FROM (
+                        SELECT rowid AS job_row {scope}
+                        ORDER BY created_at DESC, sample_index DESC, id DESC LIMIT ?
+                     ) page JOIN jobs ON jobs.rowid = page.job_row
+                     ORDER BY jobs.created_at, jobs.sample_index, jobs.id"
+            )
+        } else {
+            format!("SELECT jobs.* {scope} ORDER BY created_at, sample_index, id")
+        };
+        let mut stmt = self.conn.prepare(&sql)?;
+        let jobs = stmt
+            .query_map(rusqlite::params_from_iter(binds), row_to_job)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(jobs)
     }
 
     pub fn queue_counts(&self, batch_id: Option<&str>) -> Result<QueueCounts> {
+        let (scope, binds) = job_scope(batch_id, None)?;
+        Ok(self.count_jobs(&scope, &binds, &[])?.0)
+    }
+
+    fn count_jobs(
+        &self,
+        scope: &str,
+        binds: &[String],
+        statuses: &[JobStatus],
+    ) -> Result<(QueueCounts, usize)> {
+        let sql = format!("SELECT status, COUNT(*) {scope} GROUP BY status");
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(binds))?;
         let mut counts = QueueCounts::default();
-        let mut apply_row = |status_raw: String, count: i64| -> Result<()> {
-            let n = count.max(0) as usize;
-            match JobStatus::parse(&status_raw)? {
+        let mut matched = 0;
+        while let Some(row) = rows.next()? {
+            let status = JobStatus::parse(&row.get::<_, String>(0)?)?;
+            let n = row.get::<_, i64>(1)? as usize;
+            if statuses.is_empty() || statuses.contains(&status) {
+                matched += n;
+            }
+            match status {
                 JobStatus::Queued => counts.queued = n,
                 JobStatus::WaitingAnchor => counts.waiting_anchor = n,
                 JobStatus::Submitting => counts.submitting = n,
@@ -814,33 +938,8 @@ impl AtelierStore {
                 JobStatus::Cancelled => counts.cancelled = n,
                 JobStatus::Uncertain => counts.uncertain = n,
             }
-            Ok(())
-        };
-
-        if let Some(bid) = batch_id {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT status, COUNT(*) FROM jobs WHERE batch_id = ?1 GROUP BY status")?;
-            let rows = stmt.query_map(params![bid], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })?;
-            for row in rows {
-                let (status_raw, count) = row?;
-                apply_row(status_raw, count)?;
-            }
-        } else {
-            let mut stmt = self
-                .conn
-                .prepare("SELECT status, COUNT(*) FROM jobs GROUP BY status")?;
-            let rows = stmt.query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-            })?;
-            for row in rows {
-                let (status_raw, count) = row?;
-                apply_row(status_raw, count)?;
-            }
         }
-        Ok(counts)
+        Ok((counts, matched))
     }
 
     pub fn list_active_and_uncertain_jobs(&self) -> Result<Vec<JobRecord>> {
@@ -939,5 +1038,44 @@ impl AtelierStore {
             .query_row(sql, params![job_id], row_to_job)
             .optional()?;
         Ok(job)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    #[test]
+    fn wait_checks_only_the_requested_batch_and_ignores_parked_jobs() {
+        let dir = tempdir().unwrap();
+        let store = AtelierStore::open(dir.path()).unwrap();
+        store.conn.execute_batch(
+            "INSERT INTO jobs (id, batch_id, slot_id, profile_path, backend, sample_index,
+                    seed, status, depends_on_json, estimated_anlas, created_at, updated_at, diagnostic_json)
+             VALUES ('a','first','A','profile','novelai',1,1,'queued','[]',0,0,0,X'FF'),
+                    ('b','other','B','profile','novelai',1,2,'queued','[]',0,0,0,X'FF');"
+        ).unwrap();
+        for status in [
+            JobStatus::Queued,
+            JobStatus::WaitingAnchor,
+            JobStatus::Submitting,
+            JobStatus::Running,
+            JobStatus::Cancelling,
+            JobStatus::Completed,
+            JobStatus::Failed,
+            JobStatus::Cancelled,
+            JobStatus::Uncertain,
+        ] {
+            store
+                .conn
+                .execute("UPDATE jobs SET status=?1 WHERE id='a'", [status.as_str()])
+                .unwrap();
+            assert_eq!(
+                store.batch_has_pending_work("first").unwrap(),
+                !status.is_terminal_or_parked(),
+                "{status:?}"
+            );
+        }
     }
 }
