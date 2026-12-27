@@ -206,14 +206,23 @@ fn compile_primary(
     manifest: &StudioManifest,
     slot: &mut ResolvedSlot,
     entry: &mut WorkspaceCacheEntry,
-) -> Result<()> {
+    profiles: &mut BTreeMap<String, RenderProfile>,
+) -> Result<Option<NativeSpec>> {
     if slot.profile.is_some() || manifest.default_profile.is_some() {
         let path = resolve_slot_profile_path(manifest, slot, None)?;
-        let profile = entry.get_or_load_profile(ws, &path)?;
-        compile_slot(ws, entry, &profile, slot)?;
+        // Revalidate each profile's dependencies once per graph walk. The next
+        // snapshot will consult the workspace cache again, including imports.
+        let profile = match profiles.entry(path.clone()) {
+            std::collections::btree_map::Entry::Occupied(p) => p.into_mut(),
+            std::collections::btree_map::Entry::Vacant(p) => {
+                p.insert(entry.get_or_load_profile(ws, &path)?)
+            }
+        };
+        let spec = compile_slot(ws, entry, profile, slot)?;
         slot.profile = Some(path);
+        return Ok(Some(spec));
     }
-    Ok(())
+    Ok(None)
 }
 
 // A filtered plan must still catch cycles through unrequested ancestors.
@@ -231,10 +240,11 @@ pub(crate) fn finish_selected_graph(
             .map(|(idx, slot)| (slot.id.clone(), idx))
             .collect();
         let mut seen: BTreeSet<_> = compiled.iter().copied().collect();
+        let mut profiles = BTreeMap::new();
         let mut pending: Vec<_> = compiled.iter().map(|&idx| (idx, false)).collect();
         while let Some((idx, needs_profile)) = pending.pop() {
             if needs_profile {
-                compile_primary(ws, manifest, &mut slots[idx], entry)?;
+                compile_primary(ws, manifest, &mut slots[idx], entry, &mut profiles)?;
             }
             for target in &slots[idx].depends_on {
                 if let Some(&parent) = by_id.get(target) {
@@ -254,9 +264,22 @@ pub fn resolve_profile_graph(
     plan: &mut SlotPlanSummary,
     entry: &mut WorkspaceCacheEntry,
 ) -> Result<()> {
+    resolve_profile_graph_with(ws, manifest, plan, entry, |_, _| {})
+}
+
+pub(crate) fn resolve_profile_graph_with(
+    ws: &Path,
+    manifest: &StudioManifest,
+    plan: &mut SlotPlanSummary,
+    entry: &mut WorkspaceCacheEntry,
+    mut visit: impl FnMut(&ResolvedSlot, &NativeSpec),
+) -> Result<()> {
     let mut slots = plan.slots.clone();
+    let mut profiles = BTreeMap::new();
     for slot in &mut slots {
-        compile_primary(ws, manifest, slot, entry)?;
+        if let Some(spec) = compile_primary(ws, manifest, slot, entry, &mut profiles)? {
+            visit(slot, &spec);
+        }
     }
     refresh_slot_graph(&mut slots)?;
     plan.anchor_slots = slots.iter().filter(|slot| slot.is_anchor).count();

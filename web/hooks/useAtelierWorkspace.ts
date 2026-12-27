@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import { isSameWorkspaceDir, patchSnapshotThumbs } from '../boardLogic';
+import { isSameWorkspaceDir, patchSnapshotThumbs, reconcileSnapshot } from '../boardLogic';
 import type { StudioClient } from '../client';
-import type { StudioSnapshot } from '../types';
+import type { StudioSnapshot, ThumbsReadyItem } from '../types';
 
 const RECENT_STORAGE_KEY = 'uibeni.recent_workspaces.v1';
 
@@ -37,6 +37,9 @@ type Read = {
   visible: boolean;
   again: boolean;
   invalidated: boolean;
+  refreshOriginal: boolean;
+  changedDirs: Set<string>;
+  thumbnails: { workspaceDir: string; thumbs: ThumbsReadyItem[] }[];
   result?: Promise<boolean | undefined>;
 };
 
@@ -45,7 +48,7 @@ export function useAtelierWorkspace(client: StudioClient, onWorkspaceSwitched: (
   const [snapshot, setSnapshot] = useState<StudioSnapshot | null>(null);
   const [recentWorkspaces, setRecentWorkspaces] = useState<string[]>(() => loadRecentWorkspaces());
 
-  const [loading, setLoading] = useState(false);
+  const [openingDir, setOpeningDir] = useState<string | null>(null);
   const [statusMessage, setStatusMessage] = useState(
     '에셋 공방 폴더를 열면 실시간 검수 보드가 연결됩니다.',
   );
@@ -63,7 +66,7 @@ export function useAtelierWorkspace(client: StudioClient, onWorkspaceSwitched: (
     [view],
   );
   const refreshWorkspace = useCallback(
-    async (targetDir: string, silent = false, initialize?: () => Promise<unknown>) => {
+    async function refresh(targetDir: string, silent = false, initialize?: () => Promise<unknown>) {
       const dir = targetDir.trim();
       if (!dir) {
         setErrorMessage('에셋 공방 폴더 경로를 입력해 주세요.');
@@ -72,9 +75,12 @@ export function useAtelierWorkspace(client: StudioClient, onWorkspaceSwitched: (
       const pending = pendingRead.current;
       if (silent) {
         if (!active.current || !isSameWorkspaceDir(active.current.dir, dir)) return;
-        if (pending && !isSameWorkspaceDir(pending.dir, dir)) return;
+        if (pending && !isSameWorkspaceDir(pending.dir, dir)) {
+          pending.refreshOriginal = true;
+          return;
+        }
       } else {
-        setLoading(true);
+        setOpeningDir(dir);
         setErrorMessage(null);
       }
       if (pending && isSameWorkspaceDir(pending.dir, dir)) {
@@ -83,8 +89,18 @@ export function useAtelierWorkspace(client: StudioClient, onWorkspaceSwitched: (
         pending.invalidated ||= !silent;
         return pending.result;
       }
-
-      const read: Read = { dir, visible: !silent, again: false, invalidated: false };
+      const read: Read = {
+        dir,
+        visible: !silent,
+        again: false,
+        invalidated: false,
+        refreshOriginal: Boolean(
+          pending?.refreshOriginal ||
+            (pending && active.current && isSameWorkspaceDir(pending.dir, active.current.dir)),
+        ),
+        changedDirs: new Set(),
+        thumbnails: [],
+      };
       pendingRead.current = read;
       read.result = (async () => {
         try {
@@ -95,18 +111,37 @@ export function useAtelierWorkspace(client: StudioClient, onWorkspaceSwitched: (
           do {
             read.again = false;
             read.invalidated = false;
+            read.changedDirs.clear();
             const owner = active.current;
             let next: StudioSnapshot;
             try {
               next = await client.loadSnapshot(dir);
             } catch (err) {
+              read.again ||= Array.from(read.changedDirs).some((path) =>
+                isSameWorkspaceDir(path, dir),
+              );
               if (pendingRead.current === read && read.again) continue;
               throw err;
             }
             if (pendingRead.current !== read) return;
             if (read.invalidated) continue;
 
-            const switched = owner !== null && !isSameWorkspaceDir(owner.dir, next.workspace_dir);
+            // Watchers and thumbnail workers may finish before the IPC response.
+            // Use the returned canonical path, including on first open and switches.
+            const matches = (path: string) => isSameWorkspaceDir(next.workspace_dir, path);
+            read.again ||= Array.from(read.changedDirs).some(matches);
+            // A different input path can resolve to the same workshop. In that
+            // case a deferred change belongs to this read, even on success.
+            const switched = owner !== null && !matches(owner.dir);
+            if (read.refreshOriginal && !switched) read.again = true;
+            read.refreshOriginal = false;
+            const ready = read.thumbnails.filter((event) => matches(event.workspaceDir));
+            const incoming = ready.length
+              ? patchSnapshotThumbs(
+                  next,
+                  ready.flatMap((event) => event.thumbs),
+                )
+              : next;
             if (!owner || switched) {
               active.current = { dir: next.workspace_dir };
               setView(active.current);
@@ -115,14 +150,14 @@ export function useAtelierWorkspace(client: StudioClient, onWorkspaceSwitched: (
               setErrorMessage(null);
               onWorkspaceSwitchedRef.current();
             }
-            setSnapshot(next);
+            setSnapshot((prev) => reconcileSnapshot(prev, incoming));
             if (read.visible) {
               setWorkspaceDir(next.workspace_dir);
               if (client.isDesktop) setRecentWorkspaces(saveRecentWorkspace(next.workspace_dir));
               setStatusMessage(
                 `${next.workspace_name} · 총 ${next.total_slots}개 슬롯 (잠금 ${next.locked_slots}, 가승인 ${next.staged_slots})`,
               );
-              setLoading(false);
+              setOpeningDir(null);
               read.visible = false;
             }
           } while (read.again);
@@ -134,7 +169,12 @@ export function useAtelierWorkspace(client: StudioClient, onWorkspaceSwitched: (
         } finally {
           if (pendingRead.current === read) {
             pendingRead.current = null;
-            if (read.visible) setLoading(false);
+            if (read.visible) setOpeningDir(null);
+            // If opening another folder failed, updates to the original board
+            // may have accumulated while it was waiting for the new snapshot.
+            if (read.refreshOriginal && active.current) {
+              void refresh(active.current.dir, true);
+            }
           }
         }
       })();
@@ -146,29 +186,40 @@ export function useAtelierWorkspace(client: StudioClient, onWorkspaceSwitched: (
   useEffect(() => {
     let unlisten: (() => void) | null = null;
     let disposed = false;
-    const accepts = (dir: string) =>
-      !disposed && active.current && isSameWorkspaceDir(active.current.dir, dir);
-    void client.getInitialWorkspace().then((initial) => {
+    const accepts = (dir: string) => active.current && isSameWorkspaceDir(active.current.dir, dir);
+    async function connect() {
+      const unsubscribe = await client.subscribeEvents({
+        onChanged: ({ workspaceDir }) => {
+          if (disposed) return;
+          if (accepts(workspaceDir)) void refreshWorkspace(workspaceDir, true);
+          else pendingRead.current?.changedDirs.add(workspaceDir);
+        },
+        onThumbsReady: (event) => {
+          if (disposed) return;
+          pendingRead.current?.thumbnails.push(event);
+          if (accepts(event.workspaceDir)) {
+            setSnapshot((prev) =>
+              prev && isSameWorkspaceDir(prev.workspace_dir, event.workspaceDir)
+                ? patchSnapshotThumbs(prev, event.thumbs)
+                : prev,
+            );
+          }
+        },
+      });
+      if (disposed) {
+        unsubscribe?.();
+        return;
+      }
+      unlisten = unsubscribe;
+      const initial = await client.getInitialWorkspace();
       if (initial && !disposed && !active.current && !pendingRead.current) {
         setWorkspaceDir(initial);
         void refreshWorkspace(initial);
       }
+    }
+    void connect().catch((err) => {
+      if (!disposed) setErrorMessage(String(err));
     });
-    void client
-      .subscribeEvents({
-        onChanged: ({ workspaceDir }) => {
-          if (accepts(workspaceDir)) void refreshWorkspace(workspaceDir, true);
-        },
-        onThumbsReady: ({ workspaceDir, thumbs }) => {
-          if (accepts(workspaceDir)) {
-            setSnapshot((prev) => (prev ? patchSnapshotThumbs(prev, thumbs) : prev));
-          }
-        },
-      })
-      .then((fn) => {
-        if (disposed) fn?.();
-        else unlisten = fn;
-      });
 
     return () => {
       disposed = true;
@@ -193,7 +244,8 @@ export function useAtelierWorkspace(client: StudioClient, onWorkspaceSwitched: (
     snapshot,
     setSnapshot,
     recentWorkspaces,
-    loading,
+    loading: openingDir !== null,
+    switching: Boolean(openingDir && view && !isSameWorkspaceDir(openingDir, view.dir)),
     statusMessage,
     setStatusMessage,
     errorMessage,

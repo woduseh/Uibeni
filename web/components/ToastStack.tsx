@@ -1,4 +1,4 @@
-import { RotateCcw, X } from 'lucide-react';
+import { AlertTriangle, RotateCcw, X } from 'lucide-react';
 import type { ToastItem } from '../types';
 
 interface ToastStackProps {
@@ -43,5 +43,19 @@ export function ToastStack({ toasts, lifted = false, onDismiss }: ToastStackProp
         </div>
       ))}
     </output>
+  );
+}
+
+export function ErrorBanner({ message, onDismiss }: { message: string; onDismiss: () => void }) {
+  return (
+    <div className="error-banner" role="alert">
+      <div className="error-banner-body">
+        <AlertTriangle size={16} />
+        <span>{message}</span>
+      </div>
+      <button type="button" className="icon-btn" aria-label="오류 닫기" onClick={onDismiss}>
+        <X size={16} />
+      </button>
+    </div>
   );
 }

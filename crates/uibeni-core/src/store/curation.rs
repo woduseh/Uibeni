@@ -212,6 +212,16 @@ impl AtelierStore {
                 resolve_badge_from_active(active, trimmed)?
             };
 
+            if input.require_staged
+                && !matches!(
+                    initial_selections.get(slot_id).map(|s| &s.state),
+                    Some(SelectionState::Staged { candidate_id }) if candidate_id == &cid
+                )
+            {
+                return Err(UibeniError::Manifest(format!(
+                    "slot '{slot_id}' is no longer staged with candidate '{cid}'"
+                )));
+            }
             if rejected_for_slot.is_some_and(|set| set.contains(&cid)) {
                 return Err(UibeniError::Manifest(format!(
                     "candidate '{cid}' on slot '{slot_id}' cannot be both locked and rejected"
@@ -548,14 +558,27 @@ impl AtelierStore {
         &self,
         ids: &[String],
     ) -> Result<BTreeMap<String, CandidateRecord>> {
+        self.candidates_by_ids(ids, true)
+    }
+
+    pub(crate) fn candidates_by_ids(
+        &self,
+        ids: &[String],
+        include_rejected: bool,
+    ) -> Result<BTreeMap<String, CandidateRecord>> {
         if ids.is_empty() {
             return Ok(BTreeMap::new());
         }
         let mut map = BTreeMap::new();
+        let filter = if include_rejected {
+            ""
+        } else {
+            " AND rejected = 0"
+        };
         for chunk in ids.chunks(500) {
             let placeholders = vec!["?"; chunk.len()].join(", ");
             let sql = format!(
-                "SELECT {CANDIDATE_SELECT_COLS} FROM candidates WHERE id IN ({placeholders})"
+                "SELECT {CANDIDATE_SELECT_COLS} FROM candidates WHERE id IN ({placeholders}){filter}"
             );
             let mut stmt = self.conn.prepare(&sql)?;
             let rows =
@@ -701,6 +724,15 @@ impl AtelierStore {
         slot_id: &str,
         candidate_id: &str,
     ) -> Result<(SelectionRecord, usize)> {
+        self.stage_pick_guarded(slot_id, candidate_id, false)
+    }
+
+    pub(crate) fn stage_pick_guarded(
+        &mut self,
+        slot_id: &str,
+        candidate_id: &str,
+        require_unlocked: bool,
+    ) -> Result<(SelectionRecord, usize)> {
         let now = now_epoch_ms();
         let tx = self.write_tx()?;
         let cand = get_candidate_in_tx(&tx, candidate_id)?.ok_or_else(|| {
@@ -718,16 +750,20 @@ impl AtelierStore {
             )));
         }
 
-        tx.execute(
+        let staged = tx.execute(
             "INSERT INTO selections (slot_id, state, candidate_id, crop_json, updated_by, updated_at)
              VALUES (?1, 'staged', ?2, NULL, 'agent', ?3)
              ON CONFLICT(slot_id) DO UPDATE SET
                state = 'staged',
                candidate_id = excluded.candidate_id,
                updated_by = 'agent',
-               updated_at = excluded.updated_at",
-            params![slot_id, candidate_id, now],
+               updated_at = excluded.updated_at
+             WHERE NOT ?4 OR selections.state <> 'locked'",
+            params![slot_id, candidate_id, now, require_unlocked],
         )?;
+        if staged == 0 {
+            return Err(UibeniError::SlotLocked(slot_id.to_owned()));
+        }
         let (promoted, _) = reconcile_waiting_and_queued_in_tx(&tx, now)?;
         bump_studio_rev_in_tx(&tx)?;
         let updated = get_selection_in_tx(&tx, slot_id)?;

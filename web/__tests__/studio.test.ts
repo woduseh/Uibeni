@@ -223,6 +223,15 @@ describe('boardLogic & slotStatusText', () => {
     );
   });
 
+  it('moves one rendered grid row vertically, including a partial final row', () => {
+    const slots = Array.from({ length: 11 }, (_, i) => makeSlot(String(i)));
+    expect(navigateBoardKey('down', '0', slots, null, 4)).toBe('4');
+    expect(navigateBoardKey('up', '6', slots, null, 4)).toBe('2');
+    expect(navigateBoardKey('down', '7', slots, null, 4)).toBe('10');
+    expect(navigateBoardKey('down', '8', slots, null, 4)).toBe('0');
+    expect(navigateBoardKey('left', '4', slots, null, 4)).toBe('3');
+  });
+
   it('computes parameter diffs between candidates and patches thumbnails immutably', () => {
     const snap = makeTestSnapshot();
     const smileSlot = snap.slots.find((s) => s.id === 'Char_Home_Smile');

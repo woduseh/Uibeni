@@ -12,4 +12,12 @@ A Windows-native Rust + Tauri v2 visual asset atelier and lightweight 5-tool std
 
 Back up the atelier including `.uibeni/queue.db` (and any active `-wal`), `.uibeni/candidates/`, and `uibeni.lock.yaml`. Run `uibeni doctor <directory>` (or `uibeni_plan(action="doctor")`) to verify originals and published hashes. External edits in target directories are protected by default even under `--force`, and can be explicitly replaced with `overwrite_external=true` (`--overwrite-external`). For large boards, `uibeni_review(action="summary")` supports `compact`, `limit`/`offset`, `changed_only`, and `affected_by`, and `uibeni_batch(action="status")` supports `status` and `limit`.
 
+## Reviewing candidates
+
+Hover over a preview dot, then open the card or press Enter on the focused card. The lightbox opens the candidate on display. Left and Right move between slots. Up and Down preview candidates without changing a pick or crop. The comparison menu includes alternatives in the same slot and related originals and edits.
+
+Click a filmstrip image or use 1–9 to stage a candidate. Enter locks the displayed candidate. On a locked slot, browsing leaves the lock intact until you explicitly replace it with Enter. Ctrl-click or Shift-click to select a range for a single batch lock of the staged picks in that selection.
+
+For a CLI or MCP handoff, pass `require_staged: true` with the `locks` map of slot IDs to candidate IDs in `uibeni_review(action="lock")`. If any staged pick has changed, the entire batch fails. Use `require_unlocked: true` on `stage_pick` to protect existing locks. Both options are opt-in.
+
 See [README.ko.md](README.ko.md) for CLI usage, Uimori/RisuAI handoff notes, MCP setup, and Windows build steps.

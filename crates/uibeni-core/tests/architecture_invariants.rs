@@ -315,8 +315,8 @@ fn store_deferred_transactions_confined_to_read_snapshot() {
             if trimmed.contains("BEGIN DEFERRED") {
                 deferred_occurrences += 1;
                 assert!(
-                    file.ends_with("mod.rs") && current_fn == "read_snapshot_bundle",
-                    "{}:{} uses BEGIN DEFERRED inside `{current_fn}`; only `read_snapshot_bundle` in store/mod.rs may open a deferred read snapshot",
+                    file.ends_with("mod.rs") && current_fn == "begin_read_snapshot",
+                    "{}:{} uses BEGIN DEFERRED inside `{current_fn}`; only `begin_read_snapshot` in store/mod.rs may open a deferred read snapshot",
                     file.display(),
                     idx + 1
                 );
@@ -325,7 +325,7 @@ fn store_deferred_transactions_confined_to_read_snapshot() {
     }
     assert_eq!(
         deferred_occurrences, 1,
-        "expected exactly one BEGIN DEFERRED in store/mod.rs::read_snapshot_bundle"
+        "expected exactly one BEGIN DEFERRED in store/mod.rs::begin_read_snapshot"
     );
 }
 

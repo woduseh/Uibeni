@@ -9,6 +9,7 @@ use crate::{
     store::{AtelierStore, CandidateRecord, ExportLedgerEntry, SelectionRecord},
 };
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
@@ -24,57 +25,72 @@ pub enum PublishState {
     Unknown,
 }
 
-#[derive(Default)]
-pub(crate) struct Ledger {
+struct Ledger {
     dir: PathBuf,
     rows: BTreeMap<String, ExportLedgerEntry>,
 }
 
-pub(crate) fn load_ledgers(
-    ws: &Path,
-    manifest: &StudioManifest,
-    store: Option<&AtelierStore>,
-) -> Result<BTreeMap<String, Ledger>> {
-    let mut out = BTreeMap::new();
-    for (_, target) in manifest.all_targets() {
-        let dir = resolve_target_dir(ws, &target.dir);
-        let key = normalize_target_ledger_key(&dir);
-        if out.contains_key(&key) {
-            continue;
+#[derive(Default)]
+pub(crate) struct Ledgers {
+    // Distinct manifest entries can refer to the same canonical export directory.
+    key_by_dir: BTreeMap<String, String>,
+    by_key: BTreeMap<String, Ledger>,
+}
+
+impl Ledgers {
+    pub fn new(ws: &Path, manifest: &StudioManifest) -> Self {
+        let mut out = Self::default();
+        for (_, target) in manifest.all_targets() {
+            let dir = resolve_target_dir(ws, &target.dir);
+            let key = normalize_target_ledger_key(&dir);
+            out.key_by_dir.insert(target.dir.clone(), key.clone());
+            out.by_key.entry(key).or_insert_with(|| Ledger {
+                dir,
+                rows: BTreeMap::new(),
+            });
         }
-        let rows = if let Some(store) = store {
-            crate::export::index_ledger(&store.load_export_ledger(&key)?)
-        } else {
-            BTreeMap::new()
-        };
-        out.insert(key, Ledger { dir, rows });
+        out
     }
-    Ok(out)
+
+    pub fn load(&mut self, store: &AtelierStore) -> Result<()> {
+        for (key, ledger) in &mut self.by_key {
+            ledger.rows = crate::export::index_ledger(&store.load_export_ledger(key)?);
+        }
+        Ok(())
+    }
 }
 
 pub(crate) struct ChangeIndex<'a> {
-    ws: &'a Path,
     manifest: &'a StudioManifest,
-    ledgers: &'a BTreeMap<String, Ledger>,
+    ledgers: &'a Ledgers,
     previously_exported: BTreeSet<&'a str>,
     candidates: BTreeMap<&'a str, &'a CandidateRecord>,
     selections: &'a BTreeMap<String, SelectionRecord>,
 }
 
+pub(super) fn anchor_inputs(candidate: &CandidateRecord) -> &[Value] {
+    candidate
+        .recipe
+        .as_ref()
+        .and_then(|recipe| recipe.get("anchor_inputs"))
+        .and_then(Value::as_array)
+        .map(Vec::as_slice)
+        .unwrap_or_default()
+}
+
 impl<'a> ChangeIndex<'a> {
     pub fn new(
-        ws: &'a Path,
         manifest: &'a StudioManifest,
-        ledgers: &'a BTreeMap<String, Ledger>,
+        ledgers: &'a Ledgers,
         selections: &'a BTreeMap<String, SelectionRecord>,
         candidates: &'a BTreeMap<String, Vec<CandidateRecord>>,
     ) -> Self {
         Self {
-            ws,
             manifest,
             ledgers,
             selections,
             previously_exported: ledgers
+                .by_key
                 .values()
                 .flat_map(|l| l.rows.values().map(|row| row.slot_id.as_str()))
                 .collect(),
@@ -93,9 +109,12 @@ impl<'a> ChangeIndex<'a> {
         let Some((_, target)) = self.manifest.resolve_target(slot.target.as_deref()) else {
             return Ok(Some(PublishState::Unknown));
         };
-        let dir = resolve_target_dir(self.ws, &target.dir);
-        let key = normalize_target_ledger_key(&dir);
-        let Some(ledger) = self.ledgers.get(&key) else {
+        let Some(ledger) = self
+            .ledgers
+            .key_by_dir
+            .get(&target.dir)
+            .and_then(|key| self.ledgers.by_key.get(key))
+        else {
             return Ok(Some(PublishState::Unknown));
         };
         let Some(row) = ledger.rows.get(&output_ledger_key(&slot.output_rel_path)) else {
@@ -140,25 +159,18 @@ impl<'a> ChangeIndex<'a> {
             if !seen.insert(&cand.id) {
                 break;
             }
-            if let Some(inputs) = cand
-                .recipe
-                .as_ref()
-                .and_then(|r| r.get("anchor_inputs"))
-                .and_then(|v| v.as_array())
-            {
-                for input in inputs {
-                    let id = input.get("slot_id")?.as_str()?;
-                    let sha = input.get("sha256")?.as_str()?;
-                    let winner = self
-                        .selections
-                        .get(id)
-                        .and_then(|s| s.state.candidate_id())
-                        .and_then(|cid| self.candidates.get(cid));
-                    if !winner.is_some_and(|w| w.sha256 == sha) {
-                        return Some(true);
-                    }
-                    compared = true;
+            for input in anchor_inputs(cand) {
+                let id = input.get("slot_id")?.as_str()?;
+                let sha = input.get("sha256")?.as_str()?;
+                let winner = self
+                    .selections
+                    .get(id)
+                    .and_then(|s| s.state.candidate_id())
+                    .and_then(|cid| self.candidates.get(cid));
+                if !winner.is_some_and(|w| w.sha256 == sha) {
+                    return Some(true);
                 }
+                compared = true;
             }
             current = cand.parent_candidate_id.as_deref();
         }

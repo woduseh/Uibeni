@@ -4,13 +4,11 @@ import {
   Columns2,
   Crop,
   Grid2x2,
-  History,
   Info,
   Layers,
   Lock,
   LockOpen,
   RefreshCw,
-  RotateCcw,
   SlidersHorizontal,
   Square,
   Trash2,
@@ -18,9 +16,11 @@ import {
   ZoomIn,
   ZoomOut,
 } from 'lucide-react';
-import { useEffect, useMemo, useRef, useState } from 'react';
-import { candidateHistory, indexCandidateLinks } from '../boardLogic';
-import { resolveImageSrc, resolveThumbSrc } from '../client';
+import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import { displayedCandidate } from '../boardLogic';
+import { resolveImageSrc } from '../client';
+import { useCandidateComparison } from '../hooks/useCandidateComparison';
+import { useCanvasZoom } from '../hooks/useCanvasZoom';
 import { useReviewShortcuts } from '../hooks/useReviewShortcuts';
 import type {
   CropRect,
@@ -30,13 +30,15 @@ import type {
   StudioSlotView,
   ToastItem,
 } from '../types';
+import { CandidateStrip } from './CandidateStrip';
+import { ComparisonCanvas } from './ComparisonCanvas';
 import { CropEditor } from './CropEditor';
 import { LightboxInspector } from './LightboxInspector';
 import { PUBLISH_LABELS } from './ReviewScopeFilter';
 import { ToastStack } from './ToastStack';
 
 export type LightboxMode = 'compare' | 'grid' | 'wipe' | 'onion' | 'crop';
-type CanvasBackdrop = 'dark' | 'neutral' | 'checker';
+export type CanvasBackdrop = 'dark' | 'neutral' | 'checker';
 
 interface LightboxModalProps {
   slot: StudioSlotView;
@@ -66,14 +68,6 @@ interface LightboxModalProps {
   onClose: () => void;
   toasts?: ToastItem[];
   onDismissToast?: (id: string) => void;
-}
-
-function clampPan(x: number, y: number, zoom: number): { x: number; y: number } {
-  const bound = Math.max(120, (zoom - 1) * 260);
-  return {
-    x: Math.max(-bound, Math.min(bound, x)),
-    y: Math.max(-bound, Math.min(bound, y)),
-  };
 }
 
 export function LightboxModal({
@@ -107,98 +101,23 @@ export function LightboxModal({
 }: LightboxModalProps) {
   const [mode, setMode] = useState<LightboxMode>('compare');
   const [backdrop, setBackdrop] = useState<CanvasBackdrop>('dark');
-  const [zoom, setZoom] = useState<number>(1);
-  const [pan, setPan] = useState<{ x: number; y: number }>({ x: 0, y: 0 });
   const [flickerRef, setFlickerRef] = useState(false);
-  const [wipePercent, setWipePercent] = useState(50);
-  const [onionOpacity, setOnionOpacity] = useState(55);
-
   const [inspectorOpen, setInspectorOpen] = useState(false);
-  const [rejectedOpen, setRejectedOpen] = useState(false);
-  const [rejectedItems, setRejectedItems] = useState<StudioCandidateView[]>([]);
-  const [loadingRejected, setLoadingRejected] = useState(false);
-  const [rejectedError, setRejectedError] = useState<string | null>(null);
-  const [reference, setReference] = useState<{ owner: string; id: string } | null>(null);
-
-  const prevSlotIdRef = useRef<string>(slot.id);
-
   const dialogRef = useRef<HTMLDialogElement | null>(null);
-  const lightboxBodyRef = useRef<HTMLDivElement | null>(null);
-  const zoomStateRef = useRef({ zoom: 1, pan: { x: 0, y: 0 } });
-  zoomStateRef.current = { zoom, pan };
 
-  const panDragRef = useRef<{
-    startX: number;
-    startY: number;
-    origX: number;
-    origY: number;
-  } | null>(null);
-  const wipeBoxRef = useRef<HTMLDivElement | null>(null);
-  const wipeDraggingRef = useRef(false);
-
-  const activeCandidate =
-    slot.candidates.find((c) => c.id === activeCandidateId) ?? slot.candidates[0] ?? null;
-  const sourceSlots = useMemo(() => allSlots ?? [slot], [allSlots, slot]);
-  const links = useMemo(() => indexCandidateLinks(sourceSlots), [sourceSlots]);
-  const history = useMemo(
-    () => (activeCandidate ? candidateHistory(links, activeCandidate) : null),
-    [links, activeCandidate],
-  );
-  const comparisons = useMemo(() => {
-    if (!history) return [];
-    const { ancestors, children } = history;
-    const parents = ancestors.map((link, index) => {
-      const original = !link.candidate.parent_candidate_id && link.candidate.generation_hop === 0;
-      const label = original ? '원본' : index === 0 ? '직전 단계' : `${index + 1}단계 전`;
-      return { ...link, label };
-    });
-    return [...parents, ...children.map((link) => ({ ...link, label: '파생본' }))];
-  }, [history]);
-  const defaultRef = slot.ref_image_path ? null : (comparisons[0] ?? null);
-  const compared =
-    reference && reference.owner === activeCandidate?.id
-      ? (comparisons.find((link) => link.candidate.id === reference.id) ?? defaultRef)
-      : defaultRef;
-  const refSrc = resolveImageSrc(compared?.candidate.abs_path ?? slot.ref_image_path);
-  const refTitle = compared?.label ?? 'REF 기준';
-  const refLabel = compared ? `${compared.slotId} ${compared.candidate.badge}` : slot.ref_label;
+  const activeCandidate = displayedCandidate(slot, activeCandidateId);
   const activeSrc = resolveImageSrc(activeCandidate?.abs_path);
+  const comparison = useCandidateComparison(slot, allSlots, activeCandidate);
+  const { choices: comparisons, compared, refSrc, incomplete } = comparison;
+  const viewport = useCanvasZoom(slot.id);
+  const { zoom, cycleZoom, bodyRef: lightboxBodyRef } = viewport;
+  const zoomableMode = mode === 'compare' || mode === 'wipe' || mode === 'onion';
 
-  useEffect(() => {
-    const body = lightboxBodyRef.current;
-    if (!body) return;
-    if (mode !== 'compare' && mode !== 'wipe' && mode !== 'onion') return;
-
-    function onNativeWheel(event: WheelEvent) {
-      const target = event.target as HTMLElement | null;
-      const frame = target?.closest('.pane-frame, .wipe-stage, .onion-stage') as HTMLElement | null;
-      if (!frame) return;
-      event.preventDefault();
-      const bounds = frame.getBoundingClientRect();
-      const cx = event.clientX - bounds.left - bounds.width / 2;
-      const cy = event.clientY - bounds.top - bounds.height / 2;
-      const factor = event.deltaY < 0 ? 1.22 : 1 / 1.22;
-      const { zoom: curZoom, pan: curPan } = zoomStateRef.current;
-      const nextZoom = Math.max(1, Math.min(4, Math.round(curZoom * factor * 100) / 100));
-      if (nextZoom <= 1.04) {
-        setZoom(1);
-        setPan({ x: 0, y: 0 });
-        return;
-      }
-      const deltaInv = 1 / nextZoom - 1 / curZoom;
-      setZoom(nextZoom);
-      setPan(clampPan(curPan.x + cx * deltaInv, curPan.y + cy * deltaInv, nextZoom));
-    }
-
-    body.addEventListener('wheel', onNativeWheel, { passive: false });
-    return () => body.removeEventListener('wheel', onNativeWheel);
-  }, [mode]);
-
-  useEffect(() => {
+  useLayoutEffect(() => {
     const dialog = dialogRef.current;
     if (dialog && !dialog.open) {
       dialog.showModal();
-      dialog.focus();
+      dialog.focus({ preventScroll: true });
     }
     return () => {
       if (dialog?.open) {
@@ -206,17 +125,6 @@ export function LightboxModal({
       }
     };
   }, []);
-
-  useEffect(() => {
-    if (prevSlotIdRef.current === slot.id) return;
-    prevSlotIdRef.current = slot.id;
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
-    setFlickerRef(false);
-    setRejectedOpen(false);
-    setRejectedItems([]);
-    setReference(null);
-  }, [slot.id]);
 
   useEffect(() => {
     if (!activeSrc || ((mode === 'wipe' || mode === 'onion') && !refSrc)) setMode('compare');
@@ -228,42 +136,24 @@ export function LightboxModal({
 
   const isLocked = slot.selection.state === 'locked';
   const lockedId = slot.selection.state === 'locked' ? slot.selection.candidate_id : null;
-  const stagedId = slot.selection.state === 'staged' ? slot.selection.candidate_id : null;
   const isActiveCandLocked = Boolean(
     activeCandidate && isLocked && lockedId === activeCandidate.id,
   );
 
-  useEffect(() => {
-    if (!rejectedOpen) return;
-    setRejectedError(null);
-    if (slot.rejected_count === 0) {
-      setLoadingRejected(false);
-      setRejectedItems([]);
-      return;
-    }
-    let alive = true;
-    setLoadingRejected(true);
-    void onListRejected()
-      .then((list) => {
-        if (alive) setRejectedItems(list);
-      })
-      .catch((err) => {
-        if (alive) setRejectedError(String(err));
-      })
-      .finally(() => {
-        if (alive) setLoadingRejected(false);
-      });
-    return () => {
-      alive = false;
-    };
-  }, [rejectedOpen, slot.rejected_count, onListRejected]);
-
-  function cycleZoom() {
-    if (zoom < 1.5) setZoom(2);
-    else if (zoom < 2.5) setZoom(3);
-    else resetZoom();
+  function focusDialog() {
+    dialogRef.current?.focus({ preventScroll: true });
   }
-
+  function pick(candidateId: string) {
+    onSelectCandidate(candidateId);
+    focusDialog();
+  }
+  function inspectNext(delta: -1 | 1) {
+    const count = slot.candidates.length;
+    if (count < 2 || !onInspectCandidate) return;
+    const current = slot.candidates.findIndex((c) => c.id === activeCandidate?.id);
+    onInspectCandidate(slot.id, slot.candidates[(current + delta + count) % count].id);
+    focusDialog();
+  }
   useReviewShortcuts(true, (key, event) => {
     if (key === 'escape') {
       event.preventDefault();
@@ -274,7 +164,9 @@ export function LightboxModal({
     if (event.code === 'Space' && mode === 'compare' && refSrc) {
       event.preventDefault();
       setFlickerRef(true);
-    } else if (key === 'z') {
+    } else if (flickerRef) {
+      return;
+    } else if (key === 'z' && zoomableMode) {
       cycleZoom();
     } else if (key === 'g' && activeCandidate) {
       setMode(mode === 'grid' ? 'compare' : 'grid');
@@ -283,19 +175,23 @@ export function LightboxModal({
       setMode(mode === next ? 'compare' : next);
     } else if (key === 'i') {
       setInspectorOpen((prev) => !prev);
+    } else if ((key === 'arrowup' || key === 'arrowdown') && onInspectCandidate) {
+      event.preventDefault();
+      inspectNext(key === 'arrowup' ? -1 : 1);
     } else if (key === 'arrowleft' || key === 'arrowright') {
       event.preventDefault();
       onNavigate(key === 'arrowleft' ? -1 : 1);
+      focusDialog();
     } else if (!busy) {
       const candidate = slot.candidates[Number(key) - 1];
       if (candidate && /^[1-9]$/.test(key)) {
-        onSelectCandidate(candidate.id);
+        pick(candidate.id);
       } else if (key === 'enter' && activeCandidate && !isActiveCandLocked) {
         event.preventDefault();
         onLock(activeCandidate.id);
       } else if (key === 'u' && isLocked) {
         onUnlock();
-      } else if (key === 'r') {
+      } else if (key === 'r' && !isLocked) {
         onReroll();
       } else if ((key === 'x' || key === 'delete') && activeCandidate && !isActiveCandLocked) {
         onReject(activeCandidate.id);
@@ -317,73 +213,6 @@ export function LightboxModal({
       window.removeEventListener('blur', onWindowBlur);
     };
   }, []);
-
-  const zoomTransform =
-    zoom > 1 ? { transform: `scale(${zoom}) translate(${pan.x}px, ${pan.y}px)` } : undefined;
-  const zoomableMode = mode === 'compare' || mode === 'wipe' || mode === 'onion';
-
-  function resetZoom() {
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
-  }
-
-  function handleDoubleClickZoom() {
-    if (zoom > 1.05) {
-      resetZoom();
-    } else {
-      setZoom(2);
-      setPan({ x: 0, y: 0 });
-    }
-  }
-
-  function beginPan(event: React.PointerEvent<HTMLDivElement>) {
-    if (zoom <= 1) return;
-    event.currentTarget.setPointerCapture(event.pointerId);
-    panDragRef.current = {
-      startX: event.clientX,
-      startY: event.clientY,
-      origX: pan.x,
-      origY: pan.y,
-    };
-  }
-
-  function movePan(event: React.PointerEvent<HTMLDivElement>) {
-    if (!panDragRef.current) return;
-    const dx = (event.clientX - panDragRef.current.startX) / zoom;
-    const dy = (event.clientY - panDragRef.current.startY) / zoom;
-    setPan(clampPan(panDragRef.current.origX + dx, panDragRef.current.origY + dy, zoom));
-  }
-
-  function endPan(event: React.PointerEvent<HTMLDivElement>) {
-    if (panDragRef.current) {
-      if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
-        event.currentTarget.releasePointerCapture(event.pointerId);
-      }
-      panDragRef.current = null;
-    }
-  }
-
-  function endWipeOrPan(event: React.PointerEvent<HTMLDivElement>) {
-    if (panDragRef.current) {
-      endPan(event);
-      return;
-    }
-    if (wipeDraggingRef.current) {
-      if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
-        event.currentTarget.releasePointerCapture(event.pointerId);
-      }
-      wipeDraggingRef.current = false;
-    }
-  }
-
-  function updateWipeFromPointer(clientX: number) {
-    const box = wipeBoxRef.current;
-    if (!box) return;
-    const bounds = box.getBoundingClientRect();
-    if (bounds.width <= 0) return;
-    const pct = ((clientX - bounds.left) / bounds.width) * 100;
-    setWipePercent(Math.max(0, Math.min(100, Math.round(pct * 10) / 10)));
-  }
 
   return (
     <dialog
@@ -527,7 +356,10 @@ export function LightboxModal({
                 className="icon-btn"
                 aria-label="이전 슬롯"
                 disabled={totalFiltered <= 1}
-                onClick={() => onNavigate(-1)}
+                onClick={() => {
+                  onNavigate(-1);
+                  focusDialog();
+                }}
               >
                 <ChevronLeft size={18} />
               </button>
@@ -536,7 +368,10 @@ export function LightboxModal({
                 className="icon-btn"
                 aria-label="다음 슬롯"
                 disabled={totalFiltered <= 1}
-                onClick={() => onNavigate(1)}
+                onClick={() => {
+                  onNavigate(1);
+                  focusDialog();
+                }}
               >
                 <ChevronRight size={18} />
               </button>
@@ -548,16 +383,14 @@ export function LightboxModal({
           </div>
         </header>
 
-        {mode !== 'crop' && activeCandidate && (comparisons.length > 0 || history?.incomplete) ? (
+        {mode !== 'crop' && activeCandidate && (comparisons.length > 0 || incomplete) ? (
           <div className="comparison-source">
             {comparisons.length > 0 ? (
               <label>
                 <span>비교 기준</span>
                 <select
                   value={compared?.candidate.id ?? ''}
-                  onChange={(event) =>
-                    setReference({ owner: activeCandidate.id, id: event.target.value })
-                  }
+                  onChange={(event) => comparison.choose(event.target.value)}
                 >
                   {slot.ref_image_path ? (
                     <option value="">REF · {slot.ref_label ?? '기준 이미지'}</option>
@@ -575,12 +408,16 @@ export function LightboxModal({
                 type="button"
                 className="bar-action"
                 title="선정 상태를 바꾸지 않고 이 후보를 열어요"
-                onClick={() => onInspectCandidate(compared.slotId, compared.candidate.id)}
+                onClick={() => {
+                  comparison.swap();
+                  onInspectCandidate(compared.slotId, compared.candidate.id);
+                  focusDialog();
+                }}
               >
                 기준 후보 열기 <ChevronRight size={13} />
               </button>
             ) : null}
-            {history?.incomplete ? (
+            {incomplete ? (
               <span className="tone-warn">이전 후보를 모두 찾을 수 없어요.</span>
             ) : null}
           </div>
@@ -621,284 +458,19 @@ export function LightboxModal({
                 onSave={onSaveCrop}
                 onSaveBatch={onSaveCropBatch}
               />
-            ) : mode === 'grid' ? (
-              <div className="compare-quad-grid">
-                {refSrc ? (
-                  <div className={`quad-cell is-ref canvas-${backdrop}`}>
-                    <div className="quad-head">
-                      <span className="pane-title-anchor">{refTitle}</span>
-                      <span className="pane-sub">{refLabel ?? '기준'}</span>
-                    </div>
-                    <div className="quad-frame">
-                      <img src={refSrc} alt="REF 기준 이미지" />
-                    </div>
-                  </div>
-                ) : null}
-                {slot.candidates.map((cand) => {
-                  const src = resolveImageSrc(cand.abs_path);
-                  const isActive = activeCandidate?.id === cand.id;
-                  const isCandLocked = lockedId === cand.id;
-                  const isCandStaged = stagedId === cand.id;
-                  return (
-                    <button
-                      key={cand.id}
-                      type="button"
-                      className={`quad-cell canvas-${backdrop}${isActive ? ' active' : ''}${isCandLocked ? ' is-locked' : isCandStaged ? ' is-staged' : ''}`}
-                      onClick={() => onSelectCandidate(cand.id)}
-                      onDoubleClick={() => onLock(cand.id)}
-                    >
-                      <div className="quad-head num">
-                        <span>
-                          {cand.badge}
-                          {isCandLocked ? ' · 잠금' : isCandStaged ? ' · 가승인' : ''}
-                          {cand.quality_hints?.length ? ` · ${cand.quality_hints[0]}` : ''}
-                        </span>
-                        <span className="pane-sub">
-                          {cand.backend} · {cand.seed}
-                        </span>
-                      </div>
-                      <div className="quad-frame">
-                        {src ? <img src={src} alt={`${slot.id} 후보 ${cand.badge}`} /> : null}
-                      </div>
-                    </button>
-                  );
-                })}
-              </div>
-            ) : mode === 'wipe' && refSrc && activeSrc ? (
-              <div className="wipe-stage-wrap">
-                <div className="wipe-caption-bar">
-                  <span className="pane-title-anchor">
-                    왼쪽 · {refTitle} {refLabel}
-                  </span>
-                  <div className="wipe-slider-inline">
-                    <span className="tone-muted num">커튼 {Math.round(wipePercent)}%</span>
-                    <input
-                      type="range"
-                      min={0}
-                      max={100}
-                      step={1}
-                      aria-label="와이프 커튼 위치"
-                      value={wipePercent}
-                      onChange={(e) => setWipePercent(Number(e.target.value))}
-                    />
-                  </div>
-                  <span>
-                    오른쪽: 후보 {activeCandidate?.badge ?? ''}
-                    {zoom > 1 ? ` · ${zoom.toFixed(1)}×` : ''}
-                  </span>
-                </div>
-                <div
-                  ref={wipeBoxRef}
-                  className={`wipe-stage canvas-${backdrop}${zoom > 1 ? ' is-zoomed' : ''}`}
-                  onDoubleClick={handleDoubleClickZoom}
-                  onPointerDown={(event) => {
-                    if (zoom > 1) {
-                      beginPan(event);
-                      return;
-                    }
-                    event.currentTarget.setPointerCapture(event.pointerId);
-                    wipeDraggingRef.current = true;
-                    updateWipeFromPointer(event.clientX);
-                  }}
-                  onPointerMove={(event) => {
-                    if (panDragRef.current) {
-                      movePan(event);
-                      return;
-                    }
-                    if (wipeDraggingRef.current) {
-                      updateWipeFromPointer(event.clientX);
-                    }
-                  }}
-                  onPointerUp={endWipeOrPan}
-                  onPointerCancel={endWipeOrPan}
-                >
-                  <img
-                    src={activeSrc}
-                    alt="후보 이미지"
-                    className="wipe-layer"
-                    draggable={false}
-                    style={zoomTransform}
-                  />
-                  <div
-                    className="wipe-clip-wrap"
-                    style={{ clipPath: `inset(0 ${100 - wipePercent}% 0 0)` }}
-                  >
-                    <img
-                      src={refSrc}
-                      alt="기준 REF 이미지"
-                      className="wipe-layer"
-                      draggable={false}
-                      style={zoomTransform}
-                    />
-                  </div>
-                  <div
-                    className="wipe-divider"
-                    style={{ left: `${wipePercent}%` }}
-                    onPointerDown={(event) => {
-                      event.stopPropagation();
-                      event.currentTarget.setPointerCapture(event.pointerId);
-                      wipeDraggingRef.current = true;
-                      updateWipeFromPointer(event.clientX);
-                    }}
-                    onPointerMove={(event) => {
-                      if (wipeDraggingRef.current) {
-                        event.stopPropagation();
-                        updateWipeFromPointer(event.clientX);
-                      }
-                    }}
-                    onPointerUp={(event) => {
-                      if (wipeDraggingRef.current) {
-                        event.stopPropagation();
-                        if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
-                          event.currentTarget.releasePointerCapture(event.pointerId);
-                        }
-                        wipeDraggingRef.current = false;
-                      }
-                    }}
-                    onPointerCancel={(event) => {
-                      if (wipeDraggingRef.current) {
-                        event.stopPropagation();
-                        if (event.currentTarget.hasPointerCapture?.(event.pointerId)) {
-                          event.currentTarget.releasePointerCapture(event.pointerId);
-                        }
-                        wipeDraggingRef.current = false;
-                      }
-                    }}
-                  >
-                    <span className="wipe-knob" />
-                  </div>
-                </div>
-              </div>
-            ) : mode === 'onion' && refSrc && activeSrc ? (
-              <div className="wipe-stage-wrap">
-                <div className="wipe-caption-bar">
-                  <span className="pane-title-anchor">
-                    어니언 스킨 · {refTitle} + 후보 {activeCandidate?.badge}
-                  </span>
-                  <label className="wipe-slider-inline">
-                    <span className="tone-muted num">후보 불투명도 {onionOpacity}%</span>
-                    <input
-                      type="range"
-                      min={0}
-                      max={100}
-                      step={1}
-                      aria-label="어니언 스킨 후보 불투명도"
-                      value={onionOpacity}
-                      onChange={(e) => setOnionOpacity(Number(e.target.value))}
-                    />
-                  </label>
-                  <span className="tone-muted num">
-                    {zoom > 1 ? `${zoom.toFixed(1)}× · 드래그 이동` : '휠 줌 · 더블클릭 2×'}
-                  </span>
-                </div>
-                <div
-                  className={`onion-stage canvas-${backdrop}${zoom > 1 ? ' is-zoomed' : ''}`}
-                  onDoubleClick={handleDoubleClickZoom}
-                  onPointerDown={beginPan}
-                  onPointerMove={movePan}
-                  onPointerUp={endPan}
-                  onPointerCancel={endPan}
-                >
-                  <img
-                    src={refSrc}
-                    alt="기준 REF 레이어"
-                    className="wipe-layer"
-                    draggable={false}
-                    style={zoomTransform}
-                  />
-                  <img
-                    src={activeSrc}
-                    alt="후보 어니언 오버레이"
-                    className="wipe-layer"
-                    draggable={false}
-                    style={{
-                      ...zoomTransform,
-                      opacity: onionOpacity / 100,
-                    }}
-                  />
-                </div>
-              </div>
             ) : (
-              <div className="compare-stage">
-                <section className="compare-pane compare-ref">
-                  <div className="pane-caption">
-                    <span className="pane-title-anchor">{refTitle}</span>
-                    <span className="pane-sub">
-                      {refLabel
-                        ? refLabel
-                        : slot.is_anchor
-                          ? '최상위 기준 앵커'
-                          : '참조 이미지 없음'}
-                    </span>
-                  </div>
-                  <div
-                    className={`pane-frame canvas-${backdrop}${zoom > 1 ? ' is-zoomed' : ''}`}
-                    onDoubleClick={handleDoubleClickZoom}
-                    onPointerDown={beginPan}
-                    onPointerMove={movePan}
-                    onPointerUp={endPan}
-                    onPointerCancel={endPan}
-                  >
-                    {refSrc ? (
-                      <img
-                        src={refSrc}
-                        alt={`기준 이미지 ${refLabel ?? ''}`}
-                        draggable={false}
-                        style={zoomTransform}
-                      />
-                    ) : (
-                      <div className="pane-empty">
-                        {slot.is_anchor
-                          ? '이 슬롯이 파생 감정들의 기준 앵커가 됩니다.'
-                          : '연결된 REF 앵커가 아직 확정되지 않았습니다.'}
-                      </div>
-                    )}
-                  </div>
-                </section>
-
-                <section className="compare-pane compare-candidate">
-                  <div className="pane-caption">
-                    <span>
-                      {flickerRef && refSrc
-                        ? `${refTitle} 미리보기 (Space 떼면 복귀)`
-                        : activeCandidate
-                          ? `후보 ${activeCandidate.badge}${activeCandidate.stage !== 'final' ? ` · ${activeCandidate.stage}` : ''}${zoom > 1 ? ` · ${zoom.toFixed(1)}×` : ''}`
-                          : '생성된 후보 없음'}
-                    </span>
-                    <span className="pane-sub num">
-                      {activeCandidate
-                        ? `${activeCandidate.width}×${activeCandidate.height} · ${activeCandidate.backend} · seed ${activeCandidate.seed}${activeCandidate.quality_hints?.length ? ` · ${activeCandidate.quality_hints.join(', ')}` : ''}`
-                        : 'R 키를 눌러 후보를 생성해 보세요'}
-                    </span>
-                  </div>
-                  <div
-                    className={`pane-frame canvas-${backdrop}${zoom > 1 ? ' is-zoomed' : ''}`}
-                    onDoubleClick={handleDoubleClickZoom}
-                    onPointerDown={beginPan}
-                    onPointerMove={movePan}
-                    onPointerUp={endPan}
-                    onPointerCancel={endPan}
-                  >
-                    {flickerRef && refSrc ? (
-                      <img
-                        src={refSrc}
-                        alt="REF 플리커 오버레이"
-                        draggable={false}
-                        style={zoomTransform}
-                      />
-                    ) : activeSrc ? (
-                      <img
-                        src={activeSrc}
-                        alt={`${slot.id} 후보 ${activeCandidate?.badge ?? ''}`}
-                        draggable={false}
-                        style={zoomTransform}
-                      />
-                    ) : (
-                      <div className="pane-empty">아직 이 슬롯에 생성된 후보 이미지가 없어요.</div>
-                    )}
-                  </div>
-                </section>
-              </div>
+              <ComparisonCanvas
+                slot={slot}
+                mode={mode}
+                backdrop={backdrop}
+                activeCandidate={activeCandidate}
+                activeSrc={activeSrc}
+                comparison={comparison}
+                viewport={viewport}
+                flickerRef={flickerRef}
+                onSelectCandidate={pick}
+                onLock={onLock}
+              />
             )}
           </div>
 
@@ -914,91 +486,20 @@ export function LightboxModal({
         </div>
 
         <footer className="lightbox-footer">
-          <div className="filmstrip-bar">
-            <div className="filmstrip" aria-label="후보 목록">
-              {slot.candidates.length === 0 ? (
-                <span className="filmstrip-empty">후보 없음</span>
-              ) : (
-                slot.candidates.map((cand) => {
-                  const thumbSrc = resolveThumbSrc(cand);
-                  const isActive = activeCandidate?.id === cand.id;
-                  const isCandLocked = lockedId === cand.id;
-                  const isCandStaged = stagedId === cand.id;
-                  const hasWarn = (cand.quality_hints?.length ?? 0) > 0;
-                  return (
-                    <button
-                      key={cand.id}
-                      type="button"
-                      aria-pressed={isActive}
-                      className={`film-thumb${isActive ? ' active' : ''}${isCandLocked ? ' is-locked' : isCandStaged ? ' is-staged' : ''}`}
-                      onClick={() => onSelectCandidate(cand.id)}
-                    >
-                      {thumbSrc ? <img src={thumbSrc} alt={`후보 ${cand.badge}`} /> : null}
-                      <span className={`film-label num${hasWarn ? ' tone-warn' : ''}`}>
-                        {cand.badge}
-                        {isCandLocked
-                          ? ' 잠금'
-                          : isCandStaged
-                            ? ' 가승인'
-                            : hasWarn
-                              ? ` ${cand.quality_hints?.[0]}`
-                              : ''}
-                      </span>
-                    </button>
-                  );
-                })
-              )}
-            </div>
-
-            {slot.rejected_count > 0 ? (
-              <button
-                type="button"
-                className={`btn-secondary rejected-toggle-btn${rejectedOpen ? ' is-active' : ''}`}
-                onClick={() => setRejectedOpen((prev) => !prev)}
-              >
-                <History size={14} />
-                <span className="num">폐기됨 {slot.rejected_count}</span>
-              </button>
-            ) : null}
-          </div>
-
-          {rejectedOpen ? (
-            <div className="rejected-tray" aria-label="폐기된 후보 복원 트레이">
-              {loadingRejected ? (
-                <span className="tone-muted">폐기 후보를 불러오는 중...</span>
-              ) : rejectedError ? (
-                <span className="tone-beni">{rejectedError}</span>
-              ) : rejectedItems.length === 0 ? (
-                <span className="tone-muted">폐기된 후보가 없습니다.</span>
-              ) : (
-                rejectedItems.map((cand) => {
-                  const src = resolveThumbSrc(cand);
-                  return (
-                    <div key={cand.id} className="rejected-item">
-                      {src ? <img src={src} alt={`폐기 후보 ${cand.seed}`} /> : null}
-                      <div className="rejected-item-meta num">
-                        <span>seed {cand.seed}</span>
-                        <button
-                          type="button"
-                          className="bar-action"
-                          disabled={busy}
-                          onClick={() => void onUnreject(cand.id)}
-                        >
-                          <RotateCcw size={12} />
-                          <span>복원</span>
-                        </button>
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          ) : null}
-
+          <CandidateStrip
+            key={slot.id}
+            slot={slot}
+            activeCandidate={activeCandidate}
+            busy={busy}
+            onSelectCandidate={pick}
+            onListRejected={onListRejected}
+            onUnreject={onUnreject}
+          />
           <div className="lightbox-actions">
             <div className="lightbox-left-meta">
               <span className="shortcut-legend">
-                1~9 선택 · Space 깜빡이 · Z/휠 줌 · W 와이프 · O 어니언 · I 레시피 · Enter 잠금
+                ← → 슬롯 · ↑ ↓ 미리보기 · {isLocked ? '1~9 전환' : '1~9 가승인'} · Space 비교 · Z/휠
+                줌 · W 와이프 · O 어니언 · I 레시피
               </span>
               <label className="anchor-toggle">
                 <input
@@ -1015,7 +516,7 @@ export function LightboxModal({
                 <button
                   type="button"
                   className="btn-secondary"
-                  disabled={busy}
+                  disabled={busy || flickerRef}
                   title={
                     isLocked
                       ? '잠금 선정본이 아닌 비선정 후보를 폐기합니다'
@@ -1054,13 +555,15 @@ export function LightboxModal({
                 <button
                   type="button"
                   className="btn-primary"
-                  disabled={busy || (isLocked && lockedId === activeCandidate.id)}
+                  disabled={busy || flickerRef || isActiveCandLocked}
                   onClick={() => onLock(activeCandidate.id)}
                 >
                   <Lock size={15} />
-                  {isLocked && lockedId === activeCandidate.id
+                  {isActiveCandLocked
                     ? '최종 잠금됨'
-                    : '최종 잠금 (Enter)'}
+                    : isLocked
+                      ? `${activeCandidate.badge}로 잠금 변경 (Enter)`
+                      : '최종 잠금 (Enter)'}
                 </button>
               ) : null}
             </div>

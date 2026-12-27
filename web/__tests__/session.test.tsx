@@ -9,73 +9,17 @@ import {
   waitFor,
 } from '@testing-library/react';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { StudioClient, StudioEventHandlers } from '../client';
+import * as api from '../api';
+import { type StudioClient, TauriStudioClient } from '../client';
 import { useAtelierSession } from '../hooks/useAtelierSession';
 import type { ExportReport, PreflightSummary, StudioSnapshot } from '../types';
 import { makeCandidate, makeSlot, makeSnapshot } from './fixtures';
+import { createMockClient, deferred } from './mockClient';
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
 });
-
-function createMockClient(
-  snapshotsByDir: Record<string, StudioSnapshot>,
-  initialWorkspace: string | null = null,
-) {
-  let handlers: StudioEventHandlers = {};
-  const client: StudioClient = {
-    isDesktop: false,
-    getInitialWorkspace: vi.fn(async () => initialWorkspace),
-    pickFolder: vi.fn(async () => null),
-    loadSnapshot: vi.fn(async (dir: string) => {
-      const snap = snapshotsByDir[dir];
-      if (!snap) throw new Error(`unknown workspace: ${dir}`);
-      return snap;
-    }),
-    initWorkspace: vi.fn(async (dir: string) => ({
-      workspace_dir: dir,
-      manifest_path: `${dir}/uibeni.yaml`,
-    })),
-    stagePick: vi.fn(async () => {}),
-    lockPick: vi.fn(async () => {}),
-    lockAllStaged: vi.fn(async () => ({ locked_count: 0, promoted_waiting_jobs: 0 })),
-    unlockSlot: vi.fn(async () => {}),
-    setSlotCrop: vi.fn(async () => {}),
-    setCropBatch: vi.fn(async () => ({ updated_count: 1 })),
-    rejectCandidate: vi.fn(async () => {}),
-    unrejectCandidate: vi.fn(async () => ({ restored_count: 1 })),
-    listRejected: vi.fn(async () => []),
-    rerollSlot: vi.fn<StudioClient['rerollSlot']>(),
-    enqueueBatch: vi.fn<StudioClient['enqueueBatch']>(),
-    refineBatch: vi.fn<StudioClient['refineBatch']>(),
-    runPreflight: vi.fn<StudioClient['runPreflight']>(),
-    explainSlot: vi.fn<StudioClient['explainSlot']>(),
-    controlBatch: vi.fn(async () => ({ cancelled_pending: 0, cancelled_running: 0 })),
-    exportAtelier: vi.fn<StudioClient['exportAtelier']>(),
-    gcAtelier: vi.fn<StudioClient['gcAtelier']>(),
-    subscribeEvents: vi.fn(async (h: StudioEventHandlers) => {
-      handlers = h;
-      return () => {
-        handlers = {};
-      };
-    }),
-  };
-
-  return {
-    client,
-    getHandlers: () => handlers,
-  };
-}
-
-function deferred<T>() {
-  let resolve!: (value: T) => void;
-  let reject!: (error: Error) => void;
-  const promise = new Promise<T>((ok, fail) => {
-    resolve = ok;
-    reject = fail;
-  });
-  return { promise, resolve, reject };
-}
 
 async function openSession() {
   const slot = makeSlot('hero', {
@@ -93,6 +37,95 @@ async function openSession() {
 }
 
 describe('Studio session writes and snapshots', () => {
+  it('sends the staged IDs in a single guarded review.lock request without any crop fields', async () => {
+    const rpc = vi
+      .spyOn(api, 'rpc')
+      .mockResolvedValue({ locked_count: 2, promoted_waiting_jobs: 0 });
+    const locks = { Hero: 'hero-B', Other: 'other-C' };
+    await new TauriStudioClient().lockSelectedStaged('alpha', locks);
+    expect(rpc).toHaveBeenCalledExactlyOnceWith('review', {
+      workspace_dir: 'alpha',
+      action: 'lock',
+      require_staged: true,
+      locks,
+    });
+  });
+
+  it('guards Studio staging against a lock saved by another client', async () => {
+    const rpc = vi.spyOn(api, 'rpc').mockResolvedValue({});
+    await new TauriStudioClient().stagePick('alpha', 'hero', 'B');
+    expect(rpc).toHaveBeenCalledExactlyOnceWith('review', {
+      workspace_dir: 'alpha',
+      action: 'stage_pick',
+      slot_id: 'hero',
+      candidate_id: 'B',
+      require_unlocked: true,
+    });
+  });
+
+  it('locks only the selected staged candidates in one call and preserves each crop', async () => {
+    const staged = Array.from({ length: 21 }, (_, index) => {
+      const id = `hero-${index}`;
+      return makeSlot(id, {
+        selection: { state: 'staged', candidate_id: `${id}-B` },
+        candidates: [makeCandidate(`${id}-A`, '#1'), makeCandidate(`${id}-B`, '#2')],
+        crop: { x: index / 100, y: 0, w: 0.5, h: 1 },
+      });
+    });
+    const locked = makeSlot('locked', { selection: { state: 'locked', candidate_id: 'keep' } });
+    const slots = [...staged, locked, makeSlot('empty')];
+    const alpha = makeSnapshot('alpha', 'A', slots);
+    const { client } = createMockClient({ alpha });
+    const { result } = renderHook(() => useAtelierSession({ client }));
+    await act(async () => {
+      await result.current.refreshWorkspace('alpha');
+    });
+    expect(await result.current.lockSelectedStaged(['locked', 'empty', 'unknown'])).toBe(false);
+    const selected = staged.slice(0, 20).map((slot) => slot.id);
+    const refresh = deferred<StudioSnapshot>();
+    vi.mocked(client.loadSnapshot).mockReturnValueOnce(refresh.promise);
+    await act(async () => {
+      expect(
+        await result.current.lockSelectedStaged([...selected, selected[0], 'locked', 'empty']),
+      ).toBe(true);
+    });
+    expect(client.lockPick).not.toHaveBeenCalled();
+    expect(client.lockAllStaged).not.toHaveBeenCalled();
+    expect(client.lockSelectedStaged).toHaveBeenCalledExactlyOnceWith(
+      'alpha',
+      Object.fromEntries(selected.map((id) => [id, `${id}-B`])),
+    );
+    expect(client.loadSnapshot).toHaveBeenCalledTimes(2);
+    const saved = result.current.snapshot;
+    expect(saved?.locked_slots).toBe(21);
+    expect(saved?.staged_slots).toBe(1);
+    expect(saved?.slots.slice(20)).toEqual(slots.slice(20));
+    for (const [index, id] of selected.entries()) {
+      expect(saved?.slots[index].selection).toEqual({ state: 'locked', candidate_id: `${id}-B` });
+      expect(saved?.slots[index].crop).toEqual(slots[index].crop);
+    }
+    expect(result.current.toasts).toHaveLength(1);
+    expect(result.current.toasts[0].message).toContain('20개');
+    await act(async () => refresh.resolve(saved ?? alpha));
+  });
+
+  it('preserves staged picks and suppresses success on a failed or unconfirmed batch', async () => {
+    const { client, result, alpha } = await openSession();
+    vi.mocked(client.lockSelectedStaged)
+      .mockRejectedValueOnce(new Error('hero changed'))
+      .mockResolvedValueOnce({ locked_count: 0, promoted_waiting_jobs: 0 });
+    for (const error of ['hero changed', '0개']) {
+      await act(async () => {
+        expect(await result.current.lockSelectedStaged(['hero'])).toBe(false);
+      });
+      expect(result.current.errorMessage).toContain(error);
+      expect(result.current.toasts).toHaveLength(0);
+      expect(result.current.snapshot).toEqual(alpha);
+    }
+    expect(client.lockPick).not.toHaveBeenCalled();
+    expect(client.loadSnapshot).toHaveBeenCalledTimes(3);
+  });
+
   it('does not switch back to the initial or newly created folder after another explicit open', async () => {
     const { client } = createMockClient({ beta: makeSnapshot('beta', 'B', []) });
     const initial = deferred<string>();
@@ -230,6 +263,91 @@ describe('Studio session writes and snapshots', () => {
     expect(result.current.workspaceDir).toBe('draft');
   });
 
+  it('replays early thumbnail events only into the matching snapshot, including a first open', async () => {
+    const candidate = makeCandidate('C', '#1', { thumb_path: null });
+    const slot = makeSlot('hero', { candidates: [candidate] });
+    const alpha = makeSnapshot('C:/alpha', 'Alpha', [slot]);
+    const beta = makeSnapshot('C:/beta', 'Beta', [slot]);
+    const { client, getHandlers } = createMockClient({});
+    const { result } = renderHook(() => useAtelierSession({ client }));
+    const ready = (workspaceDir: string, thumbPath: string) =>
+      getHandlers().onThumbsReady?.({
+        workspaceDir,
+        thumbs: [{ sha256: candidate.sha256, thumbPath }],
+      });
+    const thumb = () => result.current.snapshot?.slots[0].candidates[0].thumb_path;
+    const first = deferred<StudioSnapshot>();
+    const second = deferred<StudioSnapshot>();
+    const third = deferred<StudioSnapshot>();
+    vi.mocked(client.loadSnapshot)
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise)
+      .mockReturnValueOnce(third.promise);
+    await act(async () => {
+      void result.current.refreshWorkspace('alpha');
+      ready('C:/alpha', 'a.webp');
+      ready('C:/beta', 'wrong.webp');
+      first.resolve(alpha);
+    });
+    expect(thumb()).toBe('a.webp');
+    await act(async () => {
+      getHandlers().onChanged?.({ workspaceDir: 'C:/alpha', changedPaths: [] });
+      ready('C:/alpha', 'fresh.webp');
+    });
+    expect(thumb()).toBe('fresh.webp');
+    await act(async () => second.resolve(alpha));
+    expect(thumb()).toBe('fresh.webp');
+    await act(async () => {
+      void result.current.refreshWorkspace('C:/beta');
+      ready('C:/beta', 'b.webp');
+      ready('C:/alpha', 'a.webp');
+      third.resolve(beta);
+    });
+    expect(thumb()).toBe('b.webp');
+    expect(client.loadSnapshot).toHaveBeenCalledTimes(3);
+  });
+
+  it('merges early external changes into one follow-up read and reuses only unchanged slots', async () => {
+    const first = deferred<StudioSnapshot>();
+    const second = deferred<StudioSnapshot>();
+    const { client, getHandlers } = createMockClient({});
+    const { result } = renderHook(() => useAtelierSession({ client }));
+    const load = vi
+      .mocked(client.loadSnapshot)
+      .mockReturnValueOnce(first.promise)
+      .mockReturnValueOnce(second.promise);
+    const alpha = makeSnapshot('C:/alpha', 'Alpha', [
+      makeSlot('hero', { candidates: [makeCandidate('A', '#1')] }),
+      makeSlot('unchanged'),
+    ]);
+    await act(async () => {
+      void result.current.refreshWorkspace('alpha');
+      for (let i = 0; i < 4; i++)
+        getHandlers().onChanged?.({
+          workspaceDir: 'C:/alpha',
+          changedPaths: ['.uibeni/queue.db-wal'],
+        });
+      first.resolve(alpha);
+    });
+    expect(load).toHaveBeenCalledTimes(2);
+    const before = result.current.snapshot;
+    const next = structuredClone(alpha);
+    next.slots[0].candidates[0].recipe = { scale: 7 };
+    await act(async () => second.resolve(next));
+    expect(result.current.snapshot?.slots[0]).not.toBe(before?.slots[0]);
+    expect(result.current.snapshot?.slots[0].candidates[0].recipe).toEqual({ scale: 7 });
+    expect(result.current.snapshot?.slots[1]).toBe(before?.slots[1]);
+    const slots = result.current.snapshot?.slots;
+    const queueOnly = structuredClone(next);
+    queueOnly.queue.paused = true;
+    load.mockResolvedValueOnce(queueOnly);
+    await act(async () =>
+      getHandlers().onChanged?.({ workspaceDir: 'C:/alpha', changedPaths: [] }),
+    );
+    expect(result.current.snapshot?.queue.paused).toBe(true);
+    expect(result.current.snapshot?.slots).toBe(slots);
+  });
+
   it('ignores an old view and stale workspace change notifications during navigation', async () => {
     const { result, client, getHandlers, beta, slot } = await openSession();
     const load = deferred<StudioSnapshot>();
@@ -243,6 +361,54 @@ describe('Studio session writes and snapshots', () => {
     });
     expect(result.current.snapshot?.workspace_dir).toBe('beta');
     expect(result.current.loading).toBe(false);
+  });
+
+  it('catches up the original board when a switch fails during a CLI edit', async () => {
+    const { result, client, slot, getHandlers } = await openSession();
+    const next = deferred<StudioSnapshot>();
+    const updated = makeSnapshot('alpha', 'Alpha', [
+      { ...slot, selection: { state: 'locked', candidate_id: 'c2' } },
+    ]);
+    const load = vi
+      .mocked(client.loadSnapshot)
+      .mockClear()
+      .mockReturnValueOnce(next.promise)
+      .mockResolvedValueOnce(updated);
+    await act(async () => {
+      void result.current.refreshWorkspace('beta');
+      for (let i = 0; i < 3; i++)
+        getHandlers().onChanged?.({ workspaceDir: 'alpha', changedPaths: [] });
+    });
+    expect(result.current.switching).toBe(true);
+    expect(load).toHaveBeenCalledTimes(1);
+    await act(async () => next.reject(new Error('bad manifest')));
+    expect(result.current.switching).toBe(false);
+    expect(load.mock.calls).toEqual([['beta'], ['alpha']]);
+    expect(result.current.snapshot?.locked_slots).toBe(1);
+    expect(result.current.errorMessage).toContain('bad manifest');
+  });
+
+  it('catches CLI changes during a reload through another path to the same workspace', async () => {
+    const { result, client, alpha, slot, getHandlers } = await openSession();
+    const opening = deferred<StudioSnapshot>();
+    const load = vi
+      .mocked(client.loadSnapshot)
+      .mockClear()
+      .mockReturnValueOnce(opening.promise)
+      .mockResolvedValueOnce(
+        makeSnapshot('alpha', 'A', [
+          { ...slot, selection: { state: 'locked', candidate_id: 'c2' } },
+        ]),
+      );
+    await act(async () => {
+      void result.current.refreshWorkspace('./alpha');
+      for (let i = 0; i < 3; i++)
+        getHandlers().onChanged?.({ workspaceDir: 'alpha', changedPaths: [] });
+      opening.resolve(alpha);
+    });
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(result.current.snapshot?.locked_slots).toBe(1);
+    expect(result.current.workspaceDir).toBe('alpha');
   });
 
   it('sends rapid edits in order and stops pending edits when switching workspaces', async () => {

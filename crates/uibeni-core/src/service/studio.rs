@@ -1,19 +1,20 @@
-use super::changes::{load_ledgers, ChangeIndex, PublishState};
+use super::changes::{ChangeIndex, Ledgers, PublishState};
 use crate::{
-    cache::AtelierCache,
+    cache::{AtelierCache, WorkspaceCacheEntry},
     error::Result,
     imgops::{
         dhash_distance, ensure_thumbnail_from_file, thumb_abs_path, thumb_rel_path, THUMB_DIR_NAME,
     },
-    manifest::{SelectionState, SlotRole},
+    manifest::{SelectionState, SlotRole, StudioManifest},
     paths::{clean_display_path, join_clean_path, path_to_clean_string},
+    planner::SlotPlanSummary,
     profile::{
-        estimate_slot_anlas, first_profile_static_ref_image, resolve_slot_profile_path,
-        RenderProfile,
+        estimate_slot_anlas, first_profile_static_ref_image, resolve_profile_graph_with,
+        resolve_slot_profile_path, ImageBindingRef,
     },
     store::{
         AtelierStore, CandidateRecord, CropRect, JobRecord, JobStatus, QueueCounts,
-        WorkerLeaseInfo, UIBENI_RUNTIME_DIR,
+        StudioSnapshotBundle, WorkerLeaseInfo, UIBENI_RUNTIME_DIR,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -305,14 +306,9 @@ fn build_candidate_view(
     let thumb_path = if tpath.is_file() {
         Some(path_to_clean_string(&tpath))
     } else {
-        if seen_missing.insert(cand.sha256.clone()) {
-            let src = rt_clean_path.join(
-                cand.file_rel_path
-                    .replace('/', std::path::MAIN_SEPARATOR_STR),
-            );
-            if src.is_file() {
-                missing_thumbs.push((cand.sha256.clone(), src));
-            }
+        if !seen_missing.contains(&cand.sha256) && Path::new(&abs_path).is_file() {
+            seen_missing.insert(cand.sha256.clone());
+            missing_thumbs.push((cand.sha256.clone(), PathBuf::from(&abs_path)));
         }
         None
     };
@@ -338,10 +334,14 @@ fn build_candidate_view(
 }
 
 pub fn studio_db_fingerprint(workspace_dir: &Path) -> Result<Option<String>> {
+    Ok(studio_revision_and_fingerprint(workspace_dir)?.map(|(_, fp)| fp))
+}
+
+pub fn studio_revision_and_fingerprint(workspace_dir: &Path) -> Result<Option<(i64, String)>> {
     let Some(store) = AtelierStore::open_read_only(workspace_dir)? else {
         return Ok(None);
     };
-    Ok(Some(store.studio_db_fingerprint()?))
+    Ok(Some(store.studio_revision_and_fingerprint()?))
 }
 
 pub fn studio_db_rev(workspace_dir: &Path) -> Result<Option<i64>> {
@@ -388,6 +388,49 @@ pub fn handle_list_rejected(
         .collect())
 }
 
+// Extract the reference while resolving the graph, before the compiled inputs are
+// dropped. Recompiling each profile here doubled the work for large collections.
+fn studio_profile_refs(
+    ws: &Path,
+    manifest: &StudioManifest,
+    plan: &mut SlotPlanSummary,
+    entry: &mut WorkspaceCacheEntry,
+) -> BTreeMap<String, PathBuf> {
+    let mut refs = BTreeMap::new();
+    let graph = resolve_profile_graph_with(ws, manifest, plan, entry, |slot, spec| {
+        let first = spec.image_sources().into_iter().find_map(|source| {
+            let ImageBindingRef::ImageFile(rel) = source else {
+                return None;
+            };
+            let file = ws.join(rel);
+            file.is_file().then_some(file)
+        });
+        if let Some(path) = first {
+            refs.insert(slot.id.clone(), path);
+        }
+    });
+    if graph.is_ok() {
+        return refs;
+    }
+
+    // A broken profile must not prevent review of existing images. Graph
+    // resolution leaves the original plan intact on failure.
+    refs.clear();
+    for slot in &mut plan.slots {
+        let Ok(path) = resolve_slot_profile_path(manifest, slot, None) else {
+            continue;
+        };
+        slot.profile = Some(path.clone());
+        if let Ok(profile) = entry.get_or_load_profile(ws, &path) {
+            slot.estimated_anlas = estimate_slot_anlas(&profile, slot).unwrap_or_default();
+            if let Some(path) = first_profile_static_ref_image(ws, &profile, slot) {
+                refs.insert(slot.id.clone(), path);
+            }
+        }
+    }
+    refs
+}
+
 pub fn handle_studio_snapshot_cached(
     workspace_dir: &Path,
     cache: &mut AtelierCache,
@@ -400,16 +443,9 @@ pub fn handle_studio_snapshot_cached(
     let (manifest_ref, plan_ref) = entry.get_or_load_manifest_and_plan(workspace_dir)?;
     let manifest = manifest_ref.clone();
     let mut plan = plan_ref.clone();
-    // A broken profile must not prevent review of existing images.
-    let graph_ready =
-        crate::profile::resolve_profile_graph(workspace_dir, &manifest, &mut plan, entry).is_ok();
-    let ledgers = load_ledgers(
-        workspace_dir,
-        &manifest,
-        entry.get_or_open_ro_store(workspace_dir)?,
-    )?;
-
-    let (
+    let static_refs = studio_profile_refs(&ws_clean_path, &manifest, &mut plan, entry);
+    let mut ledgers = Ledgers::new(workspace_dir, &manifest);
+    let StudioSnapshotBundle {
         studio_rev,
         selections,
         active_and_uncertain,
@@ -419,44 +455,15 @@ pub fn handle_studio_snapshot_cached(
         lease,
         all_candidates,
         rejected_counts,
-    ) = {
-        let store_opt = entry.get_or_open_ro_store(workspace_dir)?;
-        match store_opt {
-            Some(store) => {
-                let b = store.read_snapshot_bundle()?;
-                (
-                    b.studio_rev,
-                    b.selections,
-                    b.active_and_uncertain,
-                    b.recent_jobs,
-                    b.queue_counts,
-                    b.paused,
-                    b.lease,
-                    b.all_candidates,
-                    b.rejected_counts,
-                )
-            }
-            None => (
-                0,
-                BTreeMap::new(),
-                Vec::new(),
-                Vec::new(),
-                QueueCounts::default(),
-                false,
-                None,
-                BTreeMap::new(),
-                BTreeMap::new(),
-            ),
-        }
+    } = if let Some(store) = entry.get_or_open_ro_store(workspace_dir)? {
+        let read = store.begin_read_snapshot()?;
+        ledgers.load(store)?;
+        read.studio_bundle()?
+    } else {
+        StudioSnapshotBundle::default()
     };
 
-    let changes = ChangeIndex::new(
-        workspace_dir,
-        &manifest,
-        &ledgers,
-        &selections,
-        &all_candidates,
-    );
+    let changes = ChangeIndex::new(&manifest, &ledgers, &selections, &all_candidates);
     let mut uncertain_by_slot: BTreeSet<String> = BTreeSet::new();
     let mut active_job_by_slot: BTreeMap<String, JobStatus> = BTreeMap::new();
     for job in &active_and_uncertain {
@@ -478,8 +485,13 @@ pub fn handle_studio_snapshot_cached(
     }
 
     let mut winner_info_by_slot: BTreeMap<&str, (String, Option<u64>)> = BTreeMap::new();
-    for (slot_id, sel) in &selections {
-        if let Some(cid) = sel.state.candidate_id() {
+    let referenced: BTreeSet<_> = plan
+        .slots
+        .iter()
+        .flat_map(|slot| &slot.depends_on)
+        .collect();
+    for slot_id in referenced {
+        if let Some(cid) = selections.get(slot_id).and_then(|s| s.state.candidate_id()) {
             if let Some(cand) = all_candidates
                 .get(slot_id)
                 .and_then(|list| list.iter().find(|c| c.id == cid))
@@ -523,24 +535,8 @@ pub fn handle_studio_snapshot_cached(
             uncertain_slots += 1;
         }
 
-        let mut profile_path_opt = slot.profile.clone();
-        let mut estimated_anlas = slot.estimated_anlas;
-        let mut loaded_profile: Option<RenderProfile> = None;
-
-        if let Ok(p_path) = resolve_slot_profile_path(&manifest, slot, None) {
-            profile_path_opt = Some(p_path.clone());
-            if workspace_dir.join(&p_path).is_file() {
-                if let Ok(prof) = entry.get_or_load_profile(workspace_dir, &p_path) {
-                    if !graph_ready {
-                        estimated_anlas = estimate_slot_anlas(&prof, slot).unwrap_or_default();
-                    }
-                    if matches!(selection, SelectionState::Empty) {
-                        estimated_anlas_total =
-                            estimated_anlas_total.saturating_add(estimated_anlas);
-                    }
-                    loaded_profile = Some(prof);
-                }
-            }
+        if matches!(selection, SelectionState::Empty) {
+            estimated_anlas_total = estimated_anlas_total.saturating_add(slot.estimated_anlas);
         }
 
         let mut ref_image_path = None;
@@ -555,15 +551,12 @@ pub fn handle_studio_snapshot_cached(
             }
         }
         if ref_image_path.is_none() {
-            if let Some(ref prof) = loaded_profile {
-                if let Some(static_ref) = first_profile_static_ref_image(&ws_clean_path, prof, slot)
-                {
-                    ref_label = static_ref
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .map(String::from);
-                    ref_image_path = Some(path_to_clean_string(&static_ref));
-                }
+            if let Some(static_ref) = static_refs.get(&slot.id) {
+                ref_label = static_ref
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(String::from);
+                ref_image_path = Some(path_to_clean_string(static_ref));
             }
         }
 
@@ -598,7 +591,7 @@ pub fn handle_studio_snapshot_cached(
             id: slot.id.clone(),
             role: slot.role,
             group: slot.group.clone(),
-            profile: profile_path_opt,
+            profile: slot.profile.clone(),
             target: slot.target.clone(),
             export: slot.export,
             output_rel_path: slot.output_rel_path.clone(),
@@ -606,7 +599,7 @@ pub fn handle_studio_snapshot_cached(
             depends_on: slot.depends_on.clone(),
             depth: slot.depth,
             is_anchor: slot.is_anchor,
-            estimated_anlas,
+            estimated_anlas: slot.estimated_anlas,
             selection,
             crop,
             publish_state: changes.publish_state(slot)?,

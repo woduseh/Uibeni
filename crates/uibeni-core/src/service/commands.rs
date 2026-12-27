@@ -358,10 +358,12 @@ service_commands! { ReviewCommand, ReviewAction, ReviewRequest, Summary;
         workspace_dir: String,
         slot_id: String,
         candidate_id: String,
+        require_unlocked: Option<bool>,
     },
     Lock("lock") {
         workspace_dir: String,
         all_staged: Option<bool>,
+        require_staged: Option<bool>,
         slot_id: Option<String>,
         slot_ids: Option<Vec<String>>,
         candidate_id: Option<String>,

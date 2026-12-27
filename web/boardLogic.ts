@@ -1,3 +1,4 @@
+import { dequal } from 'dequal/lite';
 import type {
   ReviewScope,
   SlotFilterKind,
@@ -9,6 +10,34 @@ import type {
 
 export function slotSelectionCandidateId(slot: StudioSlotView): string | null {
   return slot.selection.state === 'empty' ? null : slot.selection.candidate_id;
+}
+
+export function displayedCandidate(slot: StudioSlotView, previewId?: string | null) {
+  const selected = slotSelectionCandidateId(slot);
+  return (
+    (previewId && slot.candidates.find((candidate) => candidate.id === previewId)) ||
+    (selected && slot.candidates.find((candidate) => candidate.id === selected)) ||
+    slot.candidates[0] ||
+    null
+  );
+}
+
+// IPC recreates every object, even for a queue-only update. Compare the full slot
+// including recipes so a reused card and the inspector always see the same data.
+export function reconcileSnapshot(prev: StudioSnapshot | null, next: StudioSnapshot) {
+  if (!prev || !isSameWorkspaceDir(prev.workspace_dir, next.workspace_dir)) return next;
+  const old = new Map(prev.slots.map((slot) => [slot.id, slot]));
+  const slots = next.slots.map((slot) => {
+    const prior = old.get(slot.id);
+    return prior && dequal(prior, slot) ? prior : slot;
+  });
+  const sameSlots =
+    slots.length === prev.slots.length && slots.every((s, i) => s === prev.slots[i]);
+  return {
+    ...next,
+    slots: sameSlots ? prev.slots : slots,
+    axes: dequal(prev.axes, next.axes) ? prev.axes : next.axes,
+  };
 }
 
 interface CandidateLink {
@@ -374,6 +403,7 @@ export interface MatrixRowProgress {
 export interface MatrixLayout {
   visibleRows: string[];
   visibleCols: string[];
+  navigationRows: StudioSlotView[][];
   cellMap: Map<string, StudioSlotView[]>;
   rowAnchorByKey: Map<string, StudioSlotView>;
   rowProgressByKey: Map<string, MatrixRowProgress>;
@@ -438,9 +468,15 @@ export function buildMatrixLayout(
     return null;
   }
 
+  const navigationRows = visibleRows.map((row) =>
+    visibleCols.flatMap((col) => cellMap.get(`${row}\u0000${col}`) ?? []),
+  );
+  if (standalone.length > 0) navigationRows.push(sectionOrder(standalone));
+
   return {
     visibleRows,
     visibleCols,
+    navigationRows,
     cellMap,
     rowAnchorByKey,
     rowProgressByKey,
@@ -448,37 +484,24 @@ export function buildMatrixLayout(
   };
 }
 
+export function sectionOrder(slots: StudioSlotView[]) {
+  const sections = buildSlotSections(slots);
+  return sections.length ? sections.flatMap((section) => section.slots) : slots;
+}
+
 export function navigateBoardKey(
   direction: 'up' | 'down' | 'left' | 'right',
   focusedSlotId: string | null,
   filteredSlots: StudioSlotView[],
   matrixLayout: MatrixLayout | null,
+  gridColumns = 1,
 ): string | null {
   if (filteredSlots.length === 0) return null;
-  if (!focusedSlotId) {
-    return filteredSlots[0]?.id ?? null;
-  }
+  if (!focusedSlotId)
+    return matrixLayout?.navigationRows[0]?.[0]?.id ?? filteredSlots[0]?.id ?? null;
 
   if (matrixLayout) {
-    const rows = matrixLayout.visibleRows;
-    const cols = matrixLayout.visibleCols;
-    const gridRows: StudioSlotView[][] = [];
-    for (const rv of rows) {
-      const rowSlots: StudioSlotView[] = [];
-      for (const cv of cols) {
-        const list = matrixLayout.cellMap.get(`${rv}\u0000${cv}`);
-        if (list && list.length > 0) {
-          rowSlots.push(...list);
-        }
-      }
-      if (rowSlots.length > 0) {
-        gridRows.push(rowSlots);
-      }
-    }
-    if (matrixLayout.standalone.length > 0) {
-      gridRows.push(matrixLayout.standalone);
-    }
-
+    const gridRows = matrixLayout.navigationRows;
     let rIdx = -1;
     let cIdx = -1;
     for (let r = 0; r < gridRows.length; r += 1) {
@@ -516,6 +539,12 @@ export function navigateBoardKey(
   const idx = filteredSlots.findIndex((s) => s.id === focusedSlotId);
   if (idx < 0) return filteredSlots[0]?.id ?? null;
   const delta = direction === 'right' || direction === 'down' ? 1 : -1;
+  if (gridColumns > 1 && (direction === 'up' || direction === 'down')) {
+    const rows = Math.ceil(filteredSlots.length / gridColumns);
+    const row = (Math.floor(idx / gridColumns) + delta + rows) % rows;
+    const target = Math.min(row * gridColumns + (idx % gridColumns), filteredSlots.length - 1);
+    return filteredSlots[target].id;
+  }
   const next = (idx + delta + filteredSlots.length) % filteredSlots.length;
   return filteredSlots[next]?.id ?? focusedSlotId;
 }
