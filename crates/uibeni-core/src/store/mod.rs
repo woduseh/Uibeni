@@ -550,6 +550,7 @@ pub struct ReviewDecisionTxInput {
     pub rejects: BTreeMap<String, Vec<String>>,
     pub picks: BTreeMap<String, String>,
     pub locks: BTreeMap<String, String>,
+    pub require_staged: bool,
     pub crops: BTreeMap<String, Option<CropRect>>,
     pub reroll_slots: Vec<String>,
     pub reroll_jobs: Vec<NewJobInput>,
@@ -573,6 +574,7 @@ pub struct AtelierStore {
     pub(super) conn: Connection,
 }
 
+#[derive(Default)]
 pub struct StudioSnapshotBundle {
     pub studio_rev: i64,
     pub selections: BTreeMap<String, SelectionRecord>,
@@ -725,6 +727,10 @@ impl AtelierStore {
     }
 
     pub fn studio_db_fingerprint(&self) -> Result<String> {
+        Ok(self.studio_revision_and_fingerprint()?.1)
+    }
+
+    pub(crate) fn studio_revision_and_fingerprint(&self) -> Result<(i64, String)> {
         let now = now_epoch_ms();
         let (rev, paused, lease_sig): (i64, String, String) = self.conn.query_row(
             "SELECT
@@ -734,28 +740,40 @@ impl AtelierStore {
             params![now],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )?;
-        Ok(format!("r:{rev}|p:{paused}|l:{lease_sig}"))
+        Ok((rev, format!("r:{rev}|p:{paused}|l:{lease_sig}")))
     }
 
     pub fn read_snapshot_bundle(&self) -> Result<StudioSnapshotBundle> {
+        self.begin_read_snapshot()?.studio_bundle()
+    }
+
+    pub(crate) fn begin_read_snapshot(&self) -> Result<ReadSnapshot<'_>> {
         self.conn.execute_batch("BEGIN DEFERRED")?;
-        struct ReadTxGuard<'a>(&'a Connection);
-        impl Drop for ReadTxGuard<'_> {
-            fn drop(&mut self) {
-                let _ = self.0.execute_batch("ROLLBACK");
-            }
-        }
-        let _guard = ReadTxGuard(&self.conn);
+        Ok(ReadSnapshot(self))
+    }
+}
+
+pub(crate) struct ReadSnapshot<'a>(&'a AtelierStore);
+
+impl Drop for ReadSnapshot<'_> {
+    fn drop(&mut self) {
+        let _ = self.0.conn.execute_batch("ROLLBACK");
+    }
+}
+
+impl ReadSnapshot<'_> {
+    pub(crate) fn studio_bundle(&self) -> Result<StudioSnapshotBundle> {
+        let store = self.0;
         Ok(StudioSnapshotBundle {
-            studio_rev: self.studio_rev()?,
-            selections: self.list_selections()?,
-            active_and_uncertain: self.list_active_and_uncertain_jobs()?,
-            recent_jobs: self.list_recent_jobs(30)?,
-            queue_counts: self.queue_counts(None)?,
-            paused: self.is_paused()?,
-            lease: self.read_lease()?,
-            all_candidates: self.list_all_candidates(false)?,
-            rejected_counts: self.rejected_counts_by_slot()?,
+            studio_rev: store.studio_rev()?,
+            selections: store.list_selections()?,
+            active_and_uncertain: store.list_active_and_uncertain_jobs()?,
+            recent_jobs: store.list_recent_jobs(30)?,
+            queue_counts: store.queue_counts(None)?,
+            paused: store.is_paused()?,
+            lease: store.read_lease()?,
+            all_candidates: store.list_all_candidates(false)?,
+            rejected_counts: store.rejected_counts_by_slot()?,
         })
     }
 }
@@ -1841,6 +1859,27 @@ mod tests {
             rw.get_job("j_bad").unwrap().unwrap().status,
             JobStatus::Failed
         );
+    }
+
+    #[test]
+    fn ledger_and_candidates_share_one_wal_snapshot_while_another_client_writes() {
+        let dir = tempdir().unwrap();
+        let mut writer = AtelierStore::open(dir.path()).unwrap();
+        let reader = AtelierStore::open_read_only(dir.path()).unwrap().unwrap();
+        {
+            let read = reader.begin_read_snapshot().unwrap();
+            assert!(reader.load_export_ledger("bot").unwrap().is_empty());
+            writer
+                .insert_candidate_standalone(&sample_candidate("new", "Hero"))
+                .unwrap();
+            writer.stage_pick("Hero", "new").unwrap();
+            let before = read.studio_bundle().unwrap();
+            assert!(before.all_candidates.is_empty());
+            assert!(before.selections.is_empty());
+        }
+        let after = reader.read_snapshot_bundle().unwrap();
+        assert_eq!(after.all_candidates["Hero"][0].id, "new");
+        assert_eq!(after.selections["Hero"].state.candidate_id(), Some("new"));
     }
 
     #[test]

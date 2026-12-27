@@ -22,7 +22,11 @@ export function useReviewShortcuts(
       const key = event.key.toLowerCase();
       if (key !== 'escape') {
         if (target?.isContentEditable || target?.closest('input, textarea, select')) return;
-        if (key === 'enter' && target?.closest('button, a, [role="button"], [role="tab"]')) return;
+        if (
+          (key === 'enter' || event.code === 'Space') &&
+          target?.closest('button, a, [role="button"], [role="tab"]')
+        )
+          return;
       }
       if (event.repeat && !key.startsWith('arrow')) return;
       onKey.current(key, event);

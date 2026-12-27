@@ -53,6 +53,46 @@ const ONE: &str = "slots: [{id: A, output_path: assets/A.png}]";
 const TWO: &str = "slots: [{id: A, output_path: assets/A.png}, {id: B, output_path: assets/B.png}]";
 
 #[test]
+fn locking_a_staged_subset_updates_provenance_without_reencoding_cropped_outputs() {
+    use uibeni_core::store::{AtelierStore, CropRect, ReviewDecisionTxInput};
+
+    let dir = atelier();
+    let ws = dir.path().join("ws");
+    manifest(&ws, TWO);
+    stage(&ws, "A", 50);
+    stage(&ws, "B", 90);
+    let mut store = AtelierStore::open(&ws).unwrap();
+    let crop = CropRect {
+        x: 0.25,
+        y: 0.,
+        w: 0.5,
+        h: 1.,
+    };
+    store.set_slot_crop("A", Some(crop.clone())).unwrap();
+    let first = export_workspace(&ws, &opts()).unwrap();
+    let a = first.items.iter().find(|i| i.slot_id == "A").unwrap();
+    store
+        .apply_review_decision(&ReviewDecisionTxInput {
+            locks: [("A".into(), a.candidate_id.clone())].into(),
+            require_staged: true,
+            ..Default::default()
+        })
+        .unwrap();
+    let locked = export_workspace(&ws, &ExportOptions::default()).unwrap();
+    assert_eq!(locked.skipped_staged_count, 1);
+    assert_eq!(locked.unchanged_count, 1);
+    assert_eq!(locked.items[0].candidate_id, a.candidate_id);
+    assert_eq!(locked.items[0].selection_state, "locked");
+    assert_eq!(export_workspace(&ws, &opts()).unwrap().unchanged_count, 2);
+    let lock: AtelierLockfile =
+        from_yaml_str(&fs::read_to_string(ws.join(LOCKFILE_FILENAME)).unwrap()).unwrap();
+    assert_eq!(lock.slots["A"].selection_state, "locked");
+    assert_eq!(lock.slots["A"].crop, Some(crop));
+    assert_eq!(lock.slots["B"].selection_state, "staged");
+    assert_eq!(inspect_workspace(&ws).unwrap().verified_outputs, 2);
+}
+
+#[test]
 fn new_relative_target_keeps_its_key_and_external_edits_survive_force_and_prune() {
     let dir = atelier();
     let ws = dir.path().join("ws");

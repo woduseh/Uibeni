@@ -25,6 +25,11 @@ export interface StudioEventHandlers {
   onThumbsReady?: (payload: { workspaceDir: string; thumbs: ThumbsReadyItem[] }) => void;
 }
 
+interface BatchLockResult {
+  locked_count: number;
+  promoted_waiting_jobs: number;
+}
+
 export interface StudioClient {
   readonly isDesktop: boolean;
   getInitialWorkspace(): Promise<string | null>;
@@ -38,9 +43,8 @@ export interface StudioClient {
   ): Promise<{ workspace_dir: string; manifest_path: string }>;
   stagePick(workspaceDir: string, slotId: string, candidateId: string): Promise<void>;
   lockPick(workspaceDir: string, slotId: string, candidateId: string): Promise<void>;
-  lockAllStaged(
-    workspaceDir: string,
-  ): Promise<{ locked_count: number; promoted_waiting_jobs: number }>;
+  lockSelectedStaged(workspaceDir: string, locks: Record<string, string>): Promise<BatchLockResult>;
+  lockAllStaged(workspaceDir: string): Promise<BatchLockResult>;
   unlockSlot(workspaceDir: string, slotId: string): Promise<void>;
   setSlotCrop(workspaceDir: string, slotId: string, crop: CropRect | null): Promise<void>;
   setCropBatch(
@@ -112,6 +116,7 @@ export class TauriStudioClient implements StudioClient {
       workspace_dir: workspaceDir,
       slot_id: slotId,
       candidate_id: candidateId,
+      require_unlocked: true,
     });
   }
 
@@ -124,11 +129,21 @@ export class TauriStudioClient implements StudioClient {
     });
   }
 
+  lockSelectedStaged(workspaceDir: string, locks: Record<string, string>) {
+    return rpc<BatchLockResult>('review', {
+      action: 'lock',
+      workspace_dir: workspaceDir,
+      locks,
+      require_staged: true,
+    });
+  }
+
   lockAllStaged(workspaceDir: string) {
-    return rpc<{ locked_count: number; promoted_waiting_jobs: number }>('review', {
+    return rpc<BatchLockResult>('review', {
       action: 'lock',
       workspace_dir: workspaceDir,
       all_staged: true,
+      require_staged: true,
     });
   }
 

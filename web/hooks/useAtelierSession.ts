@@ -24,6 +24,8 @@ export interface UseAtelierSessionOptions {
   onWorkspaceSwitched?: () => void;
 }
 
+export type AtelierSession = ReturnType<typeof useAtelierSession>;
+
 export function useAtelierSession({ client, onWorkspaceSwitched }: UseAtelierSessionOptions) {
   const [maxAnlas, setMaxAnlas] = useState(0);
 
@@ -45,6 +47,7 @@ export function useAtelierSession({ client, onWorkspaceSwitched }: UseAtelierSes
     setSnapshot,
     recentWorkspaces,
     loading,
+    switching,
     statusMessage,
     setStatusMessage,
     errorMessage,
@@ -97,6 +100,14 @@ export function useAtelierSession({ client, onWorkspaceSwitched }: UseAtelierSes
     },
     [dismissToast, setStatusMessage],
   );
+
+  const modalToasts = errorMessage
+    ? [...toasts.slice(-2), { id: 'save-error', message: errorMessage, tone: 'warn' as const }]
+    : toasts;
+  function dismissModalToast(id: string) {
+    if (id === 'save-error') setErrorMessage(null);
+    else dismissToast(id);
+  }
 
   useEffect(() => {
     const timers = toastTimersRef.current;
@@ -212,25 +223,29 @@ export function useAtelierSession({ client, onWorkspaceSwitched }: UseAtelierSes
     async (slotIds: string[]) => {
       if (!snapshot || slotIds.length === 0) return false;
       const selected = new Set(slotIds);
-      const targets = snapshot.slots.filter(
-        (s) => selected.has(s.id) && s.selection.state === 'staged',
-      );
-      if (targets.length === 0) return false;
+      const targets = new Map<string, string>();
+      for (const slot of snapshot.slots) {
+        if (selected.has(slot.id) && slot.selection.state === 'staged') {
+          targets.set(slot.id, slot.selection.candidate_id);
+        }
+      }
+      if (targets.size === 0) return false;
       return mutate(
-        async (dir) => {
-          for (const slot of targets) {
-            if (!currentDir()) break;
-            if (slot.selection.state === 'staged') {
-              await client.lockPick(dir, slot.id, slot.selection.candidate_id);
-            }
+        (dir) => client.lockSelectedStaged(dir, Object.fromEntries(targets)),
+        ({ locked_count }) => {
+          if (locked_count !== targets.size) {
+            throw new Error(`선택한 ${targets.size}개 중 ${locked_count}개만 잠금이 확인됐어요.`);
           }
-        },
-        () => {
-          pushToast(`선택한 가승인 ${targets.length}개 슬롯을 최종 잠금했어요.`, { tone: 'ok' });
+          updateSlots((s) =>
+            s.selection.state === 'staged' && s.selection.candidate_id === targets.get(s.id)
+              ? { ...s, selection: { state: 'locked', candidate_id: s.selection.candidate_id } }
+              : s,
+          );
+          pushToast(`선택한 가승인 ${locked_count}개 슬롯을 최종 잠금했어요.`, { tone: 'ok' });
         },
       );
     },
-    [client, snapshot, currentDir, mutate, pushToast],
+    [client, snapshot, mutate, pushToast, updateSlots],
   );
 
   const unlockSlot = useCallback(
@@ -292,6 +307,14 @@ export function useAtelierSession({ client, onWorkspaceSwitched }: UseAtelierSes
       );
     },
     [client, mutate, pushToast],
+  );
+
+  const listRejected = useCallback(
+    (slotId: string) => {
+      const dir = currentDir();
+      return dir ? client.listRejected(dir, slotId) : Promise.resolve([]);
+    },
+    [client, currentDir],
   );
 
   const rejectCandidate = useCallback(
@@ -527,6 +550,7 @@ export function useAtelierSession({ client, onWorkspaceSwitched }: UseAtelierSes
     preflightLoading,
     preflightSummary,
     loading,
+    switching,
     busy,
     createWorkspace,
     statusMessage,
@@ -534,6 +558,8 @@ export function useAtelierSession({ client, onWorkspaceSwitched }: UseAtelierSes
     setErrorMessage,
     toasts,
     dismissToast,
+    modalToasts,
+    dismissModalToast,
     pushToast,
     refreshWorkspace,
     stageSlotCandidate,
@@ -544,6 +570,7 @@ export function useAtelierSession({ client, onWorkspaceSwitched }: UseAtelierSes
     rerollSlot,
     rejectCandidate,
     unrejectCandidate,
+    listRejected,
     saveCrop,
     saveCropBatch,
     runBatchEnqueue,

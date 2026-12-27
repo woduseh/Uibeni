@@ -14,10 +14,12 @@ use std::{
 use tauri::{AppHandle, Emitter, Manager, State, WebviewWindow};
 use uibeni_core::{
     cache::AtelierCache,
-    imgops::ensure_thumbnails_batch,
+    imgops::{ensure_thumbnails_batch, thumb_abs_path},
     paths::path_to_clean_string,
     rpc::{dispatch_rpc, dispatch_rpc_cached, RpcRequest},
-    service::{handle_studio_snapshot_cached, studio_db_fingerprint, studio_db_rev},
+    service::{
+        handle_studio_snapshot_cached, studio_db_fingerprint, studio_revision_and_fingerprint,
+    },
     store::UIBENI_RUNTIME_DIR,
 };
 
@@ -30,6 +32,11 @@ struct ActiveWatcher {
     _watcher: RecommendedWatcher,
 }
 
+struct PendingWatcher {
+    watcher: RecommendedWatcher,
+    changes: mpsc::Receiver<Vec<String>>,
+}
+
 type SelfTransitionsMap = HashMap<PathBuf, BTreeMap<i64, i64>>;
 
 struct StudioState {
@@ -37,7 +44,7 @@ struct StudioState {
     requested_snapshot: Mutex<u64>,
     cache: Arc<Mutex<AtelierCache>>,
     self_transitions: Arc<Mutex<SelfTransitionsMap>>,
-    thumbs_in_flight: Arc<Mutex<BTreeSet<String>>>,
+    thumbs_in_flight: Arc<Mutex<BTreeSet<PathBuf>>>,
     initial_workspace: Mutex<Option<String>>,
 }
 
@@ -127,8 +134,7 @@ pub(crate) fn normalize_watched_rel(root_canon: &Path, path: &Path) -> Option<St
         || rel.starts_with("refs/")
         || rel == ".uibeni/queue.db"
         || rel == ".uibeni/queue.db-wal"
-        || rel.starts_with(".uibeni/candidates/")
-        || rel.starts_with(".uibeni/sheets/");
+        || rel.starts_with(".uibeni/candidates/");
 
     if relevant {
         Some(rel.to_string())
@@ -232,7 +238,8 @@ pub(crate) fn should_emit_change(
         }
         return !changed.is_empty();
     }
-    if current_db_fp.is_some() && current_db_fp == *last_db_fp {
+    // The fingerprint can already include a commit newer than the displayed snapshot.
+    if current_db_fp.is_some() && current_db_fp == *last_db_fp && current_rev == *last_seen_rev {
         return false;
     }
     *last_db_fp = current_db_fp;
@@ -248,51 +255,12 @@ pub(crate) fn should_emit_change(
     true
 }
 
-fn ensure_watching(app: &AppHandle, state: &StudioState, workspace_dir: &str) {
-    let ws_path = Path::new(workspace_dir);
-    if !ws_path.is_dir() {
-        return;
-    }
-    let root_canon = canonical_or_raw(ws_path);
-
-    let mut guard = match state.watcher.lock() {
-        Ok(g) => g,
-        Err(_) => return,
-    };
-    if guard
-        .as_ref()
-        .is_some_and(|active| active.root_canon == root_canon)
-    {
-        return;
-    }
-    let prev_root = guard.take().map(|a| a.root_canon);
-
-    if let Some(old_root) = prev_root {
-        state
-            .cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear_workspace(&old_root);
-        state
-            .self_transitions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(&old_root);
-    }
-
-    let _ = app.asset_protocol_scope().allow_directory(ws_path, true);
-    let _ = app
-        .asset_protocol_scope()
-        .allow_directory(&root_canon, true);
-
+// Queue events while reading the first snapshot. A failed or superseded open drops
+// this watcher without disconnecting the workspace that is still on screen.
+fn prepare_watcher(root_canon: &Path) -> notify::Result<PendingWatcher> {
     let (tx, rx) = mpsc::channel::<Vec<String>>();
-    let dir_owned = clean_display_root(&root_canon);
-    let fp_root = root_canon.clone();
-    let app_handle = app.clone();
-    let self_transitions = Arc::clone(&state.self_transitions);
-
-    let watch_root = root_canon.clone();
-    let watcher_res = notify::recommended_watcher(move |res: notify::Result<Event>| {
+    let watch_root = root_canon.to_path_buf();
+    let mut watcher = notify::recommended_watcher(move |res: notify::Result<Event>| {
         let Ok(event) = res else { return };
         if !matches!(
             event.kind,
@@ -308,92 +276,135 @@ fn ensure_watching(app: &AppHandle, state: &StudioState, workspace_dir: &str) {
         if !normalized.is_empty() {
             let _ = tx.send(normalized);
         }
+    })?;
+    watcher.watch(root_canon, RecursiveMode::Recursive)?;
+    Ok(PendingWatcher {
+        watcher,
+        changes: rx,
+    })
+}
+
+fn activate_watcher(
+    app: &AppHandle,
+    state: &StudioState,
+    workspace_dir: &str,
+    root_canon: PathBuf,
+    pending: notify::Result<PendingWatcher>,
+    snapshot_rev: i64,
+) {
+    let mut guard = state.watcher.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(old) = guard.take() {
+        state
+            .cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear_workspace(&old.root_canon);
+        state
+            .self_transitions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&old.root_canon);
+    }
+
+    let _ = app
+        .asset_protocol_scope()
+        .allow_directory(Path::new(workspace_dir), true);
+    let _ = app
+        .asset_protocol_scope()
+        .allow_directory(&root_canon, true);
+    let Ok(PendingWatcher { watcher, changes }) = pending else {
+        return;
+    };
+    let dir_owned = clean_display_root(&root_canon);
+    let fp_root = root_canon.clone();
+    let app_handle = app.clone();
+    let self_transitions = Arc::clone(&state.self_transitions);
+    thread::spawn(move || {
+        let mut last_db_fp = studio_db_fingerprint(&fp_root).ok().flatten();
+        let mut last_seen_rev = Some(snapshot_rev);
+        run_debouncer_loop(
+            changes,
+            DEBOUNCE_WINDOW,
+            DEBOUNCE_MAX_WAIT,
+            move |changed| {
+                let (current_rev, current_db_fp) = studio_revision_and_fingerprint(&fp_root)
+                    .ok()
+                    .flatten()
+                    .unzip();
+                let transitions_snapshot = self_transitions
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&fp_root)
+                    .cloned()
+                    .unwrap_or_default();
+
+                if !should_emit_change(
+                    &changed,
+                    &mut last_db_fp,
+                    current_db_fp,
+                    &mut last_seen_rev,
+                    current_rev,
+                    &transitions_snapshot,
+                ) {
+                    return;
+                }
+                let _ = app_handle.emit(
+                    "atelier:changed",
+                    json!({
+                        "workspaceDir": dir_owned,
+                        "changedPaths": changed
+                    }),
+                );
+            },
+        );
     });
+    *guard = Some(ActiveWatcher {
+        root_canon,
+        _watcher: watcher,
+    });
+}
 
-    if let Ok(mut watcher) = watcher_res {
-        if watcher.watch(&root_canon, RecursiveMode::Recursive).is_ok() {
-            thread::spawn(move || {
-                let mut last_db_fp = studio_db_fingerprint(&fp_root).ok().flatten();
-                let mut last_seen_rev = studio_db_rev(&fp_root).ok().flatten();
-                run_debouncer_loop(rx, DEBOUNCE_WINDOW, DEBOUNCE_MAX_WAIT, move |changed| {
-                    let current_db_fp = studio_db_fingerprint(&fp_root).ok().flatten();
-                    let current_rev = studio_db_rev(&fp_root).ok().flatten();
-                    let transitions_snapshot = self_transitions
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .get(&fp_root)
-                        .cloned()
-                        .unwrap_or_default();
+struct ThumbnailBatch {
+    in_flight: Arc<Mutex<BTreeSet<PathBuf>>>,
+    runtime: PathBuf,
+    items: Vec<(String, PathBuf)>,
+}
 
-                    if !should_emit_change(
-                        &changed,
-                        &mut last_db_fp,
-                        current_db_fp,
-                        &mut last_seen_rev,
-                        current_rev,
-                        &transitions_snapshot,
-                    ) {
-                        return;
-                    }
-                    let _ = app_handle.emit(
-                        "atelier:changed",
-                        json!({
-                            "workspaceDir": dir_owned,
-                            "changedPaths": changed
-                        }),
-                    );
-                });
-            });
-            *guard = Some(ActiveWatcher {
-                root_canon,
-                _watcher: watcher,
-            });
+impl ThumbnailBatch {
+    fn claim(
+        in_flight: Arc<Mutex<BTreeSet<PathBuf>>>,
+        workspace_dir: &str,
+        mut items: Vec<(String, PathBuf)>,
+    ) -> Self {
+        // Identical images in separate workspaces still need separate thumbnails.
+        let runtime = Path::new(workspace_dir).join(UIBENI_RUNTIME_DIR);
+        {
+            let mut guard = in_flight.lock().unwrap_or_else(|e| e.into_inner());
+            items.retain(|(sha, _)| guard.insert(thumb_abs_path(&runtime, sha)));
+        }
+        Self {
+            in_flight,
+            runtime,
+            items,
         }
     }
 }
 
-fn spawn_missing_thumbnails(
-    app: AppHandle,
-    in_flight: Arc<Mutex<BTreeSet<String>>>,
-    workspace_dir: String,
-    missing: Vec<(String, PathBuf)>,
-) {
-    if missing.is_empty() {
-        return;
-    }
-    let todo: Vec<(String, PathBuf)> = {
-        let mut guard = in_flight.lock().unwrap_or_else(|e| e.into_inner());
-        let mut filtered = Vec::new();
-        for (sha, src) in missing {
-            if guard.insert(sha.clone()) {
-                filtered.push((sha, src));
-            }
+impl Drop for ThumbnailBatch {
+    fn drop(&mut self) {
+        let mut guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        for (sha, _) in &self.items {
+            guard.remove(&thumb_abs_path(&self.runtime, sha));
         }
-        filtered
-    };
-    if todo.is_empty() {
+    }
+}
+
+fn spawn_missing_thumbnails(app: AppHandle, workspace_dir: String, batch: ThumbnailBatch) {
+    if batch.items.is_empty() {
         return;
     }
-
-    let rt_dir = PathBuf::from(&workspace_dir).join(UIBENI_RUNTIME_DIR);
     thread::spawn(move || {
-        struct CleanupGuard {
-            in_flight: Arc<Mutex<BTreeSet<String>>>,
-            shas: Vec<String>,
-        }
-        impl Drop for CleanupGuard {
-            fn drop(&mut self) {
-                let mut guard = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
-                for sha in &self.shas {
-                    guard.remove(sha);
-                }
-            }
-        }
-
-        let shas: Vec<String> = todo.iter().map(|(s, _)| s.clone()).collect();
-        let _cleanup = CleanupGuard { in_flight, shas };
-
-        let built = ensure_thumbnails_batch(&rt_dir, &todo);
+        let built = ensure_thumbnails_batch(&batch.runtime, &batch.items);
         if built.is_empty() {
             return;
         }
@@ -416,55 +427,86 @@ fn spawn_missing_thumbnails(
     });
 }
 
-#[tauri::command]
-async fn rpc_dispatch(
+async fn load_snapshot(
     app: AppHandle,
-    state: State<'_, StudioState>,
-    request: RpcRequest,
+    state: &StudioState,
+    workspace_dir: String,
 ) -> Result<Value, String> {
-    let watch_dir = request.workspace_dir().map(String::from);
-    let snapshot_seq = matches!(request, RpcRequest::LoadStudioSnapshot { .. }).then(|| {
+    let seq = {
         let mut seq = state
             .requested_snapshot
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         *seq += 1;
         *seq
-    });
-    let optimistic_self = request.is_optimistic_self_edit();
+    };
+    let root = canonical_or_raw(Path::new(&workspace_dir));
+    let already_watching = state
+        .watcher
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .is_some_and(|active| active.root_canon == root);
+    let pending = (!already_watching).then(|| prepare_watcher(&root));
+    let cache = Arc::clone(&state.cache);
+    let dir_for_worker = workspace_dir.clone();
+    let (value, missing, rev) = tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let (snapshot, missing) =
+            handle_studio_snapshot_cached(Path::new(&dir_for_worker), &mut guard)?;
+        drop(guard);
+        let rev = snapshot.studio_rev;
+        Ok::<_, uibeni_core::error::UibeniError>((serde_json::to_value(snapshot)?, missing, rev))
+    })
+    .await
+    .map_err(|err| format!("worker thread error: {err}"))?
+    .map_err(|err| err.to_string())?;
 
-    let (value, missing_thumbs) = match request {
+    let clean_dir = clean_display_root(&root);
+    {
+        let latest = state
+            .requested_snapshot
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if seq != *latest {
+            return Ok(value);
+        }
+        if let Some(watcher) = pending {
+            activate_watcher(&app, state, &workspace_dir, root, watcher, rev);
+        }
+    }
+    if !missing.is_empty() {
+        let batch = ThumbnailBatch::claim(Arc::clone(&state.thumbs_in_flight), &clean_dir, missing);
+        spawn_missing_thumbnails(app, clean_dir, batch);
+    }
+    Ok(value)
+}
+
+#[tauri::command]
+async fn rpc_dispatch(
+    app: AppHandle,
+    state: State<'_, StudioState>,
+    request: RpcRequest,
+) -> Result<Value, String> {
+    match request {
         RpcRequest::LoadStudioSnapshot { workspace_dir } => {
-            let cache = Arc::clone(&state.cache);
-            let dir_for_worker = workspace_dir.clone();
-            tauri::async_runtime::spawn_blocking(move || {
-                let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
-                let (snapshot, missing) =
-                    handle_studio_snapshot_cached(Path::new(&dir_for_worker), &mut guard)?;
-                let val = serde_json::to_value(snapshot)?;
-                Ok::<(Value, Vec<(String, PathBuf)>), uibeni_core::error::UibeniError>((
-                    val, missing,
-                ))
-            })
-            .await
-            .map_err(|err| format!("worker thread error: {err}"))?
-            .map_err(|err| err.to_string())?
+            load_snapshot(app, &state, workspace_dir).await
         }
         RpcRequest::Plan(_) => {
             let cache = Arc::clone(&state.cache);
-            let val = tauri::async_runtime::spawn_blocking(move || {
+            tauri::async_runtime::spawn_blocking(move || {
                 let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
                 dispatch_rpc_cached(request, &mut guard)
             })
             .await
             .map_err(|err| format!("worker thread error: {err}"))?
-            .map_err(|err| err.to_string())?;
-            (val, Vec::new())
+            .map_err(|err| err.to_string())
         }
         other => {
             let transitions_bg = Arc::clone(&state.self_transitions);
-            let watch_dir_bg = watch_dir.clone();
-            let val = tauri::async_runtime::spawn_blocking(move || {
+            let optimistic_self = other.is_optimistic_self_edit();
+            let watch_dir_bg = other.workspace_dir().map(String::from);
+            tauri::async_runtime::spawn_blocking(move || {
                 let val = dispatch_rpc(other)?;
                 if optimistic_self {
                     if let Some(ref dir) = watch_dir_bg {
@@ -487,35 +529,9 @@ async fn rpc_dispatch(
             })
             .await
             .map_err(|err| format!("worker thread error: {err}"))?
-            .map_err(|err| err.to_string())?;
-            (val, Vec::new())
-        }
-    };
-
-    if let Some(ref dir) = watch_dir {
-        let root_canon = canonical_or_raw(Path::new(dir));
-        let clean_dir = clean_display_root(&root_canon);
-        if let Some(seq) = snapshot_seq {
-            let latest = state
-                .requested_snapshot
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            if seq != *latest {
-                return Ok(value);
-            }
-            ensure_watching(&app, &state, dir);
-        }
-        if !missing_thumbs.is_empty() {
-            spawn_missing_thumbnails(
-                app.clone(),
-                Arc::clone(&state.thumbs_in_flight),
-                clean_dir,
-                missing_thumbs,
-            );
+            .map_err(|err| err.to_string())
         }
     }
-
-    Ok(value)
 }
 
 #[tauri::command]
@@ -601,6 +617,50 @@ mod tests {
             normalize_watched_rel(root, Path::new(r"C:\Work\HinanoAtelier2\uibeni.yaml")),
             None
         );
+        for rel in [".uibeni/sheets/review.png", ".uibeni/thumbs/abc.webp"] {
+            assert_eq!(normalize_watched_rel(root, &root.join(rel)), None);
+        }
+    }
+
+    #[test]
+    fn thumbnail_claims_cover_only_the_same_workspace_and_release_on_drop() {
+        let in_flight = Arc::new(Mutex::new(BTreeSet::new()));
+        let claim = |dir| {
+            ThumbnailBatch::claim(
+                Arc::clone(&in_flight),
+                dir,
+                vec![("a1b2".to_string(), PathBuf::from("candidate.png"))],
+            )
+        };
+        let first = claim("alpha");
+        assert_eq!(first.items.len(), 1);
+        assert!(claim("alpha").items.is_empty());
+        let second = claim("beta");
+        assert_eq!(second.items.len(), 1);
+        drop(first);
+        assert!(claim("beta").items.is_empty());
+        assert_eq!(claim("alpha").items.len(), 1);
+        drop(second);
+        assert!(in_flight.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn queued_commit_after_snapshot_is_emitted_even_if_initial_fingerprint_includes_it() {
+        let mut last_fp = Some("r:6|p:0|l:none".to_owned());
+        let mut last_rev = Some(5);
+        let mut queued = || {
+            should_emit_change(
+                &[".uibeni/queue.db-wal".to_string()],
+                &mut last_fp,
+                Some("r:6|p:0|l:none".to_owned()),
+                &mut last_rev,
+                Some(6),
+                &BTreeMap::new(),
+            )
+        };
+        assert!(queued());
+        assert!(!queued());
+        assert_eq!(last_rev, Some(6));
     }
 
     #[test]

@@ -22,8 +22,8 @@ pub use review::{
 };
 pub use studio::{
     gc_workspace, handle_list_rejected, handle_studio_snapshot, handle_studio_snapshot_cached,
-    studio_db_fingerprint, studio_db_rev, GcReport, StudioCandidateView, StudioQueueSummary,
-    StudioSlotView, StudioSnapshot,
+    studio_db_fingerprint, studio_db_rev, studio_revision_and_fingerprint, GcReport,
+    StudioCandidateView, StudioQueueSummary, StudioSlotView, StudioSnapshot,
 };
 
 use crate::{

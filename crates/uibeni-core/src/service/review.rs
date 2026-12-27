@@ -12,8 +12,8 @@ use crate::{
     planner::resolve_slot_plan,
     sheet::{build_contact_sheet, build_mega_contact_sheets},
     store::{
-        AtelierStore, CropRect, JobParamsOverride, QueueCounts, ReviewDecisionTxInput,
-        UIBENI_RUNTIME_DIR,
+        AtelierStore, CandidateRecord, CropRect, JobParamsOverride, QueueCounts,
+        ReviewDecisionTxInput, SelectionRecord, UIBENI_RUNTIME_DIR,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -59,6 +59,9 @@ pub struct ReviewRequest {
     pub profile: Option<String>,
     #[serde(default)]
     pub all_staged: Option<bool>,
+    #[serde(default)]
+    pub require_staged: Option<bool>,
+    pub require_unlocked: Option<bool>,
     #[serde(default)]
     pub all_locked: Option<bool>,
     #[serde(default)]
@@ -138,8 +141,54 @@ fn affected_slots(
     Ok(affected)
 }
 
+// A page can depend on candidates in other slots. Fetch those parents and the current
+// anchor winners by ID instead of reading every recipe in the workspace.
+fn page_candidates(
+    store: &AtelierStore,
+    ids: &[String],
+    selections: &BTreeMap<String, SelectionRecord>,
+    include_rejected: bool,
+) -> Result<BTreeMap<String, Vec<CandidateRecord>>> {
+    let mut by_slot = store.list_candidates_for_slots(ids, include_rejected)?;
+    let mut seen: BTreeSet<_> = by_slot.values().flatten().map(|c| c.id.clone()).collect();
+    let mut collect = |candidate: &CandidateRecord, pending: &mut Vec<String>| {
+        let anchors = super::changes::anchor_inputs(candidate)
+            .iter()
+            .filter_map(|input| {
+                let slot_id = input.get("slot_id")?.as_str()?;
+                selections.get(slot_id)?.state.candidate_id()
+            });
+        for id in candidate
+            .parent_candidate_id
+            .as_deref()
+            .into_iter()
+            .chain(anchors)
+        {
+            if seen.insert(id.to_owned()) {
+                pending.push(id.to_owned());
+            }
+        }
+    };
+    let mut pending = Vec::new();
+    for candidate in by_slot.values().flatten() {
+        collect(candidate, &mut pending);
+    }
+    while !pending.is_empty() {
+        let related = store.candidates_by_ids(&pending, include_rejected)?;
+        pending.clear();
+        for candidate in related.into_values() {
+            collect(&candidate, &mut pending);
+            by_slot
+                .entry(candidate.slot_id.clone())
+                .or_default()
+                .push(candidate);
+        }
+    }
+    Ok(by_slot)
+}
+
 pub fn review_summary(req: &ReviewRequest) -> Result<Value> {
-    use super::changes::{load_ledgers, ChangeIndex, PublishState};
+    use super::changes::{ChangeIndex, Ledgers, PublishState};
     let ws = Path::new(&req.workspace_dir);
     let manifest = load_manifest(ws)?;
     let mut plan = resolve_slot_plan(&manifest)?;
@@ -179,33 +228,38 @@ pub fn review_summary(req: &ReviewRequest) -> Result<Value> {
             matches && impact.as_ref().is_none_or(|ids| ids.contains(&slot.id))
         })
         .collect();
+    // Only changed_only needs the ledger and candidate history to decide membership.
+    let mut total = 0;
+    let slots = if changed_only {
+        slots.as_slice()
+    } else {
+        total = slots.len();
+        let start = offset.min(total);
+        let count = req.limit.unwrap_or(total).min(total - start);
+        &slots[start..start + count]
+    };
     let rt_clean_path = PathBuf::from(clean_display_path(ws)).join(UIBENI_RUNTIME_DIR);
     let store = AtelierStore::open_read_only(ws)?;
-    let ledgers = load_ledgers(ws, &manifest, store.as_ref())?;
+    let mut ledgers = Ledgers::new(ws, &manifest);
     let (selections, counts, last_errors, candidates) = if let Some(store) = &store {
+        let _read = store.begin_read_snapshot()?;
+        ledgers.load(store)?;
         let include_rejected = req.include_rejected.unwrap_or(false);
-        let candidates = if slots.len() == plan.slots.len() || changed_only {
+        let selections = store.list_selections()?;
+        let candidates = if slots.len() == plan.slots.len() {
             store.list_all_candidates(include_rejected)?
         } else {
             let ids: Vec<_> = slots.iter().map(|s| s.id.clone()).collect();
-            let filtered = store.list_candidates_for_slots(&ids, include_rejected)?;
-            if filtered.values().flatten().any(|c| {
-                c.parent_candidate_id.is_some()
-                    || c.recipe
-                        .as_ref()
-                        .and_then(|r| r.get("anchor_inputs"))
-                        .and_then(|v| v.as_array())
-                        .is_some_and(|refs| !refs.is_empty())
-            }) {
-                store.list_all_candidates(include_rejected)?
-            } else {
-                filtered
-            }
+            page_candidates(store, &ids, &selections, include_rejected)?
+        };
+        let error_slot = match slots {
+            [slot] => Some(slot.id.as_str()),
+            _ => None,
         };
         (
-            store.list_selections()?,
+            selections,
             store.queue_counts(None)?,
-            store.latest_error_jobs_by_slot(req.slot_id.as_deref())?,
+            store.latest_error_jobs_by_slot(error_slot)?,
             candidates,
         )
     } else {
@@ -216,9 +270,8 @@ pub fn review_summary(req: &ReviewRequest) -> Result<Value> {
             BTreeMap::new(),
         )
     };
-    let changes = ChangeIndex::new(ws, &manifest, &ledgers, &selections, &candidates);
+    let changes = ChangeIndex::new(&manifest, &ledgers, &selections, &candidates);
     let mut rows = Vec::new();
-    let mut total = 0;
     for slot in slots {
         let selection = selections
             .get(&slot.id)
@@ -226,16 +279,18 @@ pub fn review_summary(req: &ReviewRequest) -> Result<Value> {
             .unwrap_or(&SelectionState::Empty);
         let publish = changes.publish_state(slot)?;
         let anchor_changed = changes.anchor_changed(&slot.id);
-        if changed_only
-            && publish != Some(PublishState::Changed)
-            && !(publish == Some(PublishState::Unpublished) && selection.candidate_id().is_some())
-            && anchor_changed != Some(true)
-        {
-            continue;
-        }
-        total += 1;
-        if total <= offset || req.limit.is_some_and(|n| rows.len() >= n) {
-            continue;
+        if changed_only {
+            if publish != Some(PublishState::Changed)
+                && !(publish == Some(PublishState::Unpublished)
+                    && selection.candidate_id().is_some())
+                && anchor_changed != Some(true)
+            {
+                continue;
+            }
+            total += 1;
+            if total <= offset || req.limit.is_some_and(|n| rows.len() >= n) {
+                continue;
+            }
         }
         let cands = candidates
             .get(&slot.id)
@@ -436,7 +491,11 @@ pub fn handle_review(
             let mut store = AtelierStore::open(ws)?;
             let prev_studio_rev = store.studio_rev()?;
             let resolved_cid = resolve_candidate_id_or_badge(&store, slot_id, raw_cid)?;
-            let (selection, promoted) = store.stage_pick(slot_id, &resolved_cid)?;
+            let (selection, promoted) = store.stage_pick_guarded(
+                slot_id,
+                &resolved_cid,
+                req.require_unlocked.unwrap_or(false),
+            )?;
             let studio_rev = store.studio_rev()?;
             let worker_started = if promoted > 0 && !store.is_paused()? {
                 launch_worker(ws, runtime, launcher)?
@@ -617,6 +676,7 @@ fn handle_review_lock(
     let prev_studio_rev = store.studio_rev()?;
     let tx_out = store.apply_review_decision(&ReviewDecisionTxInput {
         locks: locks_map,
+        require_staged: req.require_staged.unwrap_or(false),
         crops: crops_map,
         ..Default::default()
     })?;
@@ -837,6 +897,7 @@ fn handle_review_decide(
         rejects: req.rejects.clone().unwrap_or_default(),
         picks: req.picks.clone().unwrap_or_default(),
         locks: req.locks.clone().unwrap_or_default(),
+        require_staged: false,
         crops: req.crops.clone().unwrap_or_default(),
         reroll_slots: reroll_list,
         reroll_jobs: prepared_reroll

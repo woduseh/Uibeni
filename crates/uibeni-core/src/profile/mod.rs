@@ -12,7 +12,8 @@ pub use comfyui::{
 };
 pub use inputs::resolve_profile_graph;
 pub(crate) use inputs::{
-    compile_slot, compile_slot_with_override, finish_selected_graph, NativeSpec,
+    compile_slot, compile_slot_with_override, finish_selected_graph, resolve_profile_graph_with,
+    NativeSpec,
 };
 pub use novelai::{
     apply_novelai_params_override, estimate_novelai_anlas, lint_novelai_spec,

@@ -1,6 +1,6 @@
 {
   "name": "uibeni",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -17,6 +17,7 @@
   },
   "dependencies": {
     "@tauri-apps/api": "^2.5.0",
+    "dequal": "^2.0.3",
     "lucide-react": "^0.511.0",
     "pretendard": "^1.3.9",
     "react": "^19.1.0",
