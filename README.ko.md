@@ -2,70 +2,32 @@
 
 [English](README.md) · **한국어**
 
-NovelAI(V4.5/V5+)와 ComfyUI(Anima·Illustrious/ILXL 등)에 네이티브 직결해 RisuAI(v2026.12 `.charx`·`.risum`·`.risup`·쇼케이스 키트)와 Uimori 1.x(`v1.0.0-rc.1+`) 네이티브 콘텐츠(`native-work-v1`·`native-persona-v1`·`native-module-v1`·`theme-asset`)용 캐릭터·배경·CG·아이콘·배너 에셋을 생성·검수·배포하는 Windows 네이티브 Rust + Tauri v2 화실이자 초경량 5-Tool CLI·MCP 도구입니다.
+우이베니는 NovelAI와 ComfyUI로 캐릭터·배경·CG·아이콘을 만들고, 후보를 비교해 RisuAI와 Uimori에서 쓸 이미지로 내보내는 Windows용 화실입니다. Studio, CLI, MCP 서버가 같은 공방의 생성 큐와 선정 기록을 공유합니다.
 
-- **평문 슬롯 공방 & 멀티 타겟 배포**: `uibeni.yaml`과 백엔드 네이티브 프로필(`profiles/`)·워크플로(`workflows/`)를 평문으로 관리하고, 실행 큐·후보 원본은 `.uibeni/`에 격리합니다. 단일 `target:`은 물론 이름 붙은 `targets:` 맵으로 언팩된 `.charx` 봇 폴더·`.risum` 모듈 폴더·Uimori 에셋 스테이징 폴더·쇼케이스 폴더에 WebP·PNG·JPEG(한국어·공백 파일명 포함)로 동시 증분 배포하며, 내부 일관성 고정용 `role: reference`(`export: false`) 앵커 슬롯을 지원합니다.
-- **다중 규칙 슬롯 플래너(DAG) & 백엔드 네이티브 스펙**: 복장×감정 매트릭스, 다중 1D 축(배경·단독 CG·스탠딩), 단건 슬롯과 `@winner(<slot_id>)` 의존성을 정적 검증하고, 규칙·예외·슬롯 단위의 인라인 `params:` 오버라이드와 프롬프트·바인딩 드라이런(`uibeni plan --explain`)을 제공합니다. NovelAI V5+ 다인물 최대 22 캐릭터(`nai-diffusion-4*`는 6명), High/Medium Effort(`nai-diffusion-5-full`·`nai-diffusion-5-full-medium`·`nai-diffusion-5-curated`) Precise Reference(97개 해상도 버킷 중앙 크롭·`multipart/form-data` 캐시 참조·강도 0–5), ComfyUI UI/API 워크플로 `@title(<Node Title>).inputs.<field>` 바인딩을 지원합니다.
-- **창작 에이전트 자율성 & 열린 패스스루**: 고정 절차 없이 필요한 도구부터 바로 호출할 수 있으며, NovelAI `extra_params` 열린 패스스루(`null` 지정 시 기본 키 제거, V5+ 전방 호환), 파일 수정 없는 일회성 `vars_override`·`bindings_override` 실험, 기본 1턴 인라인 이미지 비교 시트(`contact_sheet`·`inspect`), `lock`/`unlock`/`unstage`/`decide`/`gc`, 비율 왜곡 없는 외부 보정 편입(`prepare_edit` → `ingest`, 기본 `canvas_fit: cover`)까지 에이전트가 제약 없이 주도합니다. 기본 `nai-v5` 스타터는 0 Anlas이며 `max_anlas`·`max_images`는 지정 시에만 선택 가드로 작동합니다.
-- **단일 SQLite WAL 동기화 스튜디오**: 별도 로컬 HTTP/SSE 포트나 이중 진행률 파일 없이 SQLite WAL `notify` 감시와 `StudioSnapshot` 단일 경로로 CLI·MCP·Tauri 스튜디오가 실시간 동기화되며, 2D 매트릭스와 다중 1D 축 섹션 그룹 보드·`REF`/와이프/어니언 비교 라이트박스·프레이밍 크롭을 지원합니다.
+- **공방**에서 슬롯 하나는 최종 이미지 한 자리를 뜻합니다. `uibeni.yaml`에 복장×감정 조합이나 단독 슬롯을 정의하고 `profiles/*.yaml`과 `workflows/*.json`에서 생성 조건을 편집합니다.
+- **검수**할 때는 후보를 가승인(`staged`)하거나 최종 잠금(`locked`)하고 크롭을 정합니다. 다른 슬롯에서 `@winner(<slot_id>)`로 선정본을 참조할 수 있습니다. `role: reference`는 기본적으로 내보내기에서 빠집니다.
+- **내보내기**는 선택한 이미지를 가공해 로컬 폴더에 저장합니다. RisuAI 패키지 제본과 Uimori 서재 업로드는 [별도 단계](#risuai--uimori-연동)입니다.
 
-## 주요 구성
+## 설치와 실행
 
-- **`crates/uibeni-core`**: 매니페스트·멀티 타겟 플래너(DAG), NovelAI·ComfyUI 네이티브 실행 워커, 증분 배포 코덱, 단일 태그드 커맨드·RPC 엔진.
-- **`crates/uibeni-cli` (`uibeni.exe`)**: 터미널 CLI(`init`, `plan`, `status`, `doctor`, `export`, `schema`, `call`, `ingest`, `lock`/`unlock`, `gc`, `auth`), 5-Tool stdio MCP 서버(`uibeni mcp`), 분리 큐 워커(`uibeni worker`).
-- **`src-tauri` (`uibeni-studio.exe`) + `web/`**: Tauri v2 + React 19 + TypeScript 검수·선별 스튜디오.
-
-## RisuAI · Uimori 연동 (Uimori 1.x / RisuAI v2026.12)
-
-우이베니는 하위 앱의 JSON·YAML·로어북 스키마를 추측 생성하지 않고, 지정된 타겟 경로에 크롭·리사이즈·메타데이터 제거된 이미지와 `uibeni.lock.yaml`만 원자적으로 기록합니다.
-
-- **Uimori 1.x 네이티브 콘텐츠 & 테마 (`v1.0.0-rc.1+`, DB 스키마 31, `.uimori` v1–v9)**: `uibeni_export`가 반환하는 `items[]`(`abs_path`·`output_rel_path`·`asset_stem`·`has_alpha`·`mime`)의 `abs_path`는 UNC(`\\?\`)·`..`가 제거된 정규화 로컬 절대경로로, Uimori MCP `resource_save(action="asset_upload" | "asset_upload_batch", assetKind="work-image" | "theme-asset", filePath=...)`(배치 1회 최대 64개, 단일 리비전 +1·단일 `undo` 스냅샷, `expectedRevision` 선택)에 곧바로 전달할 수 있습니다. WebP 출력은 Uimori가 재압축 없이 그대로 저장하며(PNG/JPEG는 q=90 WebP 변환, 입력 한도 64 MiB·64M 픽셀·16,383px), 네이티브 작품(`native-work-v1`)의 `work.images`(ID 최대 64자)·`work.portraitImageId`·`openings[].card.coverImageId`·`visuals.assets`·`visuals.presets`·`entity.projection.illustration`(`referenceImageId`·`outfits[].referenceImageId`·`referenceCrop`)·`entity.projection.storyUi.assetAliases`(`{{img::...}}`), 독립 페르소나(`native-persona-v1`)·모듈(`native-module-v1`, `.uimori` v8/v9 `work.modules[]`)의 `images`·`portraitImageId`·`appearanceProfiles`, 테마 에셋(`theme-asset`, `var(--theme-image-<name>)`), 삽화 프리셋 미리보기(`settings_manage(action="illustration_preset_preview")`)에 바로 연결됩니다.
-- **RisuAI (v2026.12 `.charx` · `.risum` · `.risup` 쇼케이스)**: `targets:` 맵으로 `.charx` 본체(`assets/other/image/`, 온보딩 에셋 포함), `.risum` 분리형 에셋 모듈(`assets/`), 홍보 쇼케이스 폴더에 한 공방에서 동시 배포하고, 아카이브 패킹·로어북/CBS/온보딩 연결은 `uifumi`가 맡습니다.
-- **외부 생성·보정 하이브리드**: `uibeni_review(action="prepare_edit")`로 기준 앵커와 대상 후보를 내보낸 뒤 외부 이미지 모델·매팅 결과를 `ingest`(`canvas_fit: cover | contain | none | stretch`)로 편입하면 계보 추적과 증분 배포를 그대로 이어갈 수 있습니다.
-
-## CLI 사용법
+[GitHub Releases](https://github.com/woduseh/Uibeni/releases/latest)에서 Windows x64 ZIP을 받아 `uibeni.exe`와 `uibeni-studio.exe`를 한 폴더에 풉니다. Studio가 생성 워커를 시작할 때 CLI를 찾습니다. 아래 예시는 해당 폴더를 PATH에 추가한 PowerShell 7 기준입니다. 실행 파일 폴더에서 직접 쓸 때는 `uibeni` 대신 `.\uibeni.exe`를 쓰세요.
 
 ```powershell
-# 새 평문 에셋 공방 폴더 초기화 (프리셋: 기본 0-Anlas nai-v5 | comfyui)
-.\target\release\uibeni.exe init .\my-atelier --name "샘플 화실" --target "..\works\native\sample-work"
-
-# 매니페스트 정적 검증, 슬롯·앵커 DAG·예상 비용 및 컴파일 프롬프트·린트 드라이런
-.\target\release\uibeni.exe plan .\my-atelier
-.\target\release\uibeni.exe plan .\my-atelier --explain --slot Char_Home_Default
-.\target\release\uibeni.exe status .\my-atelier
-.\target\release\uibeni.exe doctor .\my-atelier --json
-
-# NovelAI Persistent 토큰을 Windows 자격 증명 관리자(WinCred)에 안전 저장/조회
-"pst-..." | .\target\release\uibeni.exe auth set-novelai-token --stdin
-.\target\release\uibeni.exe auth status
-
-# 최종 잠금(단건 배지/크롭 또는 가승인 일괄 잠금) 및 해제
-.\target\release\uibeni.exe lock .\my-atelier Char_Home_Default "#1" --crop 0.0,0.02,1.0,0.687
-.\target\release\uibeni.exe lock .\my-atelier --all-staged
-.\target\release\uibeni.exe unlock .\my-atelier Char_Home_Default
-
-# 외부 보정 이미지를 정식 후보로 편입 (기본 cover 중앙 크롭·리사이즈 | contain | none | stretch)
-.\target\release\uibeni.exe ingest .\my-atelier Char_Home_Default .\edited.png --canvas-fit cover --stage
-
-# 단일 타겟 또는 멀티 타겟 중 특정 타겟(--target-name) 증분 배포
-.\target\release\uibeni.exe export .\my-atelier --include-staged
-.\target\release\uibeni.exe export .\my-atelier --target-name showcase --include-staged
-
-# 폐기본·고아 썸네일·임시 비교 시트 정리 (미리보기는 --dry-run)
-.\target\release\uibeni.exe gc .\my-atelier --dry-run
-
-# MCP 도구를 CLI/스크립트에서 직접 호출 (--args - 로 stdin JSON 전달 가능)
-'{"action":"status"}' | .\target\release\uibeni.exe call uibeni_env --args -
+uibeni --version
+uibeni --help
+uibeni schema
+uibeni schema uibeni_batch enqueue
 ```
+
+Studio에서는 **폴더**로 `uibeni.yaml`이 있는 공방을 열거나 상단에 경로를 입력하고 Enter를 누릅니다. **사전 점검**에서 프로필, 참조 파일, 프롬프트와 ComfyUI 노드·모델을 확인할 수 있습니다.
 
 ## 에이전트가 작은 공방에서 시작하기
 
-설치한 CLI로 슬롯 두 개를 만들고 한 슬롯의 생성 요청을 미리 봅니다. 아래 명령은 공방 파일만 만들며 생성 큐를 시작하지 않습니다. MCP에서는 `uibeni_plan`의 `init`에 `slot_ids`를 주면 됩니다. 슬롯을 생략하면 기존 예제 공방이 생깁니다.
+새 경로에 두 슬롯을 만들고 한 슬롯의 생성 요청을 미리 봅니다. 이 예제는 공방 파일만 만들고 생성 큐를 시작하지 않습니다.
 
 ```powershell
-uibeni schema
-uibeni schema uibeni_batch enqueue
 $atelier = uibeni init .\demo --slot Portrait --slot Courtyard --target ../staging --assets-subdir images --json | ConvertFrom-Json
+uibeni plan .\demo --explain --slot Portrait
 $request = @{
     workspace_dir = $atelier.workspace_dir
     action = 'enqueue'
@@ -79,28 +41,89 @@ $request = @{
 $request | ConvertTo-Json -Depth 8 -Compress | uibeni call uibeni_batch --args -
 ```
 
-- **경로** — `--target`은 공방 기준으로 해석합니다. `--assets-subdir`(MCP `assets_subdir`)은 그 아래 일반 에셋 경로입니다. `.charx`는 기본값 `assets/other/image`, `.risum`은 `assets`, 위 예시는 `images`를 씁니다. 빈 문자열이면 대상 폴더 바로 아래에 기록합니다.
-- **생성** — `enqueue`·`refine`에서 `dry_run`은 일회성 변수·바인딩까지 적용한 입력, 장수와 작업 수, 대기 앵커, 예상 Anlas를 보여 줍니다. `would_unlock`이 참이면 그 슬롯을 직접 지정해 등록할 때 잠금이 가승인으로 바뀝니다. 실제 등록하려면 검토한 요청의 `dry_run`을 `false`로 바꿔 다시 보냅니다. 두 호출 사이에 공방이 달라지면 새 상태에서 계산합니다. `max_images`·`max_anlas`는 실제 요청에도 남겨 두세요.
-- **진행** — `uibeni_batch`의 `status`에 등록된 `batch_id`와 `status: "active"`, `limit: 20`, `compact: true`를 주면 진행 중인 최근 작업을 볼 수 있습니다. `counts`는 배치·슬롯 범위 전체 기준입니다. 등록 건수가 0이면 후속 배치 호출을 건너뜁니다. `pause`·`resume`은 공방 전체에 적용됩니다. `uncertain`은 재전송 전에 회수 가능 여부를 확인하세요.
-- **검수** — `uibeni schema uibeni_review contact_sheet`로 허용 필드를 확인합니다. `limit`·`offset`을 주면 `sheets[].rows[]`와 `next_offset`이 돌아옵니다. 검수 도중 잠글 때는 같은 `slot_ids` 목록으로 페이지를 넘기세요. `max_slots_per_sheet`는 한 장의 행 수입니다. 활성 후보는 `#1`, 복원 가능한 폐기본은 `X1`부터 시작합니다. 폐기·복원으로 번호가 바뀔 수 있으니 시트의 `candidate_id`를 `inspect`와 `decide`의 `locks`에 그대로 씁니다. 원본이 없을 때는 `inline_image: false`로 메타데이터를 확인할 수 있습니다.
-- **내보내기** — `uibeni export .\demo --dry-run`은 기본적으로 잠금본만 확인합니다. MCP와 `uibeni call uibeni_export`는 가승인까지 포함하므로 잠금본만 보낼 때는 `include_staged: false`를 지정하세요. 실제 배포에서 `--changed-only` 또는 `changed_only: true`를 쓰면 집계는 유지하고 `items`에서 변경 없는 파일만 뺍니다.
+결과에서 `planned_images: 2`, `enqueued: 0`, `worker_started: false`를 확인합니다. `plan --explain`은 공방에 저장된 설정을, 위 요청의 `slots[].compiled`는 일회성 변경까지 적용한 입력을 보여 줍니다. `compact: true`이면 이 입력 본문은 생략됩니다.
 
-RisuAI용 폴더는 `uifumi pack` 후 `uifumi unpack ... --verify`로 확인합니다. Uimori 작품은 `resource_save`에 `action: "asset_upload_batch"`, `assetKind: "work-image"`, `contentId`를 주고 각 `items[]`에 기존 이미지의 `assetId`와 배포 결과의 `abs_path`를 `filePath`로 전달합니다. 같은 슬롯의 ID를 고정하면 재배포할 때 같은 이미지를 교체할 수 있습니다. `changed_only`는 로컬 배포 결과만 반영합니다. 업로드가 실패했다면 저장해 둔 결과를 재사용하거나 필터 없이 경로를 다시 조회하세요.
+- `uibeni_plan`의 `action: "init"`에는 `workspace_dir`, `slot_ids`, `target_dir`, `assets_subdir`를 넘깁니다. 슬롯을 생략하면 예제 공방을 만듭니다. 기본 프리셋은 `nai-v5`이며 `--preset comfyui`로 바꿀 수 있습니다.
+- `--target`의 상대 경로는 **공방 기준**이며 생략하면 `../works/bots/sample-bot`을 사용합니다. 위 예시에서 일반 에셋은 `.\staging\images\`에 배포됩니다. `assets_subdir`가 빈 문자열이면 대상 폴더 바로 아래에 저장합니다. 아이콘은 `icon_path`, 개별 경로를 지정한 슬롯은 `output_path`를 따릅니다.
+
+### 백엔드 연결과 생성
+
+NovelAI 토큰은 Windows 자격 증명 관리자에 저장할 수 있습니다. `NOVELAI_API_TOKEN` 환경 변수가 설정되어 있으면 그 값이 우선합니다. `auth status`는 토큰 설정 여부와 출처만 표시합니다.
+
+```powershell
+Read-Host 'NovelAI Persistent 토큰' -MaskInput | uibeni auth set-novelai-token --stdin
+uibeni auth status
+```
+
+ComfyUI의 기본 주소는 `http://127.0.0.1:8188`입니다. `%APPDATA%\uibeni\config.yaml`의 `comfyui_url` 또는 우선 적용되는 `UIBENI_COMFYUI_URL`로 변경합니다. `uibeni_env`의 `status`는 계정·연결 상태를, `inspect_comfyui`는 설치 모델·LoRA·노드 스키마를 조회합니다.
+
+- NovelAI 프로필은 V4.5에서 캐릭터 프롬프트 최대 6개, V5 이상에서 최대 22개를 허용합니다. V5의 `effort`는 `high` 또는 `medium`이며 Precise Reference 강도는 0~5입니다. `extra_params`에서 `null`을 지정하면 해당 기본 키를 제거합니다.
+- ComfyUI는 UI/API 형식 워크플로와 `@title(<Node Title>).inputs.<field>` 바인딩을 지원합니다. 규칙·슬롯별 `params`를 저장하거나 요청에만 `vars_override`, `bindings_override`, `params_override`를 적용할 수 있습니다.
+- `uibeni_batch`에서 슬롯을 생략하면 `enqueue`는 미선정 슬롯, `refine`은 가승인 슬롯만 처리합니다. 잠금 슬롯을 직접 지정해 등록하면 가승인으로 돌아갑니다. 미리보기의 `slots[].would_unlock`과 `waiting_for`를 확인하세요.
+- `estimated_anlas`는 우이베니가 계산한 추정치입니다. 기본 예제의 예상값은 0이며 실제 계정의 과금과 다를 수 있습니다. `max_anlas`와 `max_images`는 각각 예상 비용과 요청 장수의 상한이며 지정한 경우에만 적용됩니다. 실제 생성을 원할 때 같은 제한을 둔 채 `dry_run`을 `false`로 바꿔 다시 보냅니다. 그 사이에 공방이 바뀌면 새 상태에서 계산합니다.
+- 등록된 `batch_id`로 `status`를 조회합니다. `status: "active"`, `limit: 20`, `compact: true`를 주면 진행 중인 최근 작업만 반환하고 `counts`는 배치·슬롯 범위 전체를 집계합니다. 등록 건수가 0이면 후속 배치 호출을 건너뜁니다. `pause`와 `resume`은 공방 전체에 적용됩니다.
 
 ## 공방 보존과 검수
 
-- 카드의 미리보기 점에서 고른 후보는 카드나 제목을 누르거나 Enter를 눌러도 그대로 열립니다. 확대창에서 ← →로 슬롯을 옮기고 ↑ ↓로 후보만 둘러봅니다. 비교 기준에서 같은 슬롯의 다른 후보나 원본·파생본을 고를 수 있습니다. 미리보기와 비교는 선정이나 크롭을 저장하지 않습니다.
-- 후보 목록 클릭과 숫자 1~9는 가승인, Enter는 현재 후보의 최종 잠금입니다. 잠긴 슬롯에서는 후보를 둘러봐도 잠금이 유지되며 Enter로 잠금 대상을 바꿀 수 있습니다. Ctrl 또는 Shift로 여러 카드를 선택한 뒤 **선택 가승인 잠금**을 누르면 해당 슬롯의 가승인만 한 번에 잠깁니다. **전체 가승인 잠금**은 필터와 무관하게 공방 전체에 적용됩니다.
-- CLI·MCP로 검수를 이어갈 때는 `uibeni_review`의 `lock`에 `locks` 맵과 `require_staged: true`를 함께 보내면 됩니다. 후보 ID가 하나라도 현재 가승인과 다르면 전체 요청이 취소됩니다. `stage_pick`의 `require_unlocked: true`는 다른 작업자가 먼저 잠근 슬롯을 보호합니다. 두 옵션은 생략할 수 있습니다.
-- 백업할 때는 작업을 멈춘 뒤 평문 레시피·참조 파일과 함께 `.uibeni/queue.db`(남아 있는 WAL 포함), `.uibeni/candidates/`, `uibeni.lock.yaml`을 보존하세요. 썸네일과 비교 시트는 다시 만들 수 있습니다.
-- `uibeni doctor <공방> --json`(또는 `uibeni_plan(action="doctor")`)으로 원본과 배포 해시, 선정 기록, 미등록 원본을 대조합니다. 미등록 원본은 이미 응답을 받은 결과일 수 있으니 재생성 전에 확인 후 `ingest`로 편입하세요.
-- 등록 후 생성 입력이나 예상 비용이 달라지면 해당 요청은 전송하지 않으며, NovelAI 동시성 1 지터 페이싱·HTTP 429 백오프 재시도·`submitting`/`uncertain` 저널링으로 중복 과금을 방지합니다.
-- 배포 레저는 외부에서 직접 수정한 타겟 파일을 `--force`에서도 기본 보호합니다(명시적 교체가 필요할 때만 `overwrite_external: true` / `--overwrite-external` 사용).
-- 큰 공방에서는 `uibeni_review(action="summary", compact=true, limit=50)` 또는 `uibeni status .\demo --json --compact --limit 50`으로 나눠 보고 `changed_only`·`affected_by`로 변경분과 의존 슬롯을 찾을 수 있습니다. CLI는 `--changed-only`·`--affected-by`를 받습니다.
+### Studio와 MCP에서 같은 후보 고르기
 
-## MCP 서버 등록 (Antigravity / Claude Code / Codex)
+- Studio에서 카드의 미리보기 점을 가리킨 뒤 카드나 제목을 누르면 그 후보가 열립니다. 확대창에서 ← →는 슬롯 이동, ↑ ↓는 후보 미리보기입니다. 비교 기준에서 같은 슬롯의 다른 후보나 원본·파생본을 고를 수 있습니다. 미리보기와 비교는 선정이나 크롭을 저장하지 않습니다.
+- 잠기지 않은 슬롯에서는 후보 클릭과 숫자 1~9가 가승인입니다. 잠긴 슬롯에서는 미리보기만 바뀝니다. 확대창에서 Enter로 표시 중인 후보를 최종 잠금합니다. Ctrl+클릭은 개별 선택, Shift+클릭은 범위 선택입니다. **선택 가승인 잠금**은 선택한 슬롯에만, **전체 가승인 잠금**은 필터와 무관하게 공방 전체에 적용됩니다.
+- `uibeni_review`의 `contact_sheet`에 `limit`·`offset`을 주면 `sheets[].rows[]`와 `next_offset`이 돌아옵니다. 잠그면서 페이지를 넘길 때는 같은 `slot_ids` 목록을 유지하세요. `max_slots_per_sheet`는 시트 한 장의 최대 행 수입니다. `inspect`와 `contact_sheet`는 MCP에서 기본으로 이미지를 함께 반환합니다.
+- 활성 후보는 `#1`, 복원 가능한 폐기본은 `X1`부터 시작합니다. 폐기·복원으로 번호가 바뀔 수 있으니 `inspect`의 `candidate_id`와 `decide`의 `locks`에는 시트에서 받은 후보 ID를 씁니다. `lock`에 `locks` 맵과 `require_staged: true`를 함께 보내면 가승인이 하나라도 달라졌을 때 전체 요청이 취소됩니다. `stage_pick`에서 `require_unlocked: true`로 기존 잠금을 보호할 수 있습니다.
+- 큰 공방에서는 `uibeni status .\demo --json --compact --limit 50`으로 나눠 보고 `--changed-only`, `--affected-by`로 변경분과 의존 슬롯을 찾습니다. `uibeni_review`의 `summary`에는 `compact`, `limit`, `offset`, `changed_only`, `affected_by`를 씁니다.
 
-평문 레시피 읽기·쓰기는 에이전트의 기본 파일 도구에 맡기고, stdio MCP로는 5개 도메인 도구(`uibeni_env`, `uibeni_plan`, `uibeni_batch`, `uibeni_review`, `uibeni_export`)만 제공합니다. `npm.cmd run install:local`로 `%LOCALAPPDATA%\Uisuite\bin\`에 설치해 두면 빌드 중 바이너리 잠금 없이 안정적으로 연결할 수 있습니다.
+### CLI로 보정본을 넣고 내보내기
+
+앞에서 만든 새 공방에 `.\portrait.png`를 넣어 생성 없이 배포까지 확인하는 예시입니다. 첫 후보를 검토한 뒤 잠그세요.
+
+```powershell
+$imported = uibeni ingest .\demo Portrait .\portrait.png --backend external --stage | ConvertFrom-Json
+uibeni lock .\demo Portrait ($imported.items[0].candidate_id)
+uibeni export .\demo --dry-run
+$report = uibeni export .\demo --changed-only | ConvertFrom-Json
+$report.items | Select-Object slot_id, abs_path, mime, status
+uibeni doctor .\demo --json
+```
+
+- 기존 이미지를 보정한다면 `uibeni_review`의 `prepare_edit`로 원본과 참조 경로를 찾습니다. `stage_dir`를 지정하면 별도 사본을 만듭니다. `ingest`의 `parent_candidate_id`(CLI `--parent`)로 계보를 잇습니다. 기준 캔버스가 있을 때 `canvas_fit`은 기본 `cover`(중앙 크롭), `contain`(여백), `none`(원본 크기), `stretch`(비율 변형)를 지원합니다.
+- `uibeni lock .\demo --all-staged`는 공방의 가승인 전체를 잠급니다. `uibeni unlock .\demo Portrait`는 잠금을 가승인으로 되돌립니다. 검수 중 앵커를 선정하면 대기하던 생성이 시작될 수 있습니다.
+
+### 백업과 복구
+
+작업을 멈춘 뒤 평문 레시피·참조 파일, `.uibeni/queue.db`(남아 있는 WAL 포함), `.uibeni/candidates/`, `uibeni.lock.yaml`을 함께 보존하세요. 썸네일과 비교 시트는 다시 만들 수 있습니다.
+
+`uncertain`은 전송 결과가 불확실한 작업입니다. 재요청 전에 `uibeni doctor <공방> --json` 또는 `uibeni_plan`의 `doctor`로 미등록 원본과 선정·배포 기록을 대조하세요. 이미 저장된 원본은 `ingest`로 편입할 수 있습니다. `uibeni_batch`의 `recover`는 ComfyUI 작업 ID로 큐와 이력을 확인합니다. `acknowledge_discard: true`는 회수 불가능한 작업을 재전송 없이 실패로 정리할 때만 씁니다. 폐기본, 고아 썸네일, 임시 비교 시트의 정리 범위는 `uibeni gc .\demo --dry-run`으로 확인합니다.
+
+## RisuAI · Uimori 연동
+
+`target` 하나 또는 이름이 붙은 `targets`에 슬롯을 배정합니다. 이미지에는 크롭·리사이즈·메타데이터 제거를 적용하고 WebP·PNG·JPEG로 저장합니다. 배포 기록 `uibeni.lock.yaml`은 기본적으로 **공방 루트**에 남습니다.
+
+| 실행 경로 | 기본 배포 범위 | 범위 변경 |
+| --- | --- | --- |
+| Studio | 잠금본 | **가승인(staged) 슬롯도 함께 배포하기** 선택 |
+| `uibeni export` | 잠금본 | `--include-staged` |
+| MCP `uibeni_export` 또는 `uibeni call uibeni_export` | 잠금본과 가승인 | 잠금본만 보낼 때 `include_staged: false` |
+
+이름 붙은 대상 하나를 고를 때는 `--target-name`(MCP `target`), 대상 폴더 경로를 바꿀 때는 `--target`(MCP `target_dir`)을 씁니다. 외부에서 수정했거나 배포 기록에 없는 파일은 `--force`로 다시 인코딩해도 보호됩니다. 명시적 교체는 `--overwrite-external`(`overwrite_external: true`)로 지정합니다.
+
+### RisuAI
+
+[Uifumi](https://github.com/woduseh/Uifumi)로 풀어 둔 공방을 대상으로 삼습니다. 일반 이미지 경로는 `.charx`에서 기본 `assets/other/image`, `.risum`에서 `assets`를 씁니다. 로어북·CBS·온보딩의 참조를 맞춘 뒤 `uifumi pack`으로 제본하고 새 폴더에 `uifumi unpack ... --verify`로 검증합니다. 프롬프트 프리셋(`.risup`)의 홍보 이미지는 별도 쇼케이스 폴더에 배포할 수 있습니다.
+
+### Uimori
+
+실제 배포 결과의 `items[]`에는 `slot_id`, `abs_path`, `output_rel_path`, `asset_stem`, `has_alpha`, `mime` 등이 있습니다. 모의 실행은 파일을 쓰지 않고 `abs_path`도 생략합니다. [Uimori MCP](https://github.com/woduseh/Uimori/blob/main/docs/HELPER-TOOLS.md)의 `resource_save`에는 한 장이면 `action: "asset_upload"`, 여러 장이면 `action: "asset_upload_batch"`와 `items`(1~64개)를 보냅니다.
+
+- **이미지 원본**은 항목마다 `filePath`, `uploadId`, `base64` 중 하나만 지정합니다. `filePath`는 **Uimori 서버가 읽는 경로**입니다. 같은 경로에서 읽을 수 있는 일반 파일이면 `abs_path`를 그대로 씁니다. 원격 서버나 컨테이너가 PC 경로를 읽을 수 없다면 `POST /api/uploads`(`application/octet-stream`)의 `uploadId`나 이미지의 `base64`를 사용합니다.
+- **작품·페르소나·모듈**에는 `assetKind: "work-image"`와 `contentId`를 지정합니다. 같은 슬롯의 이미지를 교체하려면 항목의 `assetId`에 기존 이미지 ID를 씁니다. 응답의 `imageId`를 [작품](https://github.com/woduseh/Uimori/blob/main/docs/NARRATIVE.md)의 대표 이미지, 첫 장면 표지, 삽화 외형 참조 등에 연결합니다. WebP는 재인코딩 없이 저장되고 PNG·JPEG는 WebP로 변환됩니다.
+- **테마**에는 `assetKind: "theme-asset"`, `themeId`와 `assetName`을 지정하고 응답의 `cssVar`를 씁니다. **삽화 프리셋** 대표 이미지는 `settings_manage`의 `illustration_preset_preview`에 `presetId`와 저장한 `contentId`·`imageId`를 넘깁니다.
+
+`--changed-only`(`changed_only: true`)는 로컬 배포 집계를 유지하고 `items`에서 변경 없는 파일만 뺍니다. 원격 업로드 성공 여부는 추적하지 않습니다. 업로드가 실패했다면 저장한 보고서를 재사용하거나 필터 없이 다시 내보내 경로를 확인하세요.
+
+## MCP 서버 등록
+
+MCP 클라이언트에서 실행 파일을 `uibeni.exe`의 절대 경로로, 인수를 `mcp`로 설정합니다. 아래는 `mcpServers` JSON 형식을 쓰는 클라이언트의 예시입니다. 실행 파일 경로는 설치 위치에 맞추세요.
 
 ```json
 {
@@ -113,20 +136,17 @@ RisuAI용 폴더는 `uifumi pack` 후 `uifumi unpack ... --verify`로 확인합�
 }
 ```
 
+평문 레시피는 에이전트의 파일 도구로 편집합니다. stdio MCP는 `uibeni_env`, `uibeni_plan`, `uibeni_batch`, `uibeni_review`, `uibeni_export`를 제공합니다. `uibeni_export`는 `action` 없이 호출합니다. `uibeni schema <도구> [동작]`으로 입력을 확인하고 `uibeni call <도구> --args -`로 표준 입력의 JSON을 전달할 수 있습니다.
+
 ## 개발 및 빌드 (Windows)
 
-**준비물**: Windows, Node.js(npm), Rust 툴체인(`cargo`)
+프런트엔드는 `web/`(React·TypeScript), Studio는 `src-tauri/`(Tauri v2), 공방·워커는 `crates/uibeni-core/`, CLI와 MCP는 `crates/uibeni-cli/`에 있습니다. [CI](.github/workflows/quality.yml)는 Node.js 24와 Rust(`cargo`, `rustfmt`, `clippy`)를 사용합니다.
 
 ```powershell
-# 1. 프런트엔드 의존성 설치
-npm.cmd install
-
-# 2. 전체 정적 검사·테스트·웹 빌드 일괄 검증 (네이티브 릴리스 빌드 포함 시 verify:release)
+npm.cmd ci
 npm.cmd run verify
-npm.cmd run verify:release
-
-# 3. 검증 후 로컬 MCP·스튜디오 바이너리(%LOCALAPPDATA%\Uisuite\bin\) 설치·교체
-npm.cmd run install:local
 ```
+
+`verify`는 정적 검사, 웹 테스트·빌드, Rust 포맷·Clippy·테스트를 실행합니다. `npm.cmd run verify:release`는 네이티브 릴리스 빌드까지 합니다. `npm.cmd run install:local`은 검증·릴리스 빌드와 MCP 스모크 테스트를 포함하고 `%LOCALAPPDATA%\Uisuite\bin\`의 두 실행 파일을 설치·교체합니다.
 
 PATH에 `uifumi`가 있으면 `cargo build -p uibeni-cli` 후 `npm.cmd run test:suite`로 임시 공방에서 stdio MCP·분리 워커의 모의 생성과 검수, `.charx`·`.risum` 패킹 왕복, 쇼케이스, Uimori용 WebP 절대경로, 증분 배포와 `doctor`를 검사합니다. 설치본 검사는 `npm.cmd run test:suite -- (Get-Command uibeni.exe).Source`로 실행합니다. 유료 생성이나 실제 작품 업로드는 수행하지 않습니다.
