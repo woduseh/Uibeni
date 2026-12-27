@@ -747,7 +747,7 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "uibeni_export",
-            "description": "선별된 슬롯(기본 locked+staged; 내부 전용 role: reference 제외)을 크롭·리사이즈·메타데이터 제거 후 로컬 타겟(단일 target 또는 멀티 targets: RisuAI .charx/.risum, Uimori 1.x 네이티브 작품·페르소나·모듈·테마, 릴리스 폴더)에 WebP·PNG·JPEG로 원자적 증분 배포합니다. 각 items[]의 정규화된 로컬 절대경로 abs_path(UNC/.. 없음)는 Uimori MCP resource_save(asset_upload|asset_upload_batch, 최대 64개, filePath=...)에 바로 전달할 수 있습니다.",
+            "description": "선정한 이미지를 크롭·리사이즈하고 메타데이터를 제거해 로컬 폴더(RisuAI .charx/.risum 공방, Uimori용 에셋 폴더 등)에 WebP·PNG·JPEG로 증분 배포합니다. 기본적으로 잠금본과 가승인을 포함하고 role: reference는 제외합니다. 실제 배포 시 items[].abs_path를 반환하며 dry_run에서는 생략합니다. Uimori resource_save의 asset_upload 또는 asset_upload_batch(최대 64개)에는 서버가 같은 경로에서 파일을 읽을 수 있을 때만 abs_path를 filePath로 넘기세요. 원격 서버가 읽을 수 없다면 uploadId 또는 base64를 사용하세요.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
