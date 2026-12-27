@@ -8,19 +8,20 @@ use uibeni_core::{
     cache::{AtelierCache, RuntimeConfigCache},
     config::RuntimeConfig,
     service::{
-        dispatch_batch_command, dispatch_env_command, dispatch_plan_command,
-        dispatch_review_command, handle_export, BatchCommand, EnvCommand, ExportRequest,
-        PlanCommand, ReviewCommand, WorkerLauncher,
+        commands::{dispatch_batch_lazy, dispatch_review_lazy},
+        dispatch_env_command, dispatch_plan_command, handle_export, BatchCommand, EnvCommand,
+        ExportRequest, PlanCommand, ReviewCommand, WorkerLauncher,
     },
 };
 
 const PROTOCOL_VERSION: &str = "2024-11-05";
 
 const SERVER_INSTRUCTIONS: &str = "\
-Uibeni는 평문 에셋 공방(uibeni.yaml, profiles/, workflows/, refs/)으로 RisuAI(.charx/.risum/쇼케이스)·Uimori 작품 에셋을 생성·검수·배포하는 MCP 도구입니다.
+Uibeni는 RisuAI·Uimori 작품 에셋을 만드는 평문 공방입니다. uibeni_plan(init)으로 만들고 uibeni.yaml·profiles/*.yaml·workflows/*.json을 직접 편집할 수 있습니다. 예제 대신 필요한 슬롯만 만들려면 init에 slot_ids를 지정하세요.
 
-- 평문 레시피 & 멀티 타겟: uibeni.yaml·profiles/*.yaml·workflows/*.json을 직접 편집하거나 uibeni_plan(init/doctor/plan/explain)으로 점검합니다. 단일 target과 멀티 targets 맵, 내부 전용 role: reference 앵커를 지원합니다.
-- 열린 실험 & 자율 실행: 필요한 도구부터 바로 호출할 수 있습니다. 파일 수정 없이 vars_override·bindings_override·params_override(extra_params 포함)로 즉시 실험하고, uibeni_review(contact_sheet/inspect 기본 인라인 이미지, lock/unlock/unstage/crop/prepare_edit/ingest/gc)와 uibeni_export를 자유롭게 조합합니다. max_anlas·max_images는 지정 시에만 적용되는 선택 가드입니다.";
+uibeni_batch의 enqueue·refine은 dry_run=true로 실제 요청의 대상·입력·예상 비용을 쓰기 없이 확인할 수 있습니다. max_anlas·max_images는 지정할 때만 적용됩니다. uncertain은 자동 재전송하지 마세요.
+
+uibeni_review의 contact_sheet·inspect는 기본 인라인 이미지입니다. 비교 후 배지에 대응하는 후보 ID를 decide의 picks·locks에 사용하세요. 큰 공방은 summary·contact_sheet의 limit으로 나눕니다. uibeni_export는 target 또는 targets에 배포하고 내부 role: reference는 제외합니다.";
 
 pub fn run_stdio_server() -> io::Result<()> {
     let stdin = io::stdin();
@@ -136,8 +137,7 @@ fn handle_tool_call(
         .cloned()
         .unwrap_or_else(|| json!({}));
     let action = args.get("action").and_then(Value::as_str);
-    let compact =
-        name == "uibeni_review" && args.get("compact").and_then(Value::as_bool) == Some(true);
+    let compact = args.get("compact").and_then(Value::as_bool) == Some(true);
     let want_inline_image = name == "uibeni_review"
         && match action {
             Some("contact_sheet" | "inspect") => args
@@ -181,13 +181,25 @@ fn handle_tool_call(
                     }
                 }
                 for path in paths {
-                    if let Ok(bytes) = fs::read(&path) {
-                        content.push(json!({
-                            "type": "image",
-                            "data": B64.encode(bytes),
-                            "mimeType": image_mime_for_path(&path)
-                        }));
-                    }
+                    // A partial list would silently pair later images with the
+                    // wrong candidate IDs. Metadata remains available separately.
+                    let bytes = match fs::read(&path) {
+                        Ok(bytes) if !bytes.is_empty() => bytes,
+                        result => {
+                            let reason = result
+                                .err()
+                                .map(|e| e.to_string())
+                                .unwrap_or_else(|| "empty file".into());
+                            return tool_error(id, format!(
+                                "cannot read inline image '{path}': {reason}. Use inline_image=false to inspect metadata."
+                            ));
+                        }
+                    };
+                    content.push(json!({
+                        "type": "image",
+                        "data": B64.encode(bytes),
+                        "mimeType": image_mime_for_path(&path)
+                    }));
                 }
             }
             json!({
@@ -199,15 +211,19 @@ fn handle_tool_call(
                 }
             })
         }
-        Err(message) => json!({
-            "jsonrpc": "2.0",
-            "id": id,
-            "result": {
-                "content": [{ "type": "text", "text": message }],
-                "isError": true
-            }
-        }),
+        Err(message) => tool_error(id, message),
     }
+}
+
+fn tool_error(id: Value, message: String) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "result": {
+            "content": [{ "type": "text", "text": message }],
+            "isError": true
+        }
+    })
 }
 
 pub fn dispatch_tool(
@@ -227,20 +243,50 @@ fn dispatch_tool_with_cache(
     atelier_cache: Option<&mut AtelierCache>,
     launcher: &WorkerLauncher,
 ) -> Result<Value, String> {
-    let mut load_runtime = || -> Result<RuntimeConfig, String> {
+    // Optional scope and budget fields can affect the entire atelier when
+    // omitted. A null from a previous response (e.g. a no-op's batch_id)
+    // must not silently turn into an unscoped write.
+    if matches!(
+        (name, args["action"].as_str()),
+        (
+            "uibeni_batch",
+            Some("enqueue" | "refine" | "cancel" | "recover")
+        ) | ("uibeni_review", Some("reroll" | "decide" | "gc"))
+            | ("uibeni_plan", Some("init"))
+            | ("uibeni_export", _)
+    ) {
+        for key in [
+            "slot_id",
+            "slot_ids",
+            "batch_id",
+            "dry_run",
+            "max_anlas",
+            "max_images",
+            "samples_per_slot",
+            "target",
+            "target_dir",
+        ] {
+            if args.get(key).is_some_and(Value::is_null) {
+                return Err(format!(
+                    "'{key}' cannot be null. Give a value or omit it to use the default"
+                ));
+            }
+        }
+    }
+    let mut load_runtime = || {
         if let Some(rt) = runtime_override {
             Ok(rt.clone())
         } else if let Some(cache) = rt_cache.as_deref_mut() {
-            cache.load().map_err(|e| e.to_string())
+            cache.load()
         } else {
-            RuntimeConfig::load().map_err(|e| e.to_string())
+            RuntimeConfig::load()
         }
     };
 
     match name {
         "uibeni_env" => {
             let cmd: EnvCommand = serde_json::from_value(args).map_err(|e| e.to_string())?;
-            let runtime = load_runtime()?;
+            let runtime = load_runtime().map_err(|e| e.to_string())?;
             dispatch_env_command(cmd, &runtime).map_err(|e| e.to_string())
         }
         "uibeni_plan" => {
@@ -274,38 +320,11 @@ fn dispatch_tool_with_cache(
         }
         "uibeni_batch" => {
             let cmd: BatchCommand = serde_json::from_value(args).map_err(|e| e.to_string())?;
-            let runtime = load_runtime()?;
-            dispatch_batch_command(cmd, &runtime, launcher).map_err(|e| e.to_string())
+            dispatch_batch_lazy(cmd, launcher, load_runtime).map_err(|e| e.to_string())
         }
         "uibeni_review" => {
             let cmd: ReviewCommand = serde_json::from_value(args).map_err(|e| e.to_string())?;
-            if matches!(
-                &cmd,
-                ReviewCommand::Summary { .. }
-                    | ReviewCommand::Inspect { .. }
-                    | ReviewCommand::Gc { .. }
-            ) {
-                let req: uibeni_core::service::ReviewRequest = cmd.into();
-                return match req.action {
-                    uibeni_core::service::ReviewAction::Summary => {
-                        uibeni_core::service::review_summary(&req).map_err(|e| e.to_string())
-                    }
-                    uibeni_core::service::ReviewAction::Inspect => {
-                        uibeni_core::service::review_inspect(&req).map_err(|e| e.to_string())
-                    }
-                    uibeni_core::service::ReviewAction::Gc => {
-                        let report = uibeni_core::service::gc_workspace(
-                            std::path::Path::new(&req.workspace_dir),
-                            req.dry_run.unwrap_or(false),
-                        )
-                        .map_err(|e| e.to_string())?;
-                        serde_json::to_value(report).map_err(|e| e.to_string())
-                    }
-                    _ => unreachable!(),
-                };
-            }
-            let runtime = load_runtime()?;
-            dispatch_review_command(cmd, &runtime, launcher).map_err(|e| e.to_string())
+            dispatch_review_lazy(cmd, launcher, load_runtime).map_err(|e| e.to_string())
         }
         "uibeni_export" => {
             let req: ExportRequest = serde_json::from_value(args).map_err(|e| e.to_string())?;
@@ -389,6 +408,53 @@ fn params_override_schema(description: &str) -> Value {
     })
 }
 
+pub fn describe(tool: Option<&str>, action: Option<&str>) -> Result<Value, String> {
+    let Value::Array(mut tools) = tool_definitions() else {
+        unreachable!()
+    };
+    let Some(name) = tool else {
+        for def in &mut tools {
+            let actions = def["inputSchema"]["properties"]["action"]["enum"].as_array();
+            *def = json!({"name": def["name"], "actions": actions.map(Vec::as_slice).unwrap_or_default()});
+        }
+        return Ok(Value::Array(tools));
+    };
+    let mut def = tools
+        .into_iter()
+        .find(|v| v["name"] == name)
+        .ok_or_else(|| {
+            format!("unknown tool '{name}'. Run uibeni schema to list available tools")
+        })?;
+    let Some(action) = action else { return Ok(def) };
+    let fields = match name {
+        "uibeni_env" => EnvCommand::fields_for_action(action),
+        "uibeni_plan" => PlanCommand::fields_for_action(action),
+        "uibeni_batch" => BatchCommand::fields_for_action(action),
+        "uibeni_review" => ReviewCommand::fields_for_action(action),
+        _ => None,
+    }
+    .ok_or_else(|| format!("unsupported action '{action}' for {name}. Run uibeni schema {name}"))?;
+    let schema = &mut def["inputSchema"];
+    let props = schema["properties"]
+        .as_object_mut()
+        .expect("tool properties");
+    props.retain(|key, _| fields.contains(&key.as_str()));
+    props.insert("action".into(), json!({"type":"string","enum":[action]}));
+    let required = schema["required"]
+        .as_array_mut()
+        .expect("required tool fields");
+    if !required.iter().any(|key| key == "action") {
+        required.push(json!("action"));
+    }
+    if matches!(action, "stage_pick" | "reject" | "unreject") {
+        required.push(json!("slot_id"));
+    }
+    if action == "stage_pick" {
+        required.push(json!("candidate_id"));
+    }
+    Ok(def)
+}
+
 pub fn tool_definitions() -> Value {
     Value::Array(vec![
         json!({
@@ -431,11 +497,12 @@ pub fn tool_definitions() -> Value {
                     },
                     "workspace_dir": { "type": "string", "description": "에셋 공방 폴더 절대 경로" },
                     "name": { "type": "string", "description": "action=init 전용: 공방 이름 (생략 시 폴더명 사용)" },
-                    "target_dir": { "type": "string", "description": "action=init 전용: 배포 대상 폴더 경로 (선택)" },
+                    "target_dir": { "type": "string", "description": "init의 배포 대상 폴더. 상대 경로는 공방 기준" },
+                    "assets_subdir": { "type": "string", "description": "init에서 일반 에셋을 쓸 대상 폴더 내 상대 경로. 기본 assets/other/image, 모듈은 assets, 우이모리 스테이징은 images 등으로 지정. 빈 문자열은 대상 폴더 바로 아래" },
                     "preset": { "type": "string", "description": "action=init 전용: 스타터 프리셋 (nai-v5[기본] | comfyui)" },
                     "profile": { "type": "string", "description": "선택적 렌더 프로필 상대 경로 오버라이드" },
-                    "slot_id": { "type": "string", "description": "action=plan|explain: 단일 슬롯 ID만 선택 점검" },
-                    "slot_ids": { "type": "array", "items": { "type": "string" }, "description": "action=plan|explain: 특정 슬롯 ID 목록만 선택 점검" },
+                    "slot_id": { "type": "string", "description": "init에서는 예제 대신 만들 슬롯 ID, plan·explain에서는 점검할 슬롯 ID" },
+                    "slot_ids": { "type": "array", "items": { "type": "string" }, "description": "init에서는 예제 매트릭스 대신 이 슬롯들만 생성. plan·explain에서는 이 슬롯들만 점검" },
                     "slot_filter": { "type": "string", "description": "선택적 슬롯 ID 부분 문자열 필터" },
                     "preflight": { "type": "boolean", "description": "action=plan 전용: true 시 정적 @image 파일, 바인딩 반영 후 ComfyUI 노드·모델 실존 여부, 프롬프트 린트를 사전 점검" },
                     "refresh_cache": { "type": "boolean", "description": "action=plan 전용: true 시 인메모리 공방 캐시를 비우고 매니페스트·프로필·ComfyUI 스키마를 다시 읽음" },
@@ -447,7 +514,7 @@ pub fn tool_definitions() -> Value {
         }),
         json!({
             "name": "uibeni_batch",
-            "description": "슬롯 생성(enqueue), 후보 2단계 리파인(refine), 큐 조회·제어(status/pause/resume/cancel), 불확실 작업 복구(recover)를 수행합니다. 슬롯 미지정 시 locked 슬롯은 건너뛰며, 명시적 slot_id/slot_ids 지정 시 즉시 재생성·리파인합니다. max_anlas·max_images는 지정 시에만 상한 가드로 작동합니다.",
+            "description": "슬롯 생성(enqueue)·리파인(refine)·큐 제어·복구. 슬롯 생략 시 enqueue는 미선정, refine은 가승인만 대상입니다. 잠긴 슬롯을 직접 지정하면 가승인으로 전환하고 등록합니다. dry_run으로 먼저 확인할 수 있습니다.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -455,9 +522,11 @@ pub fn tool_definitions() -> Value {
                     "action": {
                         "type": "string",
                         "enum": ["enqueue", "refine", "status", "pause", "resume", "cancel", "recover"],
-                        "description": "enqueue: 생성 등록, refine: 선택 후보 2단계 리파인, status: 큐·진행률 조회(status/limit 필터 지원), pause/resume/cancel: 큐 제어, recover: uncertain 작업 회수·정리"
+                        "description": "enqueue 생성 등록, refine 선택 후보 리파인, status 큐·진행률 조회, pause/resume 공방 전체 일시정지·재개, cancel 생성 취소, recover 불확실한 작업 회수·정리"
                     },
                     "profile": { "type": "string", "description": "선택적 렌더·리파인 프로필 상대 경로 오버라이드" },
+                    "dry_run": { "type": "boolean", "description": "enqueue·refine에서 파일·큐 변경이나 생성 없이 대상, 오버라이드가 반영된 최종 입력, 앵커 대기, 잠금 전환, 장수와 예상 비용을 확인" },
+                    "compact": { "type": "boolean", "description": "enqueue·refine·status에서 반복되는 작업 입력을 생략하고 ID·시드·진행·오류·결과를 유지. dry_run에서는 컴파일된 입력 본문 생략" },
                     "slot_id": { "type": "string", "description": "단일 대상 슬롯 ID (slot_ids와 병행 가능)" },
                     "slot_ids": {
                         "type": "array",
@@ -478,7 +547,7 @@ pub fn tool_definitions() -> Value {
                     "max_anlas": { "type": "integer", "minimum": 0, "description": "선택적 최대 유료 Anlas 상한 가드 (지정 시 초과하면 차단, 생략 시 제한 없음)" },
                     "max_images": { "type": "integer", "minimum": 1, "description": "선택적 1회 호출 최대 이미지 수 가드 (지정 시 초과하면 차단, 생략 시 제한 없음)" },
                     "wait_ms": { "type": "integer", "minimum": 0, "maximum": 3600000, "description": "배치 완료를 동기 대기할 최대 밀리초 (최대 3,600,000ms=60분; 생략 시 백그라운드 워커가 비동기 처리)" },
-                    "batch_id": { "type": "string", "description": "status·cancel·recover 시 특정 배치 ID로 범위 제한" },
+                    "batch_id": { "type": "string", "description": "status·cancel·recover에서 특정 배치로 범위 제한. pause·resume은 항상 공방 전체에 적용되며 batch_id는 응답 집계에만 사용" },
                     "acknowledge_discard": { "type": "boolean", "description": "recover 전용: 회수할 수 없는 uncertain 작업을 자동 재제출 없이 실패로 정리" },
                     "stage": { "type": "string", "description": "생성 단계 라벨 (예: draft, refine, final)" },
                     "seed": { "type": "integer", "minimum": 0, "description": "선택적 공통 고정 시드 (우선순위: slot_seeds[slot_id] > seed > 매니페스트 slot.seed > 랜덤; 샘플마다 +1씩 증가)" },
@@ -526,18 +595,18 @@ pub fn tool_definitions() -> Value {
                     "slot_ids": { "type": "array", "items": { "type": "string" }, "description": "summary·inspect·contact_sheet·lock·unlock·unstage·reroll·prepare_edit 대상 슬롯 목록" },
                     "slot_filter": { "type": "string", "description": "summary·contact_sheet 대상 슬롯 부분 문자열 필터" },
                     "max_slots_per_sheet": { "type": "integer", "minimum": 1, "maximum": 64, "description": "메가 시트 1장당 최대 슬롯 행 수 (기본 8, 최대 64; WebP 높이 한계 내에서 자동 분할)" },
-                    "candidate_id": { "type": "string", "description": "후보 ID 또는 시트 배지(#1, #2...; lock·inspect에서 생략 시 현재 선택/최신 후보; unreject는 X1/#X1/#n 지원)" },
+                    "candidate_id": { "type": "string", "description": "후보 ID 또는 활성 배지(#1, #2…). lock·inspect 생략 시 현재 선정본 또는 최신 후보. inspect·unreject에서 폐기 배지 X1 지원. 여러 작업자가 검수할 때는 후보 ID 권장" },
                     "candidate_ids": { "type": "array", "items": { "type": "string" }, "description": "reject·unreject 전용: 폐기하거나 복원할 후보 ID 또는 배지 목록" },
                     "all_staged": { "type": "boolean", "description": "lock·unstage 전용: true 시 현재 가승인(staged)된 모든 슬롯에 일괄 적용" },
                     "require_staged": { "type": "boolean", "description": "lock에서 지정한 후보가 하나라도 가승인 상태와 다르면 전체 잠금 취소. 기존 선정본을 보호하려면 locks에 후보 ID를 지정하세요." },
                     "require_unlocked": { "type": "boolean", "description": "stage_pick에서 이미 잠긴 슬롯의 선정을 변경하지 않고 오류로 반환합니다." },
                     "all_locked": { "type": "boolean", "description": "unlock 전용: true 시 현재 잠긴(locked) 모든 슬롯을 일괄 가승인(staged)으로 해제" },
                     "dry_run": { "type": "boolean", "description": "gc 전용: true 시 삭제 없이 정리 대상과 절감 용량만 미리 확인" },
-                    "compact": {"type":"boolean", "description":"summary에서 후보 배열·경로를 생략하고 선정, 개수, 최근 후보 ID, 오류, 배포 및 앵커 상태만 반환 (대형 공방에서 컨텍스트 절감용)"},
+                    "compact": {"type":"boolean", "description":"summary에서 후보 배열과 경로 생략. inspect에서는 긴 레시피 생략"},
                     "changed_only": {"type":"boolean","description":"summary에서 마지막 배포 이후 입력이 바뀐 슬롯, 미배포 선정본 및 실제 앵커 변경만 조회"},
                     "affected_by": {"type":"string","description":"summary에서 지정한 앵커 슬롯에 직간접으로 의존하는 슬롯만 조회"},
-                    "offset":{"type":"integer","minimum":0,"description":"summary의 필터 적용 후 시작 위치 (기본 0)"},
-                    "limit":{"type":"integer","minimum":1,"description":"summary의 페이지당 슬롯 수. 이어서 읽으려면 next_offset 지정"},
+                    "offset":{"type":"integer","minimum":0,"description":"summary·contact_sheet에서 필터 적용 후 건너뛸 슬롯 수 (기본 0)"},
+                    "limit":{"type":"integer","minimum":1,"description":"summary·contact_sheet 한 요청의 최대 슬롯 수. 다음 조회에는 next_offset 사용. 검수 중 대상을 고정하려면 slot_ids 지정"},
                     "include_rejected": { "type": "boolean", "description": "summary·contact_sheet에 폐기된 후보 포함 여부 (기본 false)" },
                     "samples_per_slot": { "type": "integer", "minimum": 1, "description": "reroll·decide(reroll_slots) 시 슬롯당 재생성 샘플 수 (기본 1)" },
                     "max_anlas": { "type": "integer", "minimum": 0, "description": "reroll·decide(reroll_slots) 시 선택적 최대 유료 Anlas 상한 가드" },
@@ -686,6 +755,7 @@ pub fn tool_definitions() -> Value {
                     "target_dir": { "type": "string", "description": "선택적 로컬 배포 대상 폴더 경로 오버라이드" },
                     "target": { "type": "string", "description": "멀티 타겟(targets:) 매니페스트에서 특정 타겟 이름만 선택 배포" },
                     "include_staged": { "type": "boolean", "description": "가승인(staged) 슬롯 함께 배포 여부 (기본 true: locked+staged 배포; false 지정 시 locked만 배포)" },
+                    "changed_only": { "type": "boolean", "description": "items에서 변경 없는 파일을 제외해 새로 인계할 파일만 반환. 전체 배포와 집계는 그대로 유지" },
                     "dry_run": { "type": "boolean", "description": "true 시 파일 쓰기 없이 배포 대상과 인코딩 결과만 미리 확인" },
                     "slot_id": { "type": "string", "description": "단일 슬롯만 선택 배포할 때 지정" },
                     "slot_ids": { "type": "array", "items": { "type": "string" }, "description": "일부 슬롯만 선택 배포할 때 지정" },
@@ -1434,6 +1504,24 @@ mod tests {
                     err.contains("unknown field"),
                     "{tool_name}(action={act}) unexpected error for unknown field probe: {err}"
                 );
+                let Some(action) = base.get("action").and_then(Value::as_str) else {
+                    continue;
+                };
+                let narrowed = describe(Some(tool_name), Some(action)).unwrap();
+                let schema = &narrowed["inputSchema"];
+                assert_eq!(schema["properties"]["action"]["enum"], json!([action]));
+                for (key, prop) in props {
+                    if key == "action" {
+                        continue;
+                    }
+                    let mut probe = base.clone();
+                    probe[key] = dummy_value_for_schema(prop);
+                    assert_eq!(
+                        schema["properties"].get(key).is_some(),
+                        deserialize_tool_only(tool_name, probe).is_ok(),
+                        "action-specific schema drift for {tool_name}.{act}.{key}"
+                    );
+                }
             }
 
             for (prop_name, prop_schema) in props {
@@ -1542,6 +1630,7 @@ mod tests {
                 target,
                 include_staged,
                 dry_run,
+                changed_only,
                 slot_id,
                 slot_ids,
                 force,

@@ -7,7 +7,8 @@ use crate::{
     manifest::{load_manifest, SelectionState, SlotRole},
     paths::path_to_clean_string,
     planner::resolve_slot_plan,
-    service::resolve_candidate_id_or_badge,
+    profile::resolve_review_inputs,
+    service::{merge_slot_ids, resolve_candidate_id_or_badge},
     store::{now_epoch_ms, AtelierStore, CandidateRecord},
     write_atomic,
 };
@@ -19,7 +20,7 @@ use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, HashMap},
     fs,
     io::Cursor,
     path::{Path, PathBuf},
@@ -113,6 +114,15 @@ pub struct IngestItem {
     pub auto_lock: Option<bool>,
 }
 
+impl IngestItem {
+    fn explicit_ref_slot(&self) -> Option<&str> {
+        self.ref_slot_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IngestResultItem {
     pub slot_id: String,
@@ -138,31 +148,32 @@ pub struct IngestReport {
     pub items: Vec<IngestResultItem>,
 }
 
+fn first_selected_anchor(
+    store: &AtelierStore,
+    dependencies: &[String],
+) -> Result<Option<(CandidateRecord, PathBuf)>> {
+    for id in dependencies {
+        if let Some(winner) = store.resolve_winner_file(id)? {
+            return Ok(Some(winner));
+        }
+    }
+    Ok(None)
+}
+
 pub fn prepare_edit(workspace_dir: &Path, req: &PrepareEditRequest) -> Result<PrepareEditReport> {
     let manifest = load_manifest(workspace_dir)?;
-    let plan = resolve_slot_plan(&manifest)?;
-    let store_opt = AtelierStore::open_read_only(workspace_dir)?;
-
-    let mut requested_ids = Vec::new();
-    if let Some(ref single) = req.slot_id {
-        let trimmed = single.trim();
-        if !trimmed.is_empty() {
-            requested_ids.push(trimmed.to_string());
-        }
-    }
-    if let Some(ref list) = req.slot_ids {
-        for raw in list {
-            let trimmed = raw.trim();
-            if !trimmed.is_empty() && !requested_ids.iter().any(|existing| existing == trimmed) {
-                requested_ids.push(trimmed.to_string());
-            }
-        }
-    }
-    if requested_ids.is_empty() {
-        return Err(UibeniError::Manifest(
-            "prepare_edit requires 'slot_id' or non-empty 'slot_ids'".to_string(),
-        ));
-    }
+    let mut plan = resolve_slot_plan(&manifest)?;
+    let requested_ids = merge_slot_ids(req.slot_id.as_deref(), req.slot_ids.as_deref())
+        .filter(|ids| !ids.is_empty())
+        .ok_or_else(|| {
+            UibeniError::Manifest("prepare_edit requires 'slot_id' or non-empty 'slot_ids'".into())
+        })?;
+    let explicit_target = req
+        .candidate_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let static_refs = resolve_review_inputs(workspace_dir, &manifest, &mut plan, &requested_ids);
 
     let stage_path = req
         .stage_dir
@@ -170,10 +181,23 @@ pub fn prepare_edit(workspace_dir: &Path, req: &PrepareEditRequest) -> Result<Pr
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(PathBuf::from);
-    if let Some(ref dir) = stage_path {
-        fs::create_dir_all(dir)?;
-    }
+    // Resolve every requested slot and badge before copying even the first REF.
+    let mut copies = Vec::new();
+    let mut output_path = |src: &Path, name: String| {
+        let Some(dir) = &stage_path else {
+            return path_to_clean_string(src);
+        };
+        let ext = src.extension().and_then(|s| s.to_str()).unwrap_or("png");
+        let dest = dir.join(format!("{name}.{ext}"));
+        copies.push((src.to_owned(), dest.clone()));
+        path_to_clean_string(&dest)
+    };
 
+    let store_opt = AtelierStore::open_read_only(workspace_dir)?;
+    let snapshot = store_opt
+        .as_ref()
+        .map(AtelierStore::begin_read_snapshot)
+        .transpose()?;
     let mut items = Vec::with_capacity(requested_ids.len());
     for slot_id in &requested_ids {
         let slot = plan
@@ -182,20 +206,11 @@ pub fn prepare_edit(workspace_dir: &Path, req: &PrepareEditRequest) -> Result<Pr
             .find(|s| &s.id == slot_id)
             .ok_or_else(|| UibeniError::NotFound(format!("slot '{slot_id}' not found in plan")))?;
 
-        let anchor_slot_id = slot.depends_on.first().cloned();
+        let mut anchor_slot_id = slot.depends_on.first().cloned();
         let mut anchor_candidate_id = None;
         let mut anchor_image_path = None;
         let mut anchor_width = None;
         let mut anchor_height = None;
-
-        let explicit_target = if requested_ids.len() == 1 {
-            req.candidate_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-        } else {
-            None
-        };
 
         let mut target_candidate_id = None;
         let mut target_image_path = None;
@@ -203,64 +218,67 @@ pub fn prepare_edit(workspace_dir: &Path, req: &PrepareEditRequest) -> Result<Pr
         let mut target_height = None;
 
         if let Some(ref store) = store_opt {
-            if let Some(ref dep_slot) = anchor_slot_id {
-                if let Some((cand, src_path)) = store.resolve_winner_file(dep_slot)? {
-                    let resolved_path = if let Some(ref dir) = stage_path {
-                        let ext = src_path
-                            .extension()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("png");
-                        let dest = dir.join(format!("{}__REF.{ext}", slot.id));
-                        fs::copy(&src_path, &dest)?;
-                        dest
-                    } else {
-                        src_path
-                    };
-                    anchor_candidate_id = Some(cand.id);
-                    anchor_image_path = Some(path_to_clean_string(&resolved_path));
-                    anchor_width = Some(cand.width);
-                    anchor_height = Some(cand.height);
+            let target = if let Some(raw_cid) = explicit_target {
+                let cid = resolve_candidate_id_or_badge(store, &slot.id, raw_cid)?;
+                Some(store.get_candidate(&cid)?.ok_or_else(|| {
+                    UibeniError::NotFound(format!(
+                        "candidate '{raw_cid}' not found for slot '{}'",
+                        slot.id
+                    ))
+                })?)
+            } else if let Some(cid) = store.get_selection(&slot.id)?.state.candidate_id() {
+                store.get_candidate(cid)?
+            } else {
+                store.list_candidates(&slot.id, false)?.pop()
+            };
+            if let Some(cand) = target {
+                if cand.slot_id != slot.id {
+                    return Err(UibeniError::Manifest(format!(
+                        "candidate '{}' belongs to slot '{}', not '{}'",
+                        cand.id, cand.slot_id, slot.id
+                    )));
+                }
+                let src_path = store.runtime_dir().join(&cand.file_rel_path);
+                if src_path.is_file() {
+                    target_image_path = Some(output_path(
+                        &src_path,
+                        format!("{}__TARGET_{}", slot.id, cand.id),
+                    ));
+                    target_candidate_id = Some(cand.id);
+                    target_width = Some(cand.width);
+                    target_height = Some(cand.height);
+                } else if explicit_target.is_some() {
+                    return Err(UibeniError::NotFound(format!(
+                        "candidate '{}' image file '{}' is missing",
+                        cand.id,
+                        src_path.display()
+                    )));
                 }
             }
 
-            let target_cand_id = if let Some(raw_cid) = explicit_target {
-                Some(resolve_candidate_id_or_badge(store, &slot.id, raw_cid)?)
-            } else if let Some(cid) = store.get_selection(&slot.id)?.state.candidate_id() {
-                Some(cid.to_string())
-            } else {
-                store
-                    .list_candidates(&slot.id, false)?
-                    .last()
-                    .map(|c| c.id.clone())
-            };
-
-            if let Some(ref cid) = target_cand_id {
-                if let Some(cand) = store.get_candidate(cid)? {
-                    let src_path = store.runtime_dir().join(&cand.file_rel_path);
-                    if src_path.is_file() {
-                        let resolved_path = if let Some(ref dir) = stage_path {
-                            let ext = src_path
-                                .extension()
-                                .and_then(|s| s.to_str())
-                                .unwrap_or("png");
-                            let dest = dir.join(format!("{}__TARGET_{}.{ext}", slot.id, cand.id));
-                            fs::copy(&src_path, &dest)?;
-                            dest
-                        } else {
-                            src_path
-                        };
-                        target_candidate_id = Some(cand.id);
-                        target_image_path = Some(path_to_clean_string(&resolved_path));
-                        target_width = Some(cand.width);
-                        target_height = Some(cand.height);
-                    }
-                }
+            if let Some((cand, src_path)) = first_selected_anchor(store, &slot.depends_on)? {
+                anchor_slot_id = Some(cand.slot_id);
+                anchor_candidate_id = Some(cand.id);
+                anchor_image_path = Some(output_path(&src_path, format!("{}__REF", slot.id)));
+                anchor_width = Some(cand.width);
+                anchor_height = Some(cand.height);
             }
         } else if let Some(raw_cid) = explicit_target {
             return Err(UibeniError::NotFound(format!(
                 "candidate '{raw_cid}' not found for slot '{}'",
                 slot.id
             )));
+        }
+        if let Some(image) = static_refs
+            .get(&slot.id)
+            .filter(|_| anchor_image_path.is_none())
+        {
+            anchor_slot_id = None;
+            anchor_image_path = Some(output_path(image, format!("{}__REF", slot.id)));
+            if let Ok((width, height)) = image::image_dimensions(image) {
+                anchor_width = Some(width);
+                anchor_height = Some(height);
+            }
         }
 
         items.push(PrepareEditItem {
@@ -279,6 +297,13 @@ pub fn prepare_edit(workspace_dir: &Path, req: &PrepareEditRequest) -> Result<Pr
         });
     }
 
+    drop(snapshot);
+    if let Some(ref dir) = stage_path {
+        fs::create_dir_all(dir)?;
+    }
+    for (src, dest) in copies {
+        fs::copy(src, dest)?;
+    }
     Ok(PrepareEditReport {
         stage_dir: stage_path.as_deref().map(path_to_clean_string),
         items,
@@ -318,20 +343,36 @@ pub fn ingest_candidates(
     }
 
     let manifest = load_manifest(workspace_dir)?;
-    let plan = resolve_slot_plan(&manifest)?;
+    let mut plan = resolve_slot_plan(&manifest)?;
+    // Keep the manifest's recipe default separate from profile references
+    // that may have no selected candidate at all.
+    let by_id: HashMap<_, _> = plan
+        .slots
+        .iter()
+        .enumerate()
+        .map(|(idx, slot)| (&slot.id, idx))
+        .collect();
+    let mut targets = Vec::with_capacity(items.len());
+    for item in items {
+        let &idx = by_id.get(&item.slot_id).ok_or_else(|| {
+            UibeniError::NotFound(format!("slot '{}' not found in plan", item.slot_id))
+        })?;
+        targets.push((item, idx, plan.slots[idx].depends_on.first().cloned()));
+    }
+    // Use the same @winner dependencies as prepare_edit. Static style images
+    // may be useful for review but must never determine an edit's canvas.
+    let automatic_slots = items
+        .iter()
+        .filter(|item| item.parent_candidate_id.is_none() && item.explicit_ref_slot().is_none())
+        .map(|item| &item.slot_id);
+    resolve_review_inputs(workspace_dir, &manifest, &mut plan, automatic_slots);
     let mut store = AtelierStore::open(workspace_dir)?;
     let rt_dir = store.runtime_dir();
 
     // Phase 1: Validate every item upfront so no orphan files or partial DB rows are written on error.
     let mut specs = Vec::with_capacity(items.len());
-    for item in items {
-        let slot = plan
-            .slots
-            .iter()
-            .find(|s| s.id == item.slot_id)
-            .ok_or_else(|| {
-                UibeniError::NotFound(format!("slot '{}' not found in plan", item.slot_id))
-            })?;
+    for (item, idx, manifest_ref) in targets {
+        let slot = &plan.slots[idx];
 
         let auto_lock = item.auto_lock.unwrap_or(false);
         let auto_stage = item.auto_stage.unwrap_or(false) || auto_lock;
@@ -356,27 +397,24 @@ pub fn ingest_candidates(
             None
         };
 
-        let ref_slot_id = item
-            .ref_slot_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(ToString::to_string)
-            .or_else(|| slot.depends_on.first().cloned());
-
-        let (base_dimensions, anchor_hop) = if let Some(ref parent) = resolved_parent {
-            (Some((parent.width, parent.height)), parent.generation_hop)
-        } else if let Some(ref anchor_slot) = ref_slot_id {
-            match store.resolve_winner_file(anchor_slot)? {
-                Some((anchor_cand, _)) => (
-                    Some((anchor_cand.width, anchor_cand.height)),
-                    anchor_cand.generation_hop,
-                ),
-                None => (None, 0),
-            }
+        let explicit_ref = item.explicit_ref_slot();
+        let anchor = if resolved_parent.is_some() {
+            None
+        } else if let Some(id) = explicit_ref {
+            store.resolve_winner_file(id)?
         } else {
-            (None, 0)
+            first_selected_anchor(&store, &slot.depends_on)?
         };
+        let anchor = anchor.as_ref().map(|(candidate, _)| candidate);
+        let ref_slot_id = explicit_ref
+            .map(str::to_owned)
+            .or_else(|| anchor.map(|cand| cand.slot_id.clone()))
+            .or(manifest_ref);
+        let source = resolved_parent.as_ref().or(anchor);
+        let base_dimensions = source.map(|cand| (cand.width, cand.height));
+        let generation_hop = source
+            .map_or(0, |cand| cand.generation_hop)
+            .saturating_add(1);
 
         let backend = item
             .backend
@@ -385,11 +423,6 @@ pub fn ingest_candidates(
             .filter(|s| !s.is_empty())
             .unwrap_or("nanobanana")
             .to_string();
-        let generation_hop = match &resolved_parent {
-            Some(p) => p.generation_hop.saturating_add(1),
-            None => anchor_hop.saturating_add(1),
-        };
-
         specs.push(ValidatedIngestSpec {
             slot_id: slot.id.clone(),
             src_path,

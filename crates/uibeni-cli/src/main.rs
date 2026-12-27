@@ -10,18 +10,16 @@ use std::{
     process::ExitCode,
 };
 use uibeni_core::{
+    cache::AtelierCache,
     config::{clear_novelai_token, resolve_novelai_token, set_novelai_token, RuntimeConfig},
-    export::{export_workspace, ExportOptions},
     ingest::{ingest_candidates, IngestItem},
-    init_workspace_with_options,
     service::{
-        gc_workspace, handle_explain_plan, handle_plan, resolve_candidate_id_or_badge,
-        review_summary, CompiledSlotSpec, ExplainPlanRequest, PlanRequest, ReviewRequest,
-        WorkerLauncher,
+        dispatch_plan_command, gc_workspace, handle_explain_plan, handle_export, handle_plan,
+        review_summary, CompiledSlotSpec, ExplainPlanRequest, ExportRequest, PlanCommand,
+        PlanRequest, ReviewRequest, WorkerLauncher,
     },
-    store::{AtelierStore, CropRect},
+    store::{AtelierStore, CropRect, ReviewDecisionTxInput},
     worker::{ensure_worker_spawned, run_worker_until_idle, WorkerOptions},
-    InitPreset,
 };
 
 #[derive(Parser)]
@@ -44,12 +42,21 @@ enum Command {
         /// 공방 이름
         #[arg(long, default_value = "uibeni-atelier")]
         name: String,
-        /// 배포 대상 폴더 경로
+        /// 배포 대상 폴더 경로 (상대 경로는 공방 기준)
         #[arg(long)]
         target: Option<String>,
+        /// 일반 에셋의 대상 폴더 내 경로 (기본 assets/other/image, 예시 assets 또는 images)
+        #[arg(long)]
+        assets_subdir: Option<String>,
         /// 시작 프리셋 (기본 nai-v5 [0 Anlas] | comfyui)
         #[arg(long)]
         preset: Option<String>,
+        /// 예제 매트릭스 대신 지정한 슬롯만 생성 (반복 지정 가능)
+        #[arg(long = "slot")]
+        slot_ids: Vec<String>,
+        /// 공방과 매니페스트의 절대경로를 JSON으로 출력
+        #[arg(long)]
+        json: bool,
     },
     /// 매니페스트 검증, 슬롯 전개, @winner DAG, 예상 Anlas를 확인합니다.
     Plan {
@@ -68,7 +75,7 @@ enum Command {
         #[arg(long)]
         preflight: bool,
         /// 각 슬롯의 최종 컴파일된 프롬프트·바인딩·태그 린트 경고를 드라이런 출력
-        #[arg(long)]
+        #[arg(long, conflicts_with = "preflight")]
         explain: bool,
         /// JSON 형식으로 출력
         #[arg(long)]
@@ -90,6 +97,18 @@ enum Command {
         /// JSON 요약에서 원본 경로와 상세 후보 배열 생략
         #[arg(long)]
         compact: bool,
+        /// 미배포 선정본·배포 후 변경·앵커 변경 슬롯만 확인
+        #[arg(long)]
+        changed_only: bool,
+        /// 지정한 앵커에 직간접으로 의존하는 슬롯만 확인
+        #[arg(long)]
+        affected_by: Option<String>,
+        /// 필터 적용 후 건너뛸 슬롯 수
+        #[arg(long)]
+        offset: Option<usize>,
+        /// 반환할 최대 슬롯 수 (다음 페이지는 next_offset)
+        #[arg(long)]
+        limit: Option<usize>,
         /// JSON 형식으로 출력
         #[arg(long)]
         json: bool,
@@ -102,6 +121,13 @@ enum Command {
     },
     /// stdio JSON-RPC MCP 서버를 실행합니다.
     Mcp,
+    /// MCP 도구 목록이나 특정 도구·동작의 입력 JSON 스키마를 실행 없이 확인합니다.
+    Schema {
+        /// 예) uibeni_batch
+        tool: Option<String>,
+        /// 예) enqueue
+        action: Option<String>,
+    },
     /// MCP 도구를 CLI에서 직접 1회 호출합니다.
     Call {
         /// 호출할 도구 이름 (uibeni_env | uibeni_plan | uibeni_batch | uibeni_review | uibeni_export)
@@ -110,7 +136,7 @@ enum Command {
         #[arg(long, visible_alias = "json")]
         args: Option<String>,
         /// JSON 인자 파일 경로
-        #[arg(long)]
+        #[arg(long, conflicts_with = "args")]
         args_file: Option<PathBuf>,
     },
     /// 선별된 에셋(기본 locked, --include-staged 포함 가능)을 크롭·리사이즈·메타데이터 제거 후 타겟 폴더에 증분 배포합니다.
@@ -129,6 +155,9 @@ enum Command {
         /// 파일 쓰기 없이 배포 리포트만 확인
         #[arg(long)]
         dry_run: bool,
+        /// 결과 items에서 변경 없는 파일만 제외 (배포 범위와 집계는 그대로 유지)
+        #[arg(long)]
+        changed_only: bool,
         /// 전체 재인코딩 (기본적으로 외부에서 수정한 파일은 보호)
         #[arg(long)]
         force: bool,
@@ -161,9 +190,10 @@ enum Command {
         /// 에셋 공방 폴더 경로
         dir: PathBuf,
         /// 가승인(staged) 상태인 모든 슬롯을 일괄 잠금
-        #[arg(long)]
+        #[arg(long, conflicts_with_all = ["slot_id", "candidate_id", "crop"])]
         all_staged: bool,
         /// 단건 잠금 대상 슬롯 ID
+        #[arg(required_unless_present = "all_staged")]
         slot_id: Option<String>,
         /// 후보 ID 또는 컨택트 시트 배지(#1, #2...)
         candidate_id: Option<String>,
@@ -176,9 +206,10 @@ enum Command {
         /// 에셋 공방 폴더 경로
         dir: PathBuf,
         /// 잠긴(locked) 모든 슬롯을 일괄 해제
-        #[arg(long)]
+        #[arg(long, conflicts_with = "slot_id")]
         all_locked: bool,
         /// 잠금 해제할 슬롯 ID
+        #[arg(required_unless_present = "all_locked")]
         slot_id: Option<String>,
     },
     /// 외부 편집 이미지를 공방 후보로 편입합니다(캔버스 비율 맞춤 지원).
@@ -255,14 +286,33 @@ fn run(cli: Cli) -> Result<(), String> {
             dir,
             name,
             target,
+            assets_subdir,
             preset,
+            slot_ids,
+            json,
         } => {
-            let parsed_preset = InitPreset::parse(preset.as_deref().unwrap_or("nai-v5"))
-                .map_err(|e| e.to_string())?;
-            let manifest_path =
-                init_workspace_with_options(&dir, &name, target.as_deref(), parsed_preset)
-                    .map_err(|e| e.to_string())?;
-            println!("initialized uibeni atelier: {}", manifest_path.display());
+            let result = dispatch_plan_command(
+                PlanCommand::Init {
+                    workspace_dir: dir.to_string_lossy().into_owned(),
+                    name: Some(name),
+                    target_dir: target,
+                    assets_subdir,
+                    preset,
+                    slot_id: None,
+                    slot_ids: (!slot_ids.is_empty()).then_some(slot_ids),
+                },
+                None,
+                &mut AtelierCache::default(),
+            )
+            .map_err(|e| e.to_string())?;
+            if json {
+                println!("{result}");
+            } else {
+                println!(
+                    "initialized uibeni atelier: {}",
+                    result["manifest_path"].as_str().unwrap_or_default()
+                );
+            }
             Ok(())
         }
         Command::Plan {
@@ -449,33 +499,35 @@ fn run(cli: Cli) -> Result<(), String> {
             slot_ids,
             include_rejected,
             compact,
+            changed_only,
+            affected_by,
+            offset,
+            limit,
             json,
         } => {
-            let summary = review_summary(&ReviewRequest {
+            let mut summary = review_summary(&ReviewRequest {
                 workspace_dir: dir.to_string_lossy().to_string(),
                 action: uibeni_core::service::ReviewAction::Summary,
                 slot_ids: (!slot_ids.is_empty()).then_some(slot_ids),
                 slot_filter: filter,
                 include_rejected: Some(include_rejected),
                 compact: Some(compact || !json),
+                changed_only: Some(changed_only),
+                affected_by,
+                offset,
+                limit,
                 ..Default::default()
             })
             .map_err(|e| e.to_string())?;
 
-            let (paused, lease) =
-                match AtelierStore::open_read_only(&dir).map_err(|e| e.to_string())? {
-                    Some(store) => (
-                        store.is_paused().map_err(|e| e.to_string())?,
-                        store.read_lease().map_err(|e| e.to_string())?,
-                    ),
-                    None => (false, None),
-                };
-
-            let slots_arr = summary["slots"].as_array().cloned().unwrap_or_default();
+            let slots_arr = summary["slots"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default();
             let mut empty_slots = 0usize;
             let mut staged_slots = 0usize;
             let mut locked_slots = 0usize;
-            for s in &slots_arr {
+            for s in slots_arr {
                 match s["selection"]["state"].as_str().unwrap_or("empty") {
                     "locked" => locked_slots += 1,
                     "staged" => staged_slots += 1,
@@ -483,30 +535,20 @@ fn run(cli: Cli) -> Result<(), String> {
                 }
             }
 
-            let payload = serde_json::json!({
-                "workspace_name": summary["workspace_name"],
-                "paused": paused,
-                "lease": lease,
-                "total_slots": slots_arr.len(),
-                "locked_slots": locked_slots,
-                "staged_slots": staged_slots,
-                "empty_slots": empty_slots,
-                "queue_counts": summary["queue_counts"],
-                "slots": slots_arr,
-            });
-
             if json {
-                println!(
-                    "{}",
-                    serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
-                );
+                summary["total_slots"] = slots_arr.len().into();
+                summary["locked_slots"] = locked_slots.into();
+                summary["staged_slots"] = staged_slots.into();
+                summary["empty_slots"] = empty_slots.into();
+                print_json(&summary, compact)?;
             } else {
-                let name = payload["workspace_name"].as_str().unwrap_or("-");
-                let qc = &payload["queue_counts"];
-                let worker_label = if payload["lease"]["active"].as_bool().unwrap_or(false) {
+                let name = summary["workspace_name"].as_str().unwrap_or("-");
+                let qc = &summary["queue_counts"];
+                let paused = summary["paused"].as_bool().unwrap_or(false);
+                let worker_label = if summary["lease"]["active"].as_bool().unwrap_or(false) {
                     format!(
                         "active (pid {})",
-                        payload["lease"]["pid"].as_u64().unwrap_or(0)
+                        summary["lease"]["pid"].as_u64().unwrap_or(0)
                     )
                 } else {
                     "idle".to_string()
@@ -517,17 +559,24 @@ fn run(cli: Cli) -> Result<(), String> {
                     if paused { " [PAUSED]" } else { "" }
                 );
                 println!(
-                    "Queue: queued={} waiting={} submitting={} running={} completed={} failed={} uncertain={} cancelled={}",
+                    "Queue: queued={} waiting={} submitting={} running={} cancelling={} completed={} failed={} uncertain={} cancelled={}",
                     qc["queued"].as_u64().unwrap_or(0),
                     qc["waiting_anchor"].as_u64().unwrap_or(0),
                     qc["submitting"].as_u64().unwrap_or(0),
                     qc["running"].as_u64().unwrap_or(0),
+                    qc["cancelling"].as_u64().unwrap_or(0),
                     qc["completed"].as_u64().unwrap_or(0),
                     qc["failed"].as_u64().unwrap_or(0),
                     qc["uncertain"].as_u64().unwrap_or(0),
                     qc["cancelled"].as_u64().unwrap_or(0),
                 );
-                for s in &slots_arr {
+                if limit.is_some() || offset.is_some() {
+                    println!(
+                        "  matched={} next_offset={}",
+                        summary["matched_slots"], summary["next_offset"]
+                    );
+                }
+                for s in slots_arr {
                     let sid = s["slot_id"].as_str().unwrap_or("-");
                     let state = s["selection"]["state"].as_str().unwrap_or("empty");
                     let cid = s["selection"]["candidate_id"].as_str().unwrap_or("-");
@@ -547,6 +596,14 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Command::Mcp => mcp::run_stdio_server().map_err(|e| e.to_string()),
+        Command::Schema { tool, action } => {
+            let schema = mcp::describe(tool.as_deref(), action.as_deref())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&schema).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
         Command::Call {
             tool,
             args,
@@ -571,12 +628,9 @@ fn run(cli: Cli) -> Result<(), String> {
             let args_val: serde_json::Value =
                 serde_json::from_str(raw_json.strip_prefix('\u{feff}').unwrap_or(&raw_json))
                     .map_err(|e| format!("invalid JSON arguments: {e}"))?;
+            let compact = args_val["compact"].as_bool().unwrap_or(false);
             let result = mcp::dispatch_tool(&tool, args_val, None, &WorkerLauncher::SpawnDetached)?;
-            println!(
-                "{}",
-                serde_json::to_string_pretty(&result).map_err(|e| e.to_string())?
-            );
-            Ok(())
+            print_json(&result, compact)
         }
         Command::Export {
             dir,
@@ -584,26 +638,27 @@ fn run(cli: Cli) -> Result<(), String> {
             target_name,
             include_staged,
             dry_run,
+            changed_only,
             force,
             overwrite_external,
             prune_orphans,
             no_lockfile,
             slot_ids,
         } => {
-            let report = export_workspace(
-                &dir,
-                &ExportOptions {
-                    target_dir: target,
-                    target: target_name,
-                    include_staged,
-                    dry_run,
-                    slot_ids: (!slot_ids.is_empty()).then_some(slot_ids),
-                    force,
-                    overwrite_external,
-                    prune_orphans,
-                    write_lockfile: !no_lockfile,
-                },
-            )
+            let report = handle_export(&ExportRequest {
+                workspace_dir: dir.to_string_lossy().into_owned(),
+                target_dir: target,
+                target: target_name,
+                include_staged,
+                dry_run,
+                changed_only,
+                slot_id: None,
+                slot_ids: (!slot_ids.is_empty()).then_some(slot_ids),
+                force,
+                overwrite_external,
+                prune_orphans,
+                write_lockfile: !no_lockfile,
+            })
             .map_err(|e| e.to_string())?;
             println!(
                 "{}",
@@ -664,6 +719,15 @@ fn run(cli: Cli) -> Result<(), String> {
             candidate_id,
             crop,
         } => {
+            let crop = crop.as_deref().map(parse_crop_arg).transpose()?;
+            if candidate_id
+                .as_deref()
+                .is_some_and(|id| id.trim().is_empty())
+            {
+                return Err(
+                    "blank candidate ID. Omit it to lock the selected or latest candidate".into(),
+                );
+            }
             let mut store = AtelierStore::open(&dir).map_err(|e| e.to_string())?;
             if all_staged {
                 let (selections, promoted) = store.lock_all_staged().map_err(|e| e.to_string())?;
@@ -687,34 +751,17 @@ fn run(cli: Cli) -> Result<(), String> {
             }
             let slot_id =
                 slot_id.ok_or_else(|| "missing <SLOT_ID> (or pass --all-staged)".to_string())?;
-            let resolved_cid = if let Some(raw_cid) = candidate_id {
-                resolve_candidate_id_or_badge(&store, &slot_id, &raw_cid)
-                    .map_err(|e| e.to_string())?
-            } else if let Some(cid) = store
-                .get_selection(&slot_id)
-                .map_err(|e| e.to_string())?
-                .state
-                .candidate_id()
-                .map(str::to_owned)
-            {
-                cid
-            } else {
-                store
-                    .list_candidates(&slot_id, false)
-                    .map_err(|e| e.to_string())?
-                    .last()
-                    .map(|c| c.id.clone())
-                    .ok_or_else(|| format!("slot '{slot_id}' has no active candidate to lock"))?
-            };
-            let (mut selection, promoted) = store
-                .lock_pick(&slot_id, &resolved_cid)
-                .map_err(|e| e.to_string())?;
-            if let Some(raw_crop) = crop {
-                let rect = parse_crop_arg(&raw_crop)?;
-                selection = store
-                    .set_slot_crop(&slot_id, Some(rect))
-                    .map_err(|e| e.to_string())?;
+            let mut edit = ReviewDecisionTxInput::default();
+            edit.locks
+                .insert(slot_id.clone(), candidate_id.unwrap_or_default());
+            if let Some(rect) = crop {
+                edit.crops.insert(slot_id.clone(), Some(rect));
             }
+            let outcome = store
+                .apply_review_decision(&edit)
+                .map_err(|e| e.to_string())?;
+            let selection = &outcome.selections[&slot_id];
+            let promoted = outcome.promoted_waiting_jobs;
             let worker_started = if promoted > 0 && !store.is_paused().map_err(|e| e.to_string())? {
                 ensure_worker_spawned(&dir).map_err(|e| e.to_string())?
             } else {
@@ -804,6 +851,18 @@ fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
     }
+}
+
+fn print_json(value: &serde_json::Value, compact: bool) -> Result<(), String> {
+    if compact {
+        println!("{value}");
+    } else {
+        println!(
+            "{}",
+            serde_json::to_string_pretty(value).map_err(|e| e.to_string())?
+        );
+    }
+    Ok(())
 }
 
 fn parse_crop_arg(raw: &str) -> Result<CropRect, String> {

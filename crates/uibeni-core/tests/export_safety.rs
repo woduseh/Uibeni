@@ -53,6 +53,219 @@ const ONE: &str = "slots: [{id: A, output_path: assets/A.png}]";
 const TWO: &str = "slots: [{id: A, output_path: assets/A.png}, {id: B, output_path: assets/B.png}]";
 
 #[test]
+fn shared_directory_keeps_per_target_encoding_and_never_prunes_a_sibling() {
+    let dir = atelier();
+    let ws = dir.path().join("ws");
+    manifest(
+        &ws,
+        concat!(
+            "targets: {small: {dir: ../bot/., max_dimension: 8, format: {kind: webp_lossless}}}\n",
+            "slots: [{id: A, output_path: A.webp}, {id: B, target: small, output_path: B.webp}]",
+        ),
+    );
+    stage(&ws, "A", 50);
+    stage(&ws, "B", 90);
+    let report = export_workspace(&ws, &opts()).unwrap();
+    let a = report.items.iter().find(|i| i.slot_id == "A").unwrap();
+    let b = report.items.iter().find(|i| i.slot_id == "B").unwrap();
+    assert_eq!((a.width, a.height), (16, 16));
+    assert_eq!((b.width, b.height), (8, 8));
+    assert_eq!(b.format, "webp_lossless");
+    let lock = ws.join(LOCKFILE_FILENAME);
+    let before = fs::read(&lock).unwrap();
+    for target in ["small", "default"] {
+        let partial = export_workspace(
+            &ws,
+            &ExportOptions {
+                target: Some(target.into()),
+                prune_orphans: true,
+                ..opts()
+            },
+        )
+        .unwrap();
+        assert_eq!(partial.exported_count, 1);
+        assert_eq!(partial.unchanged_count, 1);
+        assert!(partial.orphaned_outputs.is_empty());
+        assert!(partial.pruned_orphans.is_empty());
+        assert_eq!(fs::read(&lock).unwrap(), before);
+    }
+    let check = inspect_workspace(&ws).unwrap();
+    assert_eq!(check.verified_outputs, 2);
+    assert!(check.errors.is_empty());
+    assert_eq!(export_workspace(&ws, &opts()).unwrap().unchanged_count, 2);
+}
+
+#[test]
+fn nested_targets_keep_the_same_file_when_ownership_moves_between_directories() {
+    let dir = atelier();
+    let ws = dir.path().join("ws");
+    manifest(&ws, TWO);
+    stage(&ws, "A", 50);
+    stage(&ws, "B", 90);
+    export_workspace(&ws, &opts()).unwrap();
+    let file = dir.path().join("bot/assets/A.png");
+    let original = fs::read(&file).unwrap();
+    let db = Connection::open(queue_db_path(&ws)).unwrap();
+    let ledger = || {
+        db.query_row(
+            "SELECT group_concat(output_rel_path) FROM export_ledger",
+            [],
+            |r| r.get::<_, String>(0),
+        )
+        .unwrap()
+    };
+    let targets = "targets: {images: {dir: ../bot/assets}}";
+    let nested = "slots: [{id: A, target: images, output_path: A.png}]";
+    manifest(&ws, &format!("{targets}\n{nested}"));
+    let prune = ExportOptions {
+        prune_orphans: true,
+        ..opts()
+    };
+    // Only the old target is in scope. Keep A's previous ownership record until
+    // the nested target actually publishes it, but still prune the removed B.
+    let partial = export_workspace(
+        &ws,
+        &ExportOptions {
+            target: Some("default".into()),
+            ..prune.clone()
+        },
+    )
+    .unwrap();
+    assert_eq!(partial.pruned_orphans, ["assets/B.png"]);
+    assert_eq!(fs::read(&file).unwrap(), original);
+    assert_eq!(ledger(), "assets/A.png");
+
+    for (slot, path) in [(nested, "A.png"), (ONE, "assets/A.png")] {
+        manifest(&ws, &format!("{targets}\n{slot}"));
+        let report = export_workspace(&ws, &prune).unwrap();
+        assert!(report.orphaned_outputs.is_empty());
+        assert!(report.pruned_orphans.is_empty());
+        assert_eq!(report.unchanged_count, 1);
+        assert_eq!(fs::read(&file).unwrap(), original);
+        assert_eq!(ledger(), path);
+        let check = inspect_workspace(&ws).unwrap();
+        assert_eq!(check.verified_outputs, 1);
+        assert!(check.errors.is_empty());
+    }
+}
+
+#[test]
+fn nested_targets_cannot_publish_different_slots_to_one_physical_file() {
+    let dir = atelier();
+    let ws = dir.path().join("ws");
+    manifest(&ws, ONE);
+    stage(&ws, "A", 50);
+    export_workspace(&ws, &opts()).unwrap();
+    let file = dir.path().join("bot/assets/A.png");
+    let original = fs::read(&file).unwrap();
+    manifest(
+        &ws,
+        concat!(
+            "targets: {images: {dir: ../bot/assets/.}}\n",
+            "slots: [{id: A, output_path: assets/A.png}, {id: B, target: images, output_path: A.png}]"
+        ),
+    );
+    stage(&ws, "B", 90);
+    for target in [None, Some("images".into()), Some("default".into())] {
+        let error = export_workspace(
+            &ws,
+            &ExportOptions {
+                target,
+                overwrite_external: true,
+                ..opts()
+            },
+        )
+        .unwrap_err();
+        assert!(error.to_string().contains("duplicate output path"));
+        assert_eq!(fs::read(&file).unwrap(), original);
+    }
+}
+
+#[test]
+fn pruning_one_directory_removes_its_stale_lock_and_preserves_other_targets() {
+    let dir = atelier();
+    let ws = dir.path().join("ws");
+    let spec = concat!(
+        "targets: {small: {dir: ../showcase, max_dimension: 8}}\n",
+        "slots: [{id: A, output_path: A.webp}, {id: B, target: small, output_path: B.webp}]",
+    );
+    manifest(&ws, spec);
+    stage(&ws, "A", 50);
+    stage(&ws, "B", 90);
+    export_workspace(&ws, &opts()).unwrap();
+    let combined = export_workspace(
+        &ws,
+        &ExportOptions {
+            target_dir: Some("../combined".into()),
+            write_lockfile: false,
+            ..opts()
+        },
+    )
+    .unwrap();
+    let b = combined.items.iter().find(|i| i.slot_id == "B").unwrap();
+    assert_eq!(b.width, 8);
+    manifest(&ws, &spec.replace("B.webp", "new.webp"));
+    let report = export_workspace(
+        &ws,
+        &ExportOptions {
+            target: Some("small".into()),
+            prune_orphans: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(report.pruned_orphans, ["B.webp"]);
+    assert!(!dir.path().join("showcase/B.webp").exists());
+    assert!(dir.path().join("bot/A.webp").is_file());
+    let lock: AtelierLockfile =
+        from_yaml_str(&fs::read_to_string(ws.join(LOCKFILE_FILENAME)).unwrap()).unwrap();
+    assert!(lock.slots.contains_key("A"));
+    assert!(!lock.slots.contains_key("B"));
+}
+
+#[test]
+fn explicit_empty_or_unknown_export_scope_fails_before_any_write() {
+    let dir = atelier();
+    let ws = dir.path().join("ws");
+    manifest(&ws, TWO);
+    for invalid in [
+        ExportOptions {
+            slot_ids: Some(vec![]),
+            ..opts()
+        },
+        ExportOptions {
+            slot_ids: Some(vec!["A".into(), "Typo".into()]),
+            ..opts()
+        },
+        ExportOptions {
+            target: Some("  ".into()),
+            ..opts()
+        },
+        ExportOptions {
+            target_dir: Some(String::new()),
+            ..opts()
+        },
+    ] {
+        assert!(export_workspace(&ws, &invalid).is_err());
+    }
+    assert!(!ws.join(".uibeni").exists());
+    assert!(!dir.path().join("bot").exists());
+    stage(&ws, "A", 50);
+    stage(&ws, "B", 90);
+    let partial = export_workspace(
+        &ws,
+        &ExportOptions {
+            slot_ids: Some(vec!["A".into()]),
+            ..opts()
+        },
+    )
+    .unwrap();
+    assert_eq!(partial.exported_count, 1);
+    assert!(dir.path().join("bot/assets/A.png").is_file());
+    assert!(!dir.path().join("bot/assets/B.png").exists());
+}
+
+#[test]
 fn locking_a_staged_subset_updates_provenance_without_reencoding_cropped_outputs() {
     use uibeni_core::store::{AtelierStore, CropRect, ReviewDecisionTxInput};
 

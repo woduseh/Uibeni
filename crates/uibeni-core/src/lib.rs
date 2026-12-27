@@ -106,13 +106,15 @@ pub fn init_workspace_with_options(
     target_bot_dir: Option<&str>,
     preset: InitPreset,
 ) -> Result<PathBuf> {
-    init_workspace_files(dir, name, target_bot_dir, preset)
+    init_workspace_files(dir, name, target_bot_dir, preset, None, None)
 }
 
 fn starter_manifest(
     name: &str,
     target_bot_dir: Option<&str>,
     preset: InitPreset,
+    slot_ids: Option<&[String]>,
+    assets_subdir: Option<&str>,
 ) -> Result<String> {
     let safe_name = if name.trim().is_empty() {
         "uibeni-atelier"
@@ -123,18 +125,43 @@ fn starter_manifest(
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .unwrap_or("../works/bots/sample-bot");
+    let subdir = match assets_subdir {
+        None => "assets/other/image".to_owned(),
+        Some("") => serde_json::to_string("")?,
+        Some(path) => serde_json::to_string(&crate::manifest::sanitize_workspace_rel_path(path)?)?,
+    };
 
-    let (default_profile, axes_yaml, rules_yaml) = match preset {
-        InitPreset::Comfyui => (
-            "profiles/comfy-emotion.yaml",
-            include_str!("../templates/manifests/legacy-axes.yaml"),
-            include_str!("../templates/manifests/comfy-rules.yaml"),
-        ),
-        InitPreset::NaiV5 => (
-            "profiles/nai_v5.yaml",
-            include_str!("../templates/manifests/v5-axes.yaml"),
-            include_str!("../templates/manifests/v5-rules.yaml"),
-        ),
+    let (default_profile, slots_yaml) = if let Some(ids) = slot_ids {
+        if ids.is_empty() {
+            return Err(UibeniError::Manifest(
+                "init requires at least one non-blank slot ID when specified".into(),
+            ));
+        }
+        // Standalone ComfyUI slots must not depend on a sample matrix anchor.
+        let profile = match preset {
+            InitPreset::NaiV5 => "profiles/nai_v5.yaml",
+            InitPreset::Comfyui => "profiles/comfy-anchor.yaml",
+        };
+        let mut yaml = String::from("slots:\n");
+        for id in ids {
+            crate::manifest::validate_identifier(id)?;
+            yaml.push_str(&format!("  - id: {}\n", serde_json::to_string(id)?));
+        }
+        (profile, yaml)
+    } else {
+        let (profile, axes, rules) = match preset {
+            InitPreset::Comfyui => (
+                "profiles/comfy-emotion.yaml",
+                include_str!("../templates/manifests/legacy-axes.yaml"),
+                include_str!("../templates/manifests/comfy-rules.yaml"),
+            ),
+            InitPreset::NaiV5 => (
+                "profiles/nai_v5.yaml",
+                include_str!("../templates/manifests/v5-axes.yaml"),
+                include_str!("../templates/manifests/v5-rules.yaml"),
+            ),
+        };
+        (profile, format!("{axes}\n{rules}"))
     };
 
     let manifest_yaml = format!(
@@ -144,15 +171,14 @@ default_profile: {default_profile}
 
 target:
   dir: {}
-  assets_subdir: assets/other/image
+  assets_subdir: {subdir}
   icon_path: assets/icon/image/main.png
   format:
     kind: webp_lossy
     quality: 86
   max_dimension: 1280
 
-{axes_yaml}
-{rules_yaml}"#,
+{slots_yaml}"#,
         serde_json::to_string(safe_name)?,
         serde_json::to_string(target_dir)?,
     );
@@ -187,8 +213,10 @@ fn init_workspace_files(
     name: &str,
     target_bot_dir: Option<&str>,
     preset: InitPreset,
+    slot_ids: Option<&[String]>,
+    assets_subdir: Option<&str>,
 ) -> Result<PathBuf> {
-    let manifest = starter_manifest(name, target_bot_dir, preset)?;
+    let manifest = starter_manifest(name, target_bot_dir, preset, slot_ids, assets_subdir)?;
     let manifest_path = dir.join(MANIFEST_FILENAME);
     if manifest_path.try_exists()? {
         return Err(UibeniError::Manifest(format!(

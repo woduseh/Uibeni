@@ -15,7 +15,7 @@ use crate::{
         normalize_nai_reference_canvas_for_model_with_crop, NovelAiClient,
     },
     profile::{
-        apply_comfy_params_override, compile_slot_with_override, novelai_effective_model,
+        comfyui::apply_comfy_params_with, compile_slot_with_override, novelai_effective_model,
         novelai_is_v5_precise_reference_model, NativeSpec, ResolvedComfyUiSpec, ResolvedComfyValue,
         NOVELAI_DEFAULT_JITTER_MIN_MS,
     },
@@ -762,8 +762,7 @@ fn prepare_and_submit_comfy_job(
         let val = match &binding.value {
             ResolvedComfyValue::Json(v) => v.clone(),
             ResolvedComfyValue::Seed { offset } => {
-                let effective = (job.seed as i64).saturating_add(*offset).max(0);
-                Value::from(effective)
+                Value::from(job.seed.saturating_add_signed(*offset))
             }
             ResolvedComfyValue::Image(img_ref) => {
                 let image = inputs.image(img_ref)?;
@@ -792,12 +791,17 @@ fn prepare_and_submit_comfy_job(
             .and_then(|n| n.get_mut("inputs"))
             .and_then(Value::as_object_mut)
         {
-            inputs.insert(batch_field.clone(), Value::from(job.batch_size.max(1)));
+            let size = Value::from(job.batch_size.max(1));
+            resolved_bindings_summary
+                .insert(format!("{batch_node_id}.{batch_field}"), size.clone());
+            inputs.insert(batch_field.clone(), size);
         }
     }
 
     if let Some(ref ov) = spec.params_override {
-        apply_comfy_params_override(&mut workflow, ov);
+        apply_comfy_params_with(&mut workflow, ov, |id, field, val| {
+            resolved_bindings_summary.insert(format!("{id}.{field}"), val.clone());
+        });
     }
 
     let recipe = json!({
@@ -892,6 +896,7 @@ fn await_and_save_comfy_job(
         Some(&in_flight.recipe),
         false,
     )
+    .map(|_| ())
 }
 
 fn record_job_outcome(
@@ -921,33 +926,22 @@ fn record_job_outcome(
             uncertain,
             ..
         }) => {
-            let current_status = store.get_job(&job.id)?.map(|j| j.status);
-            if matches!(
-                current_status,
-                Some(JobStatus::Cancelled | JobStatus::Uncertain)
-            ) {
-            } else if uncertain {
-                store.mark_job_uncertain(&job.id, &code, &message, None)?;
-                stats.uncertain += 1;
-            } else if matches!(current_status, Some(JobStatus::Cancelling))
-                || code == "COMFYUI_CANCELLED"
-                || code == "NOVELAI_CANCELLED"
-            {
+            if uncertain {
+                if !matches!(
+                    store.get_job(&job.id)?.map(|j| j.status),
+                    Some(JobStatus::Cancelled | JobStatus::Uncertain)
+                ) {
+                    store.mark_job_uncertain(&job.id, &code, &message, None)?;
+                    stats.uncertain += 1;
+                }
+            } else if code == "COMFYUI_CANCELLED" || code == "NOVELAI_CANCELLED" {
                 store.mark_job_cancelled(&job.id)?;
             } else if store.fail_active_job(&job.id, &code, &message, None)? {
                 stats.failed += 1;
             }
         }
         Err(err) => {
-            let current_status = store.get_job(&job.id)?.map(|j| j.status);
-            if matches!(current_status, Some(JobStatus::Cancelling)) {
-                store.mark_job_cancelled(&job.id)?;
-            } else if store.fail_active_job(
-                &job.id,
-                "JOB_EXECUTION_ERROR",
-                &err.to_string(),
-                None,
-            )? {
+            if store.fail_active_job(&job.id, "JOB_EXECUTION_ERROR", &err.to_string(), None)? {
                 stats.failed += 1;
             }
         }

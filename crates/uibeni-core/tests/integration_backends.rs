@@ -498,7 +498,7 @@ fn comfyui_native_batch_size_refine_extends_and_preflight() {
         ws.join("workflows/draft.json"),
         r#"{
           "1": { "class_type": "CheckpointLoaderSimple", "inputs": { "ckpt_name": "ok_model.safetensors" } },
-          "3": { "class_type": "KSampler", "inputs": { "seed": 0, "sampler_name": "euler", "scheduler": "karras" } },
+          "3": { "class_type": "KSampler", "inputs": { "seed": 0, "steps": 12, "cfg": 5, "sampler_name": "euler", "scheduler": "karras" } },
           "6": { "class_type": "CLIPTextEncode", "inputs": { "text": "" } },
           "9": { "class_type": "SaveImage", "inputs": {} },
           "10": { "class_type": "EmptyLatentImage", "inputs": { "batch_size": 1 } }
@@ -524,7 +524,7 @@ backend: comfyui
 workflow: workflows/draft.json
 output_node: "9"
 batch_size_binding: "10.inputs.batch_size"
-max_batch_size: 4
+max_batch_size: 17
 poll_interval_ms: 50
 bindings:
   "3.inputs.seed": "@seed"
@@ -610,30 +610,55 @@ rules:
     .unwrap();
     assert!(ok_plan.preflight_issues.is_empty());
 
-    let draft_batch = handle_batch(
+    let draft = BatchRequest {
+        workspace_dir: ws.to_string_lossy().to_string(),
+        action: uibeni_core::service::BatchAction::Enqueue,
+        slot_ids: Some(vec!["Hero_default".into()]),
+        samples_per_slot: Some(17),
+        max_anlas: Some(0),
+        stage: Some("draft".into()),
+        seed: Some(u64::MAX - 100),
+        params_override: Some(serde_json::from_value(json!({"steps":22,"cfg":6.5})).unwrap()),
+        bindings_override: Some([("3.inputs.steps".into(), json!(11))].into()),
+        ..Default::default()
+    };
+    let preview = handle_batch(
         &BatchRequest {
-            workspace_dir: ws.to_string_lossy().to_string(),
-            action: uibeni_core::service::BatchAction::Enqueue,
-            slot_ids: Some(vec!["Hero_default".into()]),
-            samples_per_slot: Some(3),
-            max_anlas: Some(0),
-            stage: Some("draft".into()),
-            ..Default::default()
+            dry_run: Some(true),
+            ..draft.clone()
         },
         &runtime,
         &fast_worker_launcher(),
     )
     .unwrap();
+    assert_eq!(preview["planned_images"], 17);
+    assert_eq!(preview["planned_jobs"], 1);
+    let bindings = preview["slots"][0]["compiled"]["bindings"]
+        .as_array()
+        .unwrap();
+    let scalar = |key: &str| {
+        bindings
+            .iter()
+            .find(|b| b["node_id"] == "3" && b["field"] == key)
+            .unwrap()["value"]
+            .clone()
+    };
+    assert_eq!(scalar("steps"), 22);
+    assert_eq!(scalar("cfg"), 6.5);
+    assert!(prompt_payloads.lock().unwrap().is_empty());
+
+    let draft_batch = handle_batch(&draft, &runtime, &fast_worker_launcher()).unwrap();
     assert_eq!(draft_batch["enqueued"], json!(1));
     assert_eq!(draft_batch["counts"]["completed"], json!(1));
 
     {
         let payloads = prompt_payloads.lock().unwrap();
         assert_eq!(payloads.len(), 1);
-        assert_eq!(
-            payloads[0]["prompt"]["10"]["inputs"]["batch_size"],
-            json!(3)
-        );
+        assert_eq!(payloads[0]["prompt"]["10"]["inputs"]["batch_size"], 17);
+        let sampler = &payloads[0]["prompt"]["3"]["inputs"];
+        assert_eq!(sampler["steps"], scalar("steps"));
+        assert_eq!(sampler["cfg"], scalar("cfg"));
+        assert_eq!(sampler["seed"], preview["slots"][0]["seed"]);
         assert_eq!(
             payloads[0]["prompt"]["6"]["inputs"]["text"],
             json!("draft prompt, calm")
@@ -642,9 +667,10 @@ rules:
 
     let store = AtelierStore::open(ws).unwrap();
     let cands = store.list_candidates("Hero_default", false).unwrap();
-    assert_eq!(cands.len(), 3);
+    assert_eq!(cands.len(), 17);
     assert_eq!(cands[0].meta["stage"], json!("draft"));
-    assert_eq!(cands[0].meta["batch_size"], json!(3));
+    assert_eq!(cands[0].meta["batch_size"], json!(17));
+    assert_eq!(cands[0].recipe.as_ref().unwrap()["bindings"]["3.steps"], 22);
     assert_eq!(cands[2].meta["batch_index"], json!(2));
     let picked_id = cands[1].id.clone();
     drop(store);
@@ -662,25 +688,56 @@ rules:
     )
     .unwrap();
 
-    let refine_batch = handle_batch(
+    let refine = BatchRequest {
+        workspace_dir: ws.to_string_lossy().to_string(),
+        action: uibeni_core::service::BatchAction::Refine,
+        samples_per_slot: Some(1),
+        max_anlas: Some(0),
+        ..Default::default()
+    };
+    let preview = handle_batch(
         &BatchRequest {
-            workspace_dir: ws.to_string_lossy().to_string(),
-            action: uibeni_core::service::BatchAction::Refine,
-            samples_per_slot: Some(1),
-            max_anlas: Some(0),
-            ..Default::default()
+            dry_run: Some(true),
+            ..refine.clone()
         },
         &runtime,
         &fast_worker_launcher(),
     )
     .unwrap();
+    assert_eq!(preview["slots"][0]["parent_candidate_id"], picked_id);
+    assert_eq!(preview["slots"][0]["profile_path"], "profiles/refine.yaml");
+    assert_eq!(upload_hits.load(Ordering::SeqCst), 0);
+    let control = |action, id: &Value| {
+        handle_batch(
+            &BatchRequest {
+                workspace_dir: ws.to_string_lossy().into_owned(),
+                action,
+                batch_id: id.as_str().map(str::to_owned),
+                ..Default::default()
+            },
+            &runtime,
+            &fast_worker_launcher(),
+        )
+        .unwrap()
+    };
+    use uibeni_core::service::BatchAction;
+    control(BatchAction::Pause, &Value::Null);
+    let refine_batch = handle_batch(&refine, &runtime, &fast_worker_launcher()).unwrap();
     assert_eq!(refine_batch["enqueued"], json!(1));
-    assert_eq!(refine_batch["counts"]["completed"], json!(1));
+    assert_eq!(refine_batch["counts"]["queued"], 1);
+    // Reporting on the finished draft must still resume the whole workspace.
+    let resumed = control(BatchAction::Resume, &draft_batch["batch_id"]);
+    assert_eq!(resumed["counts"]["queued"], 0);
+    assert_eq!(resumed["worker_started"], true);
+    assert_eq!(
+        control(BatchAction::Status, &refine_batch["batch_id"])["counts"]["completed"],
+        1
+    );
     assert_eq!(upload_hits.load(Ordering::SeqCst), 1);
 
     let store = AtelierStore::open(ws).unwrap();
     let all_cands = store.list_candidates("Hero_default", false).unwrap();
-    assert_eq!(all_cands.len(), 4);
+    assert_eq!(all_cands.len(), 18);
     let refined = all_cands.last().unwrap();
     assert_eq!(refined.width, 256);
     assert_eq!(refined.height, 384);
@@ -870,6 +927,7 @@ fn comfyui_fake_server_upload_cache_recover_and_cancel() {
     let out_png = make_png_bytes(128, 192, [80, 160, 240, 255]);
 
     let handle = thread::spawn(move || {
+        let mut anchor_finished = false;
         while !stop_bg.load(Ordering::Relaxed) {
             let Ok(Some(req)) = server.recv_timeout(std::time::Duration::from_millis(50)) else {
                 continue;
@@ -913,6 +971,14 @@ fn comfyui_fake_server_upload_cache_recover_and_cancel() {
                 let n = prompt_hits_bg.fetch_add(1, Ordering::SeqCst) + 1;
                 let body = json!({ "prompt_id": format!("pid-{n}") }).to_string();
                 let _ = req.respond(Response::from_string(body));
+            } else if url == "/history/prompt-ready" && !anchor_finished {
+                // The anchor finishes after the history snapshot but before the queue check.
+                anchor_finished = true;
+                let _ = req.respond(Response::from_string("{}"));
+            } else if url == "/queue" {
+                let _ = req.respond(Response::from_string(
+                    r#"{"queue_running":[],"queue_pending":[]}"#,
+                ));
             } else if let Some(pid) = url.strip_prefix("/history/") {
                 let body = json!({
                     pid: {
@@ -997,6 +1063,10 @@ rules:
   - id_template: "Char_default"
     vars:
       natural: "calm neutral expression"
+  - id_template: "Char_next"
+    vars:
+      natural: "smile"
+      anchor: "@winner(Char_default)"
 "#,
     )
     .unwrap();
@@ -1121,6 +1191,8 @@ rules:
     )
     .unwrap();
     assert_eq!(recovered["recovered_completed"], json!(["job-recover"]));
+    assert_eq!(recovered["worker_started"], false);
+    assert_eq!(recovered["promoted_waiting_jobs"], 0);
     assert_eq!(prompt_hits.load(Ordering::SeqCst), 2);
 
     let cancelled = handle_batch(
@@ -1146,6 +1218,55 @@ rules:
         store.get_job("job-cancel").unwrap().unwrap().status,
         JobStatus::Cancelled
     );
+    drop(store);
+
+    // A recovered anchor can be the only event that makes a dependent runnable.
+    // The worker must submit the child once, without resubmitting the parent.
+    let mut store = AtelierStore::open(ws).unwrap();
+    let pending = handle_batch(
+        &BatchRequest {
+            workspace_dir: ws.to_string_lossy().into_owned(),
+            action: uibeni_core::service::BatchAction::Enqueue,
+            auto_stage: Some(true),
+            ..Default::default()
+        },
+        &runtime,
+        &WorkerLauncher::None,
+    )
+    .unwrap();
+    assert_eq!(pending["initial_waiting_anchor"], 1);
+    let batch_id = pending["batch_id"].as_str().unwrap();
+    let parent = store
+        .list_jobs(Some(batch_id), Some(JobStatus::Queued))
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(parent.slot_id, "Char_default");
+    store.mark_job_submitting(&parent.id, None).unwrap();
+    store
+        .mark_job_running(&parent.id, Some("prompt-ready"), None)
+        .unwrap();
+    store
+        .mark_job_uncertain(&parent.id, "COMFYUI_TIMEOUT", "lost poll", None)
+        .unwrap();
+    let recovered = handle_batch(
+        &BatchRequest {
+            workspace_dir: ws.to_string_lossy().into_owned(),
+            action: uibeni_core::service::BatchAction::Recover,
+            batch_id: Some(batch_id.into()),
+            ..Default::default()
+        },
+        &runtime,
+        &fast_worker_launcher(),
+    )
+    .unwrap();
+    assert_eq!(recovered["recovered_completed"], json!([parent.id]));
+    assert_eq!(recovered["still_running"], json!([]));
+    assert_eq!(recovered["promoted_waiting_jobs"], 1);
+    assert_eq!(recovered["worker_started"], true);
+    assert_eq!(recovered["counts"]["completed"], 2);
+    assert_eq!(prompt_hits.load(Ordering::SeqCst), 3);
+    assert_eq!(store.list_candidates("Char_next", false).unwrap().len(), 1);
 
     stop.store(true, Ordering::Relaxed);
     let _ = handle.join();
@@ -1762,6 +1883,194 @@ base_caption: "1girl, solo"
     let _ = handle.join();
 }
 
+fn running_job(store: &mut AtelierStore, id: &str, backend: &str) {
+    store
+        .enqueue_batch(&[NewJobInput {
+            id: id.into(),
+            batch_id: "mixed".into(),
+            slot_id: id.into(),
+            profile_path: "profile.yaml".into(),
+            backend: backend.into(),
+            sample_index: 1,
+            seed: 1,
+            depends_on: vec![],
+            estimated_anlas: 0,
+            input_hash: None,
+            batch_size: 1,
+            stage: "final".into(),
+            parent_candidate_id: None,
+            params_override: None,
+            auto_stage: true,
+            auto_lock: true,
+        }])
+        .unwrap();
+    if backend == "novelai" {
+        store.mark_novelai_job_sending(id, None).unwrap();
+    } else {
+        store.mark_job_submitting(id, None).unwrap();
+        store.mark_job_running(id, Some(id), None).unwrap();
+    }
+}
+
+fn receive_request(server: &Server, path: &str) -> tiny_http::Request {
+    let request = server
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap()
+        .unwrap();
+    assert_eq!(request.url(), path);
+    request
+}
+
+#[test]
+fn mixed_cancel_fences_retry_and_selection_before_remote_io() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let runtime = RuntimeConfig::for_tests(
+        "http://127.0.0.1:1".into(),
+        None,
+        format!("http://{}", server.server_addr()),
+    );
+    let dir = tempdir().unwrap();
+    let mut store = AtelierStore::open(dir.path()).unwrap();
+    running_job(&mut store, "nai", "novelai");
+    running_job(&mut store, "comfy", "comfyui");
+    running_job(&mut store, "other", "novelai");
+    let rev = store.studio_rev().unwrap();
+    let cancel = BatchRequest {
+        workspace_dir: dir.path().to_string_lossy().into_owned(),
+        action: uibeni_core::service::BatchAction::Cancel,
+        slot_ids: Some(vec!["nai".into(), "comfy".into()]),
+        ..Default::default()
+    };
+    let result = thread::scope(|scope| {
+        let caller = scope.spawn(|| handle_batch(&cancel, &runtime, &WorkerLauncher::None));
+        let request = receive_request(&server, "/api/jobs/comfy/cancel");
+        // A 429 or a paid response can arrive while ComfyUI is still handling its cancel.
+        assert!(!store.requeue_running_job_for_retry("nai", None).unwrap());
+        assert_eq!(
+            store.get_job("nai").unwrap().unwrap().status,
+            JobStatus::Cancelling
+        );
+        assert_eq!(
+            store.get_job("comfy").unwrap().unwrap().status,
+            JobStatus::Cancelled
+        );
+        assert_eq!(
+            store.get_job("other").unwrap().unwrap().status,
+            JobStatus::Running
+        );
+        assert_eq!(store.studio_rev().unwrap(), rev + 1);
+        request
+            .respond(Response::from_string(r#"{"cancelled":true}"#))
+            .unwrap();
+        caller.join().unwrap().unwrap()
+    });
+    assert_eq!(result["draining_running"], 1);
+    assert_eq!(result["cancelled_running"], 1);
+    assert_eq!(result["cancelled_pending"], 0);
+    assert!(!store
+        .fail_active_job("nai", "NOVELAI_BUSY", "busy", None)
+        .unwrap());
+    assert_eq!(
+        store.get_job("nai").unwrap().unwrap().status,
+        JobStatus::Cancelled
+    );
+}
+
+#[test]
+fn stale_recover_cannot_fail_a_reattached_prompt() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let runtime = RuntimeConfig::for_tests(
+        "http://127.0.0.1:1".into(),
+        None,
+        format!("http://{}", server.server_addr()),
+    );
+    let dir = tempdir().unwrap();
+    let mut store = AtelierStore::open(dir.path()).unwrap();
+    running_job(&mut store, "remote", "comfyui");
+    store
+        .mark_job_uncertain("remote", "COMFYUI_TIMEOUT", "lost poll", None)
+        .unwrap();
+    let recover = BatchRequest {
+        workspace_dir: dir.path().to_string_lossy().into_owned(),
+        action: uibeni_core::service::BatchAction::Recover,
+        ..Default::default()
+    };
+    let result = thread::scope(|scope| {
+        let caller = scope.spawn(|| handle_batch(&recover, &runtime, &WorkerLauncher::None));
+        let request = receive_request(&server, "/history/remote");
+        assert!(store
+            .requeue_comfy_job_for_reattach("remote", "remote")
+            .unwrap());
+        store
+            .mark_comfy_job_reattached_running("remote", "remote", None)
+            .unwrap();
+        request
+            .respond(Response::from_string(
+                r#"{"remote":{"status":{"status_str":"error","messages":[]}}}"#,
+            ))
+            .unwrap();
+        caller.join().unwrap().unwrap()
+    });
+    assert_eq!(result["marked_failed"], json!([]));
+    assert_eq!(result["worker_started"], false);
+    assert_eq!(
+        store.get_job("remote").unwrap().unwrap().status,
+        JobStatus::Running
+    );
+}
+
+#[test]
+fn recover_requires_a_confirmed_history_miss_after_an_empty_queue() {
+    let server = Server::http("127.0.0.1:0").unwrap();
+    let runtime = RuntimeConfig::for_tests(
+        "http://127.0.0.1:1".into(),
+        None,
+        format!("http://{}", server.server_addr()),
+    );
+    let dir = tempdir().unwrap();
+    let mut store = AtelierStore::open(dir.path()).unwrap();
+    running_job(&mut store, "remote", "comfyui");
+    store
+        .mark_job_uncertain("remote", "COMFYUI_TIMEOUT", "lost poll", None)
+        .unwrap();
+    let recover = BatchRequest {
+        workspace_dir: dir.path().to_string_lossy().into_owned(),
+        action: uibeni_core::service::BatchAction::Recover,
+        ..Default::default()
+    };
+    for status in [503u16, 200] {
+        let result = thread::scope(|scope| {
+            let caller = scope.spawn(|| handle_batch(&recover, &runtime, &WorkerLauncher::None));
+            receive_request(&server, "/history/remote")
+                .respond(Response::from_string("{}"))
+                .unwrap();
+            receive_request(&server, "/queue")
+                .respond(Response::from_string(
+                    r#"{"queue_running":[],"queue_pending":[]}"#,
+                ))
+                .unwrap();
+            receive_request(&server, "/history/remote")
+                .respond(Response::from_string("{}").with_status_code(status))
+                .unwrap();
+            caller.join().unwrap().unwrap()
+        });
+        assert_eq!(result["worker_started"], false);
+        let job = store.get_job("remote").unwrap().unwrap();
+        if status == 503 {
+            assert_eq!(result["marked_failed"], json!([]));
+            assert_eq!(job.status, JobStatus::Uncertain);
+            assert_eq!(job.error_code.as_deref(), Some("COMFYUI_TIMEOUT"));
+        } else {
+            assert_eq!(result["marked_failed"], json!(["remote"]));
+            assert_eq!(job.status, JobStatus::Failed);
+            assert_eq!(
+                job.error_code.as_deref(),
+                Some("COMFYUI_NOT_FOUND_ON_SERVER")
+            );
+        }
+    }
+}
+
 #[test]
 fn novelai_in_flight_cancel_drains_and_preserves_paid_candidate_without_auto_stage() {
     let server = Server::http("127.0.0.1:0").unwrap();
@@ -2210,6 +2519,8 @@ scale: 5.0
 uc_preset: 3
 positive: "1girl, silver hair, {{pose}}"
 negative: "lowres, blurry"
+jitter_min_ms: 0
+jitter_max_ms: 0
 "#,
     )
     .unwrap();
@@ -2239,7 +2550,7 @@ slots:
             workspace_dir: ws.to_string_lossy().to_string(),
             action: uibeni_core::service::BatchAction::Enqueue,
             slot_id: Some("Hero_Standing".into()),
-            samples_per_slot: Some(1),
+            samples_per_slot: Some(3),
             auto_lock: Some(true),
             params_override: Some(uibeni_core::store::JobParamsOverride {
                 width: Some(1024),
@@ -2261,12 +2572,12 @@ slots:
 
     // Paid resolution/steps override updates estimated_anlas BEFORE worker verify (no JOB_INPUT_CHANGED / JOB_BUDGET_CHANGED)
     assert!(res["estimated_anlas"].as_u64().unwrap() > 0);
-    assert_eq!(res["counts"]["completed"], json!(1));
+    assert_eq!(res["counts"]["completed"], json!(3));
     assert_eq!(res["counts"]["failed"], json!(0));
 
     {
         let payloads = captured_payloads.lock().unwrap();
-        assert_eq!(payloads.len(), 1);
+        assert_eq!(payloads.len(), 3);
         let p = &payloads[0]["parameters"];
         assert_eq!(p["width"], json!(1024));
         assert_eq!(p["height"], json!(1536));
@@ -2280,6 +2591,14 @@ slots:
 
     let store = AtelierStore::open_read_only(ws).unwrap().unwrap();
     let sel = store.get_selection("Hero_Standing").unwrap();
+    assert_eq!(
+        store.list_candidates("Hero_Standing", false).unwrap().len(),
+        3
+    );
+    assert_eq!(
+        sel.state.candidate_id(),
+        res["jobs"][0]["candidate_id"].as_str()
+    );
     assert!(
         matches!(
             sel.state,

@@ -10,7 +10,10 @@ use crate::{
     manifest::{load_manifest, SelectionState},
     paths::{clean_display_path, join_clean_path},
     planner::resolve_slot_plan,
-    sheet::{build_contact_sheet, build_mega_contact_sheets},
+    sheet::{
+        build_contact_sheet, build_mega_contact_sheet_page, build_mega_contact_sheets,
+        numbered_candidates,
+    },
     store::{
         AtelierStore, CandidateRecord, CropRect, JobParamsOverride, QueueCounts,
         ReviewDecisionTxInput, SelectionRecord, UIBENI_RUNTIME_DIR,
@@ -241,7 +244,7 @@ pub fn review_summary(req: &ReviewRequest) -> Result<Value> {
     let rt_clean_path = PathBuf::from(clean_display_path(ws)).join(UIBENI_RUNTIME_DIR);
     let store = AtelierStore::open_read_only(ws)?;
     let mut ledgers = Ledgers::new(ws, &manifest);
-    let (selections, counts, last_errors, candidates) = if let Some(store) = &store {
+    let (selections, counts, last_errors, candidates, paused, lease) = if let Some(store) = &store {
         let _read = store.begin_read_snapshot()?;
         ledgers.load(store)?;
         let include_rejected = req.include_rejected.unwrap_or(false);
@@ -261,6 +264,8 @@ pub fn review_summary(req: &ReviewRequest) -> Result<Value> {
             store.queue_counts(None)?,
             store.latest_error_jobs_by_slot(error_slot)?,
             candidates,
+            store.is_paused()?,
+            store.read_lease()?,
         )
     } else {
         (
@@ -268,6 +273,8 @@ pub fn review_summary(req: &ReviewRequest) -> Result<Value> {
             QueueCounts::default(),
             BTreeMap::new(),
             BTreeMap::new(),
+            false,
+            None,
         )
     };
     let changes = ChangeIndex::new(&manifest, &ledgers, &selections, &candidates);
@@ -327,13 +334,16 @@ pub fn review_summary(req: &ReviewRequest) -> Result<Value> {
         rows.push(row);
     }
     let end = offset.saturating_add(rows.len());
-    Ok(json!({
+    let mut summary = json!({
         "workspace_name":manifest.name,
         "queue_counts":counts,
+        "paused":paused,
+        "lease":lease,
         "matched_slots":total,
         "next_offset":(end<total).then_some(end),
-        "slots":rows,
-    }))
+    });
+    summary["slots"] = Value::Array(rows);
+    Ok(summary)
 }
 
 fn reroll_request(req: &ReviewRequest, slot_ids: Vec<String>) -> BatchRequest {
@@ -357,86 +367,124 @@ fn reroll_request(req: &ReviewRequest, slot_ids: Vec<String>) -> BatchRequest {
     }
 }
 
+pub fn review_contact_sheet(req: &ReviewRequest) -> Result<Value> {
+    let ws = Path::new(&req.workspace_dir);
+    if req.limit == Some(0) {
+        return Err(UibeniError::Manifest(
+            "contact_sheet limit must be positive".into(),
+        ));
+    }
+    let paged = req.offset.is_some() || req.limit.is_some();
+    let include_rejected = req.include_rejected.unwrap_or(false);
+    if !paged && req.slot_ids.as_ref().is_none_or(Vec::is_empty) {
+        if let Some(slot_id) = req
+            .slot_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            return Ok(serde_json::to_value(build_contact_sheet(
+                ws,
+                slot_id,
+                include_rejected,
+            )?)?);
+        }
+    }
+
+    let target_ids = if req.slot_id.is_some() || req.slot_ids.is_some() {
+        merge_slot_ids(req.slot_id.as_deref(), req.slot_ids.as_deref())
+            .filter(|ids| !ids.is_empty())
+            .ok_or_else(|| {
+                UibeniError::Manifest(
+                    "contact_sheet requires a non-empty slot_id or slot_ids when specified".into(),
+                )
+            })?
+    } else {
+        let manifest = load_manifest(ws)?;
+        let plan = resolve_slot_plan(&manifest)?;
+        let (selections, counts) = if let Some(store) = AtelierStore::open_read_only(ws)? {
+            let _read = store.begin_read_snapshot()?;
+            let mut counts = store.candidate_counts_by_slot()?;
+            if include_rejected {
+                counts.extend(store.rejected_counts_by_slot()?);
+            }
+            (store.list_selections()?, counts)
+        } else {
+            (BTreeMap::new(), BTreeMap::new())
+        };
+        let needle = req
+            .slot_filter
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty());
+
+        let mut unconfirmed = Vec::new();
+        let mut all_with_candidates = Vec::new();
+        for slot in &plan.slots {
+            if let Some(ref f) = needle {
+                if !slot.id.to_ascii_lowercase().contains(f) {
+                    continue;
+                }
+            }
+            if !counts.contains_key(&slot.id) {
+                continue;
+            }
+            all_with_candidates.push(slot.id.clone());
+            let is_locked = selections
+                .get(&slot.id)
+                .map(|s| matches!(s.state, SelectionState::Locked { .. }))
+                .unwrap_or(false);
+            if !is_locked {
+                unconfirmed.push(slot.id.clone());
+            }
+        }
+        if !unconfirmed.is_empty() {
+            unconfirmed
+        } else {
+            all_with_candidates
+        }
+    };
+
+    // max_slots_per_sheet controls layout. Slice the requested slots before
+    // loading originals so a limited request also bounds decoding and IPC.
+    let total = target_ids.len();
+    let start = req.offset.unwrap_or(0).min(total);
+    let end = start + req.limit.unwrap_or(total).min(total - start);
+    let build = if paged {
+        build_mega_contact_sheet_page
+    } else {
+        build_mega_contact_sheets
+    };
+    let mut report = serde_json::to_value(build(
+        ws,
+        &target_ids[start..end],
+        req.max_slots_per_sheet.unwrap_or(8),
+        include_rejected,
+    )?)?;
+    if paged {
+        report["matched_slots"] = json!(total);
+        report["next_offset"] = json!((end < total).then_some(end));
+    }
+    Ok(report)
+}
+
 pub fn handle_review(
     req: &ReviewRequest,
     runtime: &RuntimeConfig,
     launcher: &WorkerLauncher,
 ) -> Result<Value> {
+    handle_review_with_worker(req, &|ws| launch_worker(ws, runtime, launcher))
+}
+
+pub(super) fn handle_review_with_worker(
+    req: &ReviewRequest,
+    start_worker: &dyn Fn(&Path) -> Result<bool>,
+) -> Result<Value> {
     let ws = Path::new(&req.workspace_dir);
     match req.action {
         ReviewAction::Summary => review_summary(req),
-        ReviewAction::ContactSheet => {
-            let include_rejected = req.include_rejected.unwrap_or(false);
-            if let Some(slot_id) = req
-                .slot_id
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if req.slot_ids.as_ref().map(|v| v.is_empty()).unwrap_or(true) {
-                    let report = build_contact_sheet(ws, slot_id, include_rejected)?;
-                    return Ok(serde_json::to_value(report)?);
-                }
-            }
-
-            let target_ids: Vec<String> = if let Some(ref ids) = req.slot_ids {
-                if ids.is_empty() {
-                    return Err(UibeniError::Manifest(
-                        "slot_ids must not be empty when specified".to_string(),
-                    ));
-                }
-                ids.clone()
-            } else {
-                let manifest = load_manifest(ws)?;
-                let plan = resolve_slot_plan(&manifest)?;
-                let store_opt = AtelierStore::open_read_only(ws)?;
-                let selections = match &store_opt {
-                    Some(s) => s.list_selections()?,
-                    None => BTreeMap::new(),
-                };
-                let counts = match &store_opt {
-                    Some(s) => s.candidate_counts_by_slot()?,
-                    None => BTreeMap::new(),
-                };
-                let needle = req
-                    .slot_filter
-                    .as_deref()
-                    .map(|s| s.trim().to_ascii_lowercase())
-                    .filter(|s| !s.is_empty());
-
-                let mut unconfirmed = Vec::new();
-                let mut all_with_candidates = Vec::new();
-                for slot in &plan.slots {
-                    if let Some(ref f) = needle {
-                        if !slot.id.to_ascii_lowercase().contains(f) {
-                            continue;
-                        }
-                    }
-                    if counts.get(&slot.id).copied().unwrap_or(0) == 0 && !include_rejected {
-                        continue;
-                    }
-                    all_with_candidates.push(slot.id.clone());
-                    let is_locked = selections
-                        .get(&slot.id)
-                        .map(|s| matches!(s.state, SelectionState::Locked { .. }))
-                        .unwrap_or(false);
-                    if !is_locked {
-                        unconfirmed.push(slot.id.clone());
-                    }
-                }
-                if !unconfirmed.is_empty() {
-                    unconfirmed
-                } else {
-                    all_with_candidates
-                }
-            };
-
-            let max_per_sheet = req.max_slots_per_sheet.unwrap_or(8);
-            let report =
-                build_mega_contact_sheets(ws, &target_ids, max_per_sheet, include_rejected)?;
-            Ok(serde_json::to_value(report)?)
-        }
-        ReviewAction::Decide => handle_review_decide(ws, req, runtime, launcher),
+        ReviewAction::ContactSheet => review_contact_sheet(req),
+        ReviewAction::Decide => handle_review_decide(ws, req, start_worker),
         ReviewAction::PrepareEdit => {
             let prep = prepare_edit(
                 ws,
@@ -477,7 +525,7 @@ pub fn handle_review(
             };
             let (mut report, should_start) = ingest_candidates(ws, &items)?;
             if should_start {
-                report.worker_started = launch_worker(ws, runtime, launcher)?;
+                report.worker_started = start_worker(ws)?;
             }
             Ok(serde_json::to_value(report)?)
         }
@@ -498,7 +546,7 @@ pub fn handle_review(
             )?;
             let studio_rev = store.studio_rev()?;
             let worker_started = if promoted > 0 && !store.is_paused()? {
-                launch_worker(ws, runtime, launcher)?
+                start_worker(ws)?
             } else {
                 false
             };
@@ -510,9 +558,8 @@ pub fn handle_review(
                 "studio_rev": studio_rev,
             }))
         }
-        ReviewAction::Lock => handle_review_lock(ws, req, runtime, launcher),
-        ReviewAction::Unlock => handle_review_unlock(ws, req),
-        ReviewAction::Unstage => handle_review_unstage(ws, req),
+        ReviewAction::Lock => handle_review_lock(ws, req, start_worker),
+        ReviewAction::Unlock | ReviewAction::Unstage => handle_review_release(ws, req),
         ReviewAction::Inspect => review_inspect(req),
         ReviewAction::Gc => {
             let report = super::gc_workspace(ws, req.dry_run.unwrap_or(false))?;
@@ -603,15 +650,15 @@ pub fn handle_review(
                     "counts": store.queue_counts(None)?,
                 }));
             };
-            let inserted = store.clear_staged_and_enqueue_batch(&target_slots, &prepared.jobs)?;
+            let inserted =
+                store.enqueue_prepared_batch(&target_slots, &prepared.jobs, Some(&selections))?;
             finish_enqueued_batch(
                 ws,
                 &store,
                 &prepared,
                 &inserted,
                 batch_req.wait_ms,
-                runtime,
-                launcher,
+                start_worker,
             )
         }
     }
@@ -620,18 +667,20 @@ pub fn handle_review(
 fn handle_review_lock(
     ws: &Path,
     req: &ReviewRequest,
-    runtime: &RuntimeConfig,
-    launcher: &WorkerLauncher,
+    start_worker: &dyn Fn(&Path) -> Result<bool>,
 ) -> Result<Value> {
     let mut store = AtelierStore::open(ws)?;
     let all_staged = req.all_staged.unwrap_or(false);
     let target_ids = merge_slot_ids(req.slot_id.as_deref(), req.slot_ids.as_deref());
 
+    let expected = all_staged.then(|| store.list_selections()).transpose()?;
     let mut locks_map = req.locks.clone().unwrap_or_default();
-    if all_staged {
-        for (slot_id, sel) in store.list_selections()? {
-            if matches!(sel.state, SelectionState::Staged { .. }) {
-                locks_map.entry(slot_id).or_default();
+    if let Some(selections) = &expected {
+        for (slot_id, sel) in selections {
+            if let SelectionState::Staged { candidate_id } = &sel.state {
+                locks_map
+                    .entry(slot_id.clone())
+                    .or_insert_with(|| candidate_id.clone());
             }
         }
     }
@@ -645,25 +694,12 @@ fn handle_review_lock(
     }
 
     let mut crops_map = req.crops.clone().unwrap_or_default();
-    if req.clear_crop.unwrap_or(false) {
-        let crop_targets: Vec<String> = if let Some(ref ids) = target_ids {
-            ids.clone()
-        } else {
-            locks_map.keys().cloned().collect()
-        };
+    let clear_crop = req.clear_crop.unwrap_or(false);
+    if clear_crop || req.crop.is_some() {
+        let crop_targets = target_ids.unwrap_or_else(|| locks_map.keys().cloned().collect());
+        let crop = if clear_crop { None } else { req.crop.clone() };
         for sid in crop_targets {
-            crops_map.entry(sid).or_insert(None);
-        }
-    } else if let Some(ref single_crop) = req.crop {
-        let crop_targets: Vec<String> = if let Some(ref ids) = target_ids {
-            ids.clone()
-        } else {
-            locks_map.keys().cloned().collect()
-        };
-        for sid in crop_targets {
-            crops_map
-                .entry(sid)
-                .or_insert_with(|| Some(single_crop.clone()));
+            crops_map.entry(sid).or_insert_with(|| crop.clone());
         }
     }
 
@@ -674,15 +710,18 @@ fn handle_review_lock(
     }
 
     let prev_studio_rev = store.studio_rev()?;
-    let tx_out = store.apply_review_decision(&ReviewDecisionTxInput {
-        locks: locks_map,
-        require_staged: req.require_staged.unwrap_or(false),
-        crops: crops_map,
-        ..Default::default()
-    })?;
+    let tx_out = store.apply_prepared_review_decision(
+        &ReviewDecisionTxInput {
+            locks: locks_map,
+            require_staged: req.require_staged.unwrap_or(false),
+            crops: crops_map,
+            ..Default::default()
+        },
+        expected.as_ref(),
+    )?;
     let studio_rev = store.studio_rev()?;
     let worker_started = if tx_out.promoted_waiting_jobs > 0 && !store.is_paused()? {
-        launch_worker(ws, runtime, launcher)?
+        start_worker(ws)?
     } else {
         false
     };
@@ -697,86 +736,56 @@ fn handle_review_lock(
     }))
 }
 
-fn handle_review_unlock(ws: &Path, req: &ReviewRequest) -> Result<Value> {
+fn handle_review_release(ws: &Path, req: &ReviewRequest) -> Result<Value> {
     let mut store = AtelierStore::open(ws)?;
-    let all_locked = req.all_locked.unwrap_or(false);
-    let target_ids = merge_slot_ids(req.slot_id.as_deref(), req.slot_ids.as_deref());
-
-    let mut unlocks = Vec::new();
-    if all_locked {
-        for (slot_id, sel) in store.list_selections()? {
-            if matches!(sel.state, SelectionState::Locked { .. }) {
-                unlocks.push(slot_id);
+    let unlock = req.action == ReviewAction::Unlock;
+    let (action, flag, all) = if unlock {
+        ("unlock", "all_locked", req.all_locked)
+    } else {
+        ("unstage", "all_staged", req.all_staged)
+    };
+    let mut targets: BTreeSet<_> = merge_slot_ids(req.slot_id.as_deref(), req.slot_ids.as_deref())
+        .unwrap_or_default()
+        .into_iter()
+        .collect();
+    let expected = all
+        .unwrap_or(false)
+        .then(|| store.list_selections())
+        .transpose()?;
+    if let Some(selections) = &expected {
+        for (id, sel) in selections {
+            if matches!(
+                (unlock, &sel.state),
+                (true, SelectionState::Locked { .. }) | (false, SelectionState::Staged { .. })
+            ) {
+                targets.insert(id.clone());
             }
         }
-    }
-    if let Some(ids) = target_ids {
-        for sid in ids {
-            if !unlocks.iter().any(|existing| existing == &sid) {
-                unlocks.push(sid);
-            }
-        }
+    } else if targets.is_empty() {
+        return Err(UibeniError::Manifest(format!(
+            "{action} requires '{flag}: true', 'slot_id', or 'slot_ids'"
+        )));
     }
 
-    if !all_locked && unlocks.is_empty() {
-        return Err(UibeniError::Manifest(
-            "unlock requires 'all_locked: true', 'slot_id', or 'slot_ids'".to_string(),
-        ));
+    let mut edit = ReviewDecisionTxInput::default();
+    if unlock {
+        edit.unlocks.extend(targets);
+    } else {
+        edit.unstages.extend(targets);
     }
-
     let prev_studio_rev = store.studio_rev()?;
-    let tx_out = store.apply_review_decision(&ReviewDecisionTxInput {
-        unlocks,
-        ..Default::default()
-    })?;
-    let studio_rev = store.studio_rev()?;
-    Ok(json!({
-        "unlocked_count": tx_out.unlocked_count,
+    let tx_out = store.apply_prepared_review_decision(&edit, expected.as_ref())?;
+    let mut result = json!({
         "selections": tx_out.selections,
         "prev_studio_rev": prev_studio_rev,
-        "studio_rev": studio_rev,
-    }))
-}
-
-fn handle_review_unstage(ws: &Path, req: &ReviewRequest) -> Result<Value> {
-    let mut store = AtelierStore::open(ws)?;
-    let all_staged = req.all_staged.unwrap_or(false);
-    let target_ids = merge_slot_ids(req.slot_id.as_deref(), req.slot_ids.as_deref());
-
-    let mut unstages = Vec::new();
-    if all_staged {
-        for (slot_id, sel) in store.list_selections()? {
-            if matches!(sel.state, SelectionState::Staged { .. }) {
-                unstages.push(slot_id);
-            }
-        }
+        "studio_rev": store.studio_rev()?,
+    });
+    if unlock {
+        result["unlocked_count"] = tx_out.unlocked_count.into();
+    } else {
+        result["unstaged_count"] = tx_out.unstaged_count.into();
     }
-    if let Some(ids) = target_ids {
-        for sid in ids {
-            if !unstages.iter().any(|existing| existing == &sid) {
-                unstages.push(sid);
-            }
-        }
-    }
-
-    if !all_staged && unstages.is_empty() {
-        return Err(UibeniError::Manifest(
-            "unstage requires 'all_staged: true', 'slot_id', or 'slot_ids'".to_string(),
-        ));
-    }
-
-    let prev_studio_rev = store.studio_rev()?;
-    let tx_out = store.apply_review_decision(&ReviewDecisionTxInput {
-        unstages,
-        ..Default::default()
-    })?;
-    let studio_rev = store.studio_rev()?;
-    Ok(json!({
-        "unstaged_count": tx_out.unstaged_count,
-        "selections": tx_out.selections,
-        "prev_studio_rev": prev_studio_rev,
-        "studio_rev": studio_rev,
-    }))
+    Ok(result)
 }
 
 pub fn review_inspect(req: &ReviewRequest) -> Result<Value> {
@@ -797,49 +806,63 @@ pub fn review_inspect(req: &ReviewRequest) -> Result<Value> {
         }
     }
     let rt_clean_path = PathBuf::from(clean_display_path(ws)).join(UIBENI_RUNTIME_DIR);
-    let store = AtelierStore::open_read_only(ws)?;
+    let store = AtelierStore::open_read_only(ws)?.ok_or_else(|| {
+        UibeniError::NotFound(format!("slot '{}' has no candidates yet", target_ids[0]))
+    })?;
+    let requested = req
+        .candidate_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let requested_badge = requested.and_then(|raw| {
+        rejected_badge_number(raw)
+            .map(|n| format!("X{n}"))
+            .or_else(|| {
+                raw.strip_prefix('#')?
+                    .parse::<usize>()
+                    .ok()
+                    .map(|n| format!("#{n}"))
+            })
+    });
+    let include_rejected = requested.is_some()
+        && !requested_badge
+            .as_deref()
+            .is_some_and(|s| s.starts_with('#'));
+    let (selections, candidates) = {
+        let _read = store.begin_read_snapshot()?;
+        (
+            store.list_selections()?,
+            store.list_candidates_for_slots(&target_ids, include_rejected)?,
+        )
+    };
     let mut items = Vec::with_capacity(target_ids.len());
 
     for sid in &target_ids {
-        let Some(ref store) = store else {
-            return Err(UibeniError::NotFound(format!(
-                "slot '{sid}' has no candidates yet"
-            )));
-        };
-        let sel = store.get_selection(sid)?;
-        let active = store.list_candidates(sid, false)?;
-        let chosen = if let Some(raw_cid) = req
-            .candidate_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
-            let resolved = resolve_candidate_id_or_badge(store, sid, raw_cid)?;
-            store
-                .get_candidate(&resolved)?
-                .ok_or_else(|| UibeniError::NotFound(format!("candidate '{resolved}' not found")))?
-        } else if let Some(sel_cid) = sel.state.candidate_id() {
-            active
-                .iter()
-                .find(|c| c.id == sel_cid)
-                .cloned()
-                .or_else(|| store.get_candidate(sel_cid).ok().flatten())
+        let sel = selections
+            .get(sid)
+            .cloned()
+            .unwrap_or_else(|| SelectionRecord::empty(sid));
+        let rows = numbered_candidates(
+            &rt_clean_path,
+            candidates.get(sid).map(Vec::as_slice).unwrap_or_default(),
+        );
+        let (chosen, badge) = if let Some(id) = requested.or_else(|| sel.state.candidate_id()) {
+            rows.iter()
+                .find(|(cand, label)| {
+                    requested_badge
+                        .as_ref()
+                        .map_or_else(|| cand.id == id, |badge| label == badge)
+                })
                 .ok_or_else(|| {
-                    UibeniError::NotFound(format!(
-                        "selected candidate '{sel_cid}' for slot '{sid}' not found"
-                    ))
+                    UibeniError::NotFound(format!("candidate '{id}' not found in slot '{sid}'"))
                 })?
         } else {
-            active.last().cloned().ok_or_else(|| {
+            rows.last().ok_or_else(|| {
                 UibeniError::NotFound(format!("slot '{sid}' has no active candidates"))
             })?
         };
-        let badge = active
-            .iter()
-            .position(|c| c.id == chosen.id)
-            .map(|idx| format!("#{}", idx + 1));
         let file_path = join_clean_path(&rt_clean_path, &chosen.file_rel_path);
-        items.push(json!({
+        let mut item = json!({
             "slot_id": sid,
             "selection": sel.state,
             "crop": sel.crop,
@@ -855,8 +878,11 @@ pub fn review_inspect(req: &ReviewRequest) -> Result<Value> {
             "generation_hop": chosen.generation_hop,
             "parent_candidate_id": chosen.parent_candidate_id,
             "rejected": chosen.rejected,
-            "recipe": chosen.recipe,
-        }));
+        });
+        if !req.compact.unwrap_or(false) {
+            item["recipe"] = json!(chosen.recipe);
+        }
+        items.push(item);
     }
 
     Ok(json!({
@@ -869,8 +895,7 @@ pub fn review_inspect(req: &ReviewRequest) -> Result<Value> {
 fn handle_review_decide(
     ws: &Path,
     req: &ReviewRequest,
-    runtime: &RuntimeConfig,
-    launcher: &WorkerLauncher,
+    start_worker: &dyn Fn(&Path) -> Result<bool>,
 ) -> Result<Value> {
     let mut store = AtelierStore::open(ws)?;
     let reroll_list: Vec<String> = req
@@ -882,12 +907,13 @@ fn handle_review_decide(
         .filter(|s| !s.is_empty())
         .collect();
 
-    let prepared_reroll = if !reroll_list.is_empty() {
+    let (prepared_reroll, expected_rerolls) = if !reroll_list.is_empty() {
         let current_selections = store.list_selections()?;
         let batch_req = reroll_request(req, reroll_list.clone());
-        prepare_batch_jobs(ws, &batch_req, &current_selections)?
+        let prepared = prepare_batch_jobs(ws, &batch_req, &current_selections)?;
+        (prepared, Some(current_selections))
     } else {
-        None
+        (None, None)
     };
 
     let prev_studio_rev = store.studio_rev()?;
@@ -905,7 +931,7 @@ fn handle_review_decide(
             .map(|p| p.jobs.clone())
             .unwrap_or_default(),
     };
-    let tx_out = store.apply_review_decision(&tx_input)?;
+    let tx_out = store.apply_prepared_review_decision(&tx_input, expected_rerolls.as_ref())?;
     let studio_rev = store.studio_rev()?;
 
     if let Some(ref prepared) = prepared_reroll {
@@ -915,8 +941,7 @@ fn handle_review_decide(
             prepared,
             &tx_out.reroll_inserted,
             req.wait_ms,
-            runtime,
-            launcher,
+            start_worker,
         )?;
         let reroll_worker_started = reroll_batch
             .get("worker_started")
@@ -925,7 +950,7 @@ fn handle_review_decide(
         let worker_started = if reroll_worker_started {
             true
         } else if tx_out.promoted_waiting_jobs > 0 && !store.is_paused()? {
-            launch_worker(ws, runtime, launcher)?
+            start_worker(ws)?
         } else {
             false
         };
@@ -946,7 +971,7 @@ fn handle_review_decide(
     }
 
     let worker_started = if tx_out.promoted_waiting_jobs > 0 && !store.is_paused()? {
-        launch_worker(ws, runtime, launcher)?
+        start_worker(ws)?
     } else {
         false
     };
@@ -986,43 +1011,34 @@ pub fn resolve_candidate_id_or_badge(
     Ok(trimmed.to_string())
 }
 
+fn rejected_badge_number(raw: &str) -> Option<usize> {
+    raw.strip_prefix('#')
+        .unwrap_or(raw)
+        .strip_prefix(['X', 'x'])?
+        .parse()
+        .ok()
+}
+
 pub fn resolve_rejected_id_or_badge(
     store: &AtelierStore,
     slot_id: &str,
     raw: &str,
 ) -> Result<String> {
     let trimmed = raw.trim();
-    let x_num = trimmed
-        .strip_prefix("#X")
-        .or_else(|| trimmed.strip_prefix("#x"))
-        .or_else(|| trimmed.strip_prefix('X'))
-        .or_else(|| trimmed.strip_prefix('x'));
-
-    if let Some(num_str) = x_num {
-        if let Ok(idx) = num_str.parse::<usize>() {
-            if idx >= 1 {
-                let all_rejected = store.list_rejected_candidates(slot_id)?;
-                let rt_dir = store.runtime_dir();
-                let visible: Vec<_> = all_rejected
-                    .iter()
-                    .filter(|cand| {
-                        rt_dir
-                            .join(
-                                cand.file_rel_path
-                                    .replace('/', std::path::MAIN_SEPARATOR_STR),
-                            )
-                            .is_file()
-                    })
-                    .collect();
-                if let Some(found) = visible.get(idx - 1) {
-                    return Ok(found.id.clone());
-                }
-                if let Some(found) = all_rejected.get(idx - 1) {
-                    return Ok(found.id.clone());
-                }
-            }
-        }
-    } else if let Some(num_str) = trimmed.strip_prefix('#') {
+    if let Some(idx) = rejected_badge_number(trimmed) {
+        let rejected = store.list_rejected_candidates(slot_id)?;
+        let badge = format!("X{idx}");
+        return numbered_candidates(&store.runtime_dir(), &rejected)
+            .into_iter()
+            .find(|(_, label)| label == &badge)
+            .map(|(cand, _)| cand.id.clone())
+            .ok_or_else(|| {
+                UibeniError::NotFound(format!(
+                    "rejected candidate '{trimmed}' not found in slot '{slot_id}'"
+                ))
+            });
+    }
+    if let Some(num_str) = trimmed.strip_prefix('#') {
         if let Ok(idx) = num_str.parse::<usize>() {
             if idx >= 1 {
                 let all = store.list_candidates(slot_id, true)?;

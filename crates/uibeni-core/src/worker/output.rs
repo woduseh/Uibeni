@@ -85,12 +85,8 @@ fn register_outputs(
     job: &JobRecord,
     records: &[CandidateRecord],
     from_uncertain: bool,
-) -> Result<()> {
-    let result = if from_uncertain {
-        store.recover_job_with_candidates(&job.id, records)
-    } else {
-        store.complete_job_with_candidates(&job.id, records)
-    };
+) -> Result<usize> {
+    let result = store.complete_job_with_candidates_guarded(&job.id, records, from_uncertain);
     result.map_err(|err| {
         let paths = records
             .iter()
@@ -126,7 +122,7 @@ pub(super) fn save_novelai_output(
         recipe: Some(recipe),
     };
     let record = persist_original(&store.runtime_dir(), job, image, now_epoch_ms())?;
-    register_outputs(store, job, &[record], false)
+    register_outputs(store, job, &[record], false).map(|_| ())
 }
 
 pub(crate) fn save_comfy_outputs_and_complete(
@@ -137,7 +133,7 @@ pub(crate) fn save_comfy_outputs_and_complete(
     prompt_id: &str,
     recipe: Option<&Value>,
     from_uncertain: bool,
-) -> Result<()> {
+) -> Result<usize> {
     let rt_dir = store.runtime_dir();
     let base_ts = now_epoch_ms();
     let process_one = |(idx, img): (usize, &ComfyImageOutput)| -> Result<CandidateRecord> {

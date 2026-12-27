@@ -471,6 +471,22 @@ pub struct SelectionRecord {
 }
 
 impl SelectionRecord {
+    // A reviewer may have staged, replaced or locked a target while we
+    // compiled the batch. Crop-only changes remain independent of admission.
+    fn check_selection_unchanged(&self, expected: &BTreeMap<String, Self>) -> Result<()> {
+        let prior = expected
+            .get(&self.slot_id)
+            .map(|s| &s.state)
+            .unwrap_or(&SelectionState::Empty);
+        if &self.state != prior {
+            return Err(UibeniError::Manifest(format!(
+                "slot '{}' selection changed during preparation. Review the selection before retrying",
+                self.slot_id
+            )));
+        }
+        Ok(())
+    }
+
     pub fn empty(slot_id: impl Into<String>) -> Self {
         Self {
             slot_id: slot_id.into(),

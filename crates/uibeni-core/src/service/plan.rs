@@ -6,11 +6,11 @@ use crate::{
     manifest::{SelectionState, SlotRole},
     planner::{selected_slot_indices, PreflightIssue, SlotPlanSummary},
     profile::{
-        apply_resolved_json_bindings, compile_slot, extract_comfy_workflow_preflight_checks,
-        finish_selected_graph, lint_comfyui_spec, lint_novelai_spec, novelai_effective_model,
-        novelai_is_medium_effort, resolve_slot_profile_path, ImageBindingRef, NativeSpec,
-        PromptLintWarning, RenderProfile, ResolvedComfyValue, ResolvedNovelAiCharacter,
-        ResolvedNovelAiImg2Img, ResolvedNovelAiRef,
+        apply_resolved_json_bindings, comfyui::apply_comfy_params_with, compile_slot,
+        extract_comfy_workflow_preflight_checks, finish_selected_graph, lint_comfyui_spec,
+        lint_novelai_spec, novelai_effective_model, novelai_is_medium_effort,
+        resolve_slot_profile_path, ImageBindingRef, NativeSpec, PromptLintWarning, RenderProfile,
+        ResolvedComfyValue, ResolvedNovelAiCharacter, ResolvedNovelAiImg2Img, ResolvedNovelAiRef,
     },
 };
 use serde::{Deserialize, Serialize};
@@ -169,13 +169,14 @@ pub fn handle_plan_cached(
     let manifest = manifest_ref.clone();
     let mut plan = plan_ref.clone();
 
-    let (selections, cand_counts) = {
-        let store_opt = entry.get_or_open_ro_store(ws)?;
-        match store_opt {
-            Some(store) => (store.list_selections()?, store.candidate_counts_by_slot()?),
-            None => (BTreeMap::new(), BTreeMap::new()),
-        }
-    };
+    // An idle stdio server must not keep every inspected queue.db open on Windows.
+    let (selections, cand_counts) =
+        if let Some(store) = crate::store::AtelierStore::open_read_only(ws)? {
+            let _snapshot = store.begin_read_snapshot()?;
+            (store.list_selections()?, store.candidate_counts_by_slot()?)
+        } else {
+            (BTreeMap::new(), BTreeMap::new())
+        };
 
     let selected = selected_slot_indices(
         &plan.slots,
@@ -416,6 +417,99 @@ pub fn handle_plan_cached(
     Ok(plan)
 }
 
+pub(super) fn explain_spec(
+    slot_id: &str,
+    spec: NativeSpec,
+    lint_tags: bool,
+) -> Result<(CompiledSlotSpec, Vec<PromptLintWarning>)> {
+    let mut lint_warnings = Vec::new();
+    let compiled = match spec {
+        NativeSpec::Novelai(spec) => {
+            if lint_tags {
+                lint_warnings = lint_novelai_spec(slot_id, &spec);
+            }
+            let effective_model = novelai_effective_model(&spec.model, spec.effort.as_deref());
+            let effective_steps = if novelai_is_medium_effort(&spec.model, spec.effort.as_deref()) {
+                14
+            } else {
+                spec.steps
+            };
+            CompiledSlotSpec::Novelai {
+                model: spec.model,
+                effective_model,
+                width: spec.width,
+                height: spec.height,
+                steps: spec.steps,
+                effective_steps,
+                scale: spec.scale,
+                sampler: spec.sampler,
+                noise_schedule: spec.noise_schedule,
+                cfg_rescale: spec.cfg_rescale,
+                quality_toggle: spec.quality_toggle,
+                uc_preset: spec.uc_preset,
+                variety_plus: spec.variety_plus,
+                effort: spec.effort,
+                base_caption: spec.base_caption,
+                negative_prompt: spec.negative_prompt,
+                characters: spec.characters,
+                references: spec.references,
+                img2img: spec.img2img,
+                extra_params: spec.extra_params,
+            }
+        }
+        NativeSpec::Comfyui(mut spec) => {
+            if lint_tags {
+                lint_warnings = lint_comfyui_spec(slot_id, &spec);
+            }
+            if let Some(ov) = &spec.params_override {
+                let mut workflow =
+                    apply_resolved_json_bindings(&spec.workflow_template, &spec.bindings);
+                apply_comfy_params_with(&mut workflow, ov, |id, field, val| {
+                    let value = ResolvedComfyValue::Json(val.clone());
+                    if let Some(binding) = spec
+                        .bindings
+                        .iter_mut()
+                        .find(|b| b.node_id == id && b.field == field)
+                    {
+                        binding.value = value;
+                    } else {
+                        spec.bindings.push(crate::profile::ResolvedComfyBinding {
+                            node_id: id.into(),
+                            field: field.into(),
+                            value,
+                        });
+                    }
+                });
+            }
+            let mut bindings = Vec::with_capacity(spec.bindings.len());
+            for b in spec.bindings {
+                let (kind, value) = match b.value {
+                    ResolvedComfyValue::Json(v) => ("json".to_string(), v),
+                    ResolvedComfyValue::Seed { offset } => {
+                        ("seed".to_string(), json!({ "offset": offset }))
+                    }
+                    ResolvedComfyValue::Image(img) => {
+                        ("image".to_string(), serde_json::to_value(img)?)
+                    }
+                };
+                bindings.push(CompiledComfyBinding {
+                    node_id: b.node_id,
+                    field: b.field,
+                    kind,
+                    value,
+                });
+            }
+            CompiledSlotSpec::Comfyui {
+                workflow_rel_path: spec.workflow_rel_path,
+                output_node: spec.output_node,
+                batch_size_target: spec.batch_size_target,
+                bindings,
+            }
+        }
+    };
+    Ok((compiled, lint_warnings))
+}
+
 pub fn handle_explain_plan(req: &ExplainPlanRequest) -> Result<ExplainPlanReport> {
     let mut cache = AtelierCache::default();
     handle_explain_plan_cached(req, &mut cache)
@@ -449,72 +543,10 @@ pub fn handle_explain_plan_cached(
             let profile_path = resolve_slot_profile_path(&manifest, slot, req.profile.as_deref())?;
             profile_path_opt = Some(profile_path.clone());
             let profile = entry.get_or_load_profile(ws, &profile_path)?;
-            match compile_slot(ws, entry, &profile, slot)? {
-                NativeSpec::Novelai(spec) => {
-                    if req.lint_tags {
-                        lint_warnings = lint_novelai_spec(&slot.id, &spec);
-                    }
-                    let effective_model =
-                        novelai_effective_model(&spec.model, spec.effort.as_deref());
-                    let effective_steps =
-                        if novelai_is_medium_effort(&spec.model, spec.effort.as_deref()) {
-                            14
-                        } else {
-                            spec.steps
-                        };
-                    compiled = Some(CompiledSlotSpec::Novelai {
-                        model: spec.model,
-                        effective_model,
-                        width: spec.width,
-                        height: spec.height,
-                        steps: spec.steps,
-                        effective_steps,
-                        scale: spec.scale,
-                        sampler: spec.sampler,
-                        noise_schedule: spec.noise_schedule,
-                        cfg_rescale: spec.cfg_rescale,
-                        quality_toggle: spec.quality_toggle,
-                        uc_preset: spec.uc_preset,
-                        variety_plus: spec.variety_plus,
-                        effort: spec.effort,
-                        base_caption: spec.base_caption,
-                        negative_prompt: spec.negative_prompt,
-                        characters: spec.characters,
-                        references: spec.references,
-                        img2img: spec.img2img,
-                        extra_params: spec.extra_params,
-                    });
-                }
-                NativeSpec::Comfyui(spec) => {
-                    if req.lint_tags {
-                        lint_warnings = lint_comfyui_spec(&slot.id, &spec);
-                    }
-                    let mut bindings = Vec::with_capacity(spec.bindings.len());
-                    for b in spec.bindings {
-                        let (kind, value) = match b.value {
-                            ResolvedComfyValue::Json(v) => ("json".to_string(), v),
-                            ResolvedComfyValue::Seed { offset } => {
-                                ("seed".to_string(), json!({ "offset": offset }))
-                            }
-                            ResolvedComfyValue::Image(img) => {
-                                ("image".to_string(), serde_json::to_value(img)?)
-                            }
-                        };
-                        bindings.push(CompiledComfyBinding {
-                            node_id: b.node_id,
-                            field: b.field,
-                            kind,
-                            value,
-                        });
-                    }
-                    compiled = Some(CompiledSlotSpec::Comfyui {
-                        workflow_rel_path: spec.workflow_rel_path,
-                        output_node: spec.output_node,
-                        batch_size_target: spec.batch_size_target,
-                        bindings,
-                    });
-                }
-            }
+            let spec = compile_slot(ws, entry, &profile, slot)?;
+            let (view, warnings) = explain_spec(&slot.id, spec, req.lint_tags)?;
+            compiled = Some(view);
+            lint_warnings = warnings;
         }
 
         estimated_anlas_total = estimated_anlas_total.saturating_add(slot.estimated_anlas);

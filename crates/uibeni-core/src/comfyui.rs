@@ -1030,7 +1030,7 @@ impl ComfyUiClient {
             });
         }
 
-        let limit = max_images.clamp(1, 16);
+        let limit = max_images.clamp(1, crate::profile::comfyui::MAX_BATCH_SIZE as usize);
         let to_fetch: Vec<(String, String, String)> = selected.into_iter().take(limit).collect();
 
         let download_one = |(filename, subfolder, img_type): (String, String, String)| -> Result<ComfyImageOutput> {

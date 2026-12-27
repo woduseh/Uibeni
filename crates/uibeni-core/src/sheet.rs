@@ -5,13 +5,11 @@ use crate::{
         compute_dhash64_rgb, compute_sharpness_rgb, dhash_distance, ensure_thumbnail_from_file,
         resize_dynamic_to_rgb_fit, ResizeQuality, SHEET_BG_COLOR, THUMB_MAX_SIDE,
     },
-    manifest::{load_manifest, SelectionState, StudioManifest},
-    paths::path_to_clean_string,
+    manifest::{load_manifest, SelectionState},
+    paths::clean_display_path,
     planner::{resolve_slot_plan, ResolvedSlot},
-    profile::{
-        first_profile_static_ref_image, load_profile, resolve_slot_profile_path, RenderProfile,
-    },
-    store::{AtelierStore, CandidateRecord, SelectionRecord},
+    profile::resolve_review_inputs,
+    store::{runtime_dir, AtelierStore, CandidateRecord, SelectionRecord},
     write_atomic,
 };
 use image::{Rgb, RgbImage};
@@ -116,30 +114,61 @@ struct PreparedSlotRow {
     entries: Vec<ContactSheetCandidateEntry>,
 }
 
-struct SlotRowPlan {
+struct SlotRowPlan<'a> {
     slot_id: String,
     is_anchor: bool,
     selection: SelectionRecord,
     ref_source: Option<String>,
     ref_path: Option<PathBuf>,
     ref_cached_dhash: Option<u64>,
-    candidates: Vec<CandidateRecord>,
+    candidates: Vec<(&'a CandidateRecord, String)>,
+}
+
+// Active badges must match the transaction's created_at ASC, id ASC order.
+// Studio and unreject number only recoverable rejects, newest first.
+pub(crate) fn numbered_candidates<'a>(
+    runtime_dir: &Path,
+    candidates: &'a [CandidateRecord],
+) -> Vec<(&'a CandidateRecord, String)> {
+    let mut entries = Vec::with_capacity(candidates.len());
+    let mut rejected = Vec::new();
+    for cand in candidates {
+        if cand.rejected {
+            rejected.push(cand);
+        } else {
+            entries.push((cand, format!("#{}", entries.len() + 1)));
+        }
+    }
+    rejected.sort_unstable_by(|a, b| {
+        b.created_at
+            .cmp(&a.created_at)
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    let mut visible = 0;
+    for cand in rejected {
+        let badge = if runtime_dir.join(&cand.file_rel_path).is_file() {
+            visible += 1;
+            format!("X{visible}")
+        } else {
+            "X-".into()
+        };
+        entries.push((cand, badge));
+    }
+    entries
 }
 
 fn text_glyph_width(text: &str, scale: u32) -> u32 {
     (text.chars().count() as u32) * (6 * scale)
 }
 
-fn plan_slot_row(
-    workspace_dir: &Path,
+fn plan_slot_row<'a>(
     runtime_dir: &Path,
-    manifest: &StudioManifest,
     slot: &ResolvedSlot,
     selections: &BTreeMap<String, SelectionRecord>,
-    all_candidates: &BTreeMap<String, Vec<CandidateRecord>>,
-    profile_cache: &mut HashMap<String, Option<RenderProfile>>,
-) -> Option<SlotRowPlan> {
-    let candidates = all_candidates.get(&slot.id)?.clone();
+    all_candidates: &'a BTreeMap<String, Vec<CandidateRecord>>,
+    static_ref: Option<&PathBuf>,
+) -> Option<SlotRowPlan<'a>> {
+    let candidates = numbered_candidates(runtime_dir, all_candidates.get(&slot.id)?);
     if candidates.is_empty() {
         return None;
     }
@@ -172,27 +201,15 @@ fn plan_slot_row(
         }
     }
 
-    if ref_path.is_none() {
-        if let Ok(profile_path) = resolve_slot_profile_path(manifest, slot, None) {
-            if !profile_cache.contains_key(&profile_path) {
-                let loaded = load_profile(workspace_dir, &profile_path).ok();
-                profile_cache.insert(profile_path.clone(), loaded);
-            }
-            if let Some(Some(profile)) = profile_cache.get(&profile_path) {
-                if let Some(static_ref) =
-                    first_profile_static_ref_image(workspace_dir, profile, slot)
-                {
-                    ref_source = Some(
-                        static_ref
-                            .file_name()
-                            .and_then(|n| n.to_str())
-                            .unwrap_or("ref")
-                            .to_string(),
-                    );
-                    ref_path = Some(static_ref);
-                }
-            }
-        }
+    if let Some(image) = static_ref.filter(|_| ref_path.is_none()) {
+        ref_source = Some(
+            image
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("ref")
+                .to_string(),
+        );
+        ref_path = Some(image.clone());
     }
 
     Some(SlotRowPlan {
@@ -206,11 +223,32 @@ fn plan_slot_row(
     })
 }
 
+// A failed tile keeps its position. A cached thumbnail cannot stand in for a
+// missing original, and one broken file must not hide the rest of the sheet.
+fn preview_tile(
+    path: &Path,
+    sha: Option<&str>,
+    runtime_dir: &Path,
+    max_side: u32,
+) -> (RgbImage, Option<&'static str>) {
+    let warning = if path.is_file() {
+        if let Ok(image) = load_tile_rgb(path, sha, runtime_dir, max_side) {
+            return (image, None);
+        }
+        "UNREADABLE"
+    } else {
+        "MISSING"
+    };
+    let mut image = RgbImage::from_pixel(256, 192, SHEET_BG_COLOR);
+    draw_text(&mut image, 24, 80, warning, 3, TEXT_WHITE);
+    (image, Some(warning))
+}
+
 fn materialize_slot_rows_parallel(
     runtime_dir: &Path,
-    row_plans: Vec<SlotRowPlan>,
+    row_plans: Vec<SlotRowPlan<'_>>,
     max_side: u32,
-) -> Result<Vec<PreparedSlotRow>> {
+) -> Vec<PreparedSlotRow> {
     let mut unique_refs: Vec<(PathBuf, Option<u64>)> = Vec::new();
     for rp in &row_plans {
         if let Some(ref p) = rp.ref_path {
@@ -220,20 +258,20 @@ fn materialize_slot_rows_parallel(
         }
     }
 
-    let decoded_refs: HashMap<PathBuf, (Arc<RgbImage>, u64)> = unique_refs
+    let decoded_refs: HashMap<_, _> = unique_refs
         .into_par_iter()
-        .map(
-            |(path, cached_dh)| -> Result<(PathBuf, (Arc<RgbImage>, u64))> {
-                let img = load_tile_rgb(&path, None, runtime_dir, max_side)?;
-                let dhash = cached_dh.unwrap_or_else(|| compute_dhash64_rgb(&img));
-                Ok((path, (Arc::new(img), dhash)))
-            },
-        )
-        .collect::<Result<HashMap<_, _>>>()?;
+        .map(|(path, cached_dh)| {
+            let (img, warning) = preview_tile(&path, None, runtime_dir, max_side);
+            let dhash = warning
+                .is_none()
+                .then(|| cached_dh.unwrap_or_else(|| compute_dhash64_rgb(&img)));
+            (path, (Arc::new(img), dhash, warning))
+        })
+        .collect();
 
     row_plans
         .into_par_iter()
-        .map(|rp| -> Result<PreparedSlotRow> {
+        .map(|mut rp| {
             let selection_state = match &rp.selection.state {
                 SelectionState::Empty => "empty",
                 SelectionState::Staged { .. } => "staged",
@@ -245,11 +283,14 @@ fn materialize_slot_rows_parallel(
             let mut ref_dhash: Option<u64> = rp.ref_cached_dhash;
 
             if let Some(ref p) = rp.ref_path {
-                if let Some((ref_img, dh)) = decoded_refs.get(p) {
-                    ref_dhash = Some(*dh);
+                if let Some((ref_img, dh, warning)) = decoded_refs.get(p) {
+                    ref_dhash = *dh;
+                    if let (Some(source), Some(reason)) = (&mut rp.ref_source, warning) {
+                        source.push_str(&format!(" [{reason}]"));
+                    }
                     tiles.push(SheetTile {
                         label: "REF".to_string(),
-                        hint_label: None,
+                        hint_label: warning.map(str::to_owned),
                         border: BORDER_REF,
                         pill_bg: PILL_REF_BG,
                         image: Arc::clone(ref_img),
@@ -257,22 +298,17 @@ fn materialize_slot_rows_parallel(
                 }
             }
 
-            let cand_results: Vec<Result<(SheetTile, ContactSheetCandidateEntry)>> = rp
+            let cand_results: Vec<(SheetTile, ContactSheetCandidateEntry)> = rp
                 .candidates
-                .par_iter()
-                .enumerate()
-                .map(|(idx, cand)| {
-                    let badge = format!("#{}", idx + 1);
+                .into_par_iter()
+                .map(|(cand, badge)| {
                     let full_path = runtime_dir.join(&cand.file_rel_path);
-                    let img = load_tile_rgb(
-                        &full_path,
-                        Some(cand.sha256.as_str()),
-                        runtime_dir,
-                        max_side,
-                    )?;
-
+                    let (img, warning) =
+                        preview_tile(&full_path, Some(&cand.sha256), runtime_dir, max_side);
                     let mut quality_hints = Vec::new();
-                    if !rp.is_anchor {
+                    if let Some(reason) = warning {
+                        quality_hints.push(reason.to_owned());
+                    } else if !rp.is_anchor {
                         if let Some(rdh) = ref_dhash {
                             let cdh = cand.dhash.unwrap_or_else(|| compute_dhash64_rgb(&img));
                             if dhash_distance(rdh, cdh) <= 2 {
@@ -280,7 +316,7 @@ fn materialize_slot_rows_parallel(
                             }
                         }
                     }
-                    if cand.width >= 128 && cand.height >= 128 {
+                    if warning.is_none() && cand.width >= 128 && cand.height >= 128 {
                         let sharp = cand
                             .sharpness
                             .unwrap_or_else(|| compute_sharpness_rgb(&img));
@@ -344,25 +380,24 @@ fn materialize_slot_rows_parallel(
                         rejected: cand.rejected,
                         quality_hints,
                     };
-                    Ok((tile, entry))
+                    (tile, entry)
                 })
                 .collect();
 
-            let mut entries = Vec::with_capacity(rp.candidates.len());
-            for item in cand_results {
-                let (tile, entry) = item?;
+            let mut entries = Vec::with_capacity(cand_results.len());
+            for (tile, entry) in cand_results {
                 tiles.push(tile);
                 entries.push(entry);
             }
 
-            Ok(PreparedSlotRow {
+            PreparedSlotRow {
                 slot_id: rp.slot_id,
                 selection_state,
                 has_ref: rp.ref_source.is_some(),
                 ref_source: rp.ref_source,
                 tiles,
                 entries,
-            })
+            }
         })
         .collect()
 }
@@ -425,47 +460,87 @@ fn draw_tile(
     }
 }
 
+// A subsequent review must not overwrite the image associated with an earlier
+// badge map. Identical renders share one disposable file until the next GC.
+fn save_sheet(runtime_dir: &Path, bytes: &[u8]) -> Result<String> {
+    let digest = sha256_hex(bytes);
+    let path = runtime_dir
+        .join("sheets")
+        .join(format!("sheet_{digest}.webp"));
+    if fs::read(&path).ok().as_deref() != Some(bytes) {
+        write_atomic(&path, bytes)?;
+    }
+    Ok(clean_display_path(&path))
+}
+
+fn prepare_sheet_rows(
+    workspace_dir: &Path,
+    slot_ids: &[String],
+    include_rejected: bool,
+    max_side: u32,
+) -> Result<(Vec<PreparedSlotRow>, Vec<String>)> {
+    if slot_ids.is_empty() {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let manifest = load_manifest(workspace_dir)?;
+    let mut plan = resolve_slot_plan(&manifest)?;
+    let static_refs = resolve_review_inputs(workspace_dir, &manifest, &mut plan, slot_ids);
+    let by_id: HashMap<_, _> = plan.slots.iter().map(|slot| (&slot.id, slot)).collect();
+    let mut needed_slots = Vec::with_capacity(slot_ids.len() * 2);
+    for id in slot_ids {
+        let slot = by_id
+            .get(id)
+            .ok_or_else(|| UibeniError::NotFound(format!("slot '{id}' not found in manifest")))?;
+        needed_slots.push(id.clone());
+        needed_slots.extend(slot.depends_on.iter().cloned());
+    }
+    let Some(store) = AtelierStore::open_read_only(workspace_dir)? else {
+        return Ok((Vec::new(), slot_ids.to_vec()));
+    };
+    let (selections, scoped_candidates) = {
+        let _read = store.begin_read_snapshot()?;
+        (
+            store.list_selections()?,
+            store.list_candidates_for_slots(&needed_slots, include_rejected)?,
+        )
+    };
+    let rt_dir = store.runtime_dir();
+    let mut rows = Vec::with_capacity(slot_ids.len());
+    let mut skipped = Vec::new();
+    for id in slot_ids {
+        match plan_slot_row(
+            &rt_dir,
+            by_id[id],
+            &selections,
+            &scoped_candidates,
+            static_refs.get(id),
+        ) {
+            Some(row) => rows.push(row),
+            None => skipped.push(id.clone()),
+        }
+    }
+    Ok((
+        materialize_slot_rows_parallel(&rt_dir, rows, max_side),
+        skipped,
+    ))
+}
+
 pub fn build_contact_sheet(
     workspace_dir: &Path,
     slot_id: &str,
     include_rejected: bool,
 ) -> Result<ContactSheetReport> {
-    let manifest = load_manifest(workspace_dir)?;
-    let plan = resolve_slot_plan(&manifest)?;
-    let slot =
-        plan.slots.iter().find(|s| s.id == slot_id).ok_or_else(|| {
-            UibeniError::NotFound(format!("slot '{slot_id}' not found in manifest"))
-        })?;
-
-    let store = AtelierStore::open_read_only(workspace_dir)?.ok_or_else(|| {
+    let (mut rows, _) = prepare_sheet_rows(
+        workspace_dir,
+        &[slot_id.to_owned()],
+        include_rejected,
+        TILE_MAX_SIDE,
+    )?;
+    let prepared = rows.pop().ok_or_else(|| {
         UibeniError::NotFound(format!(
             "slot '{slot_id}' has no candidates to render in contact sheet"
         ))
     })?;
-    let selections = store.list_selections()?;
-    let mut needed_slots = Vec::with_capacity(1 + slot.depends_on.len());
-    needed_slots.push(slot.id.clone());
-    needed_slots.extend(slot.depends_on.iter().cloned());
-    let scoped_candidates = store.list_candidates_for_slots(&needed_slots, include_rejected)?;
-    let mut profile_cache = HashMap::new();
-    let rt_dir = store.runtime_dir();
-
-    let Some(row_plan) = plan_slot_row(
-        workspace_dir,
-        &rt_dir,
-        &manifest,
-        slot,
-        &selections,
-        &scoped_candidates,
-        &mut profile_cache,
-    ) else {
-        return Err(UibeniError::NotFound(format!(
-            "slot '{slot_id}' has no candidates to render in contact sheet"
-        )));
-    };
-
-    let mut rows = materialize_slot_rows_parallel(&rt_dir, vec![row_plan], TILE_MAX_SIDE)?;
-    let prepared = rows.remove(0);
 
     let tile_w = prepared
         .tiles
@@ -509,12 +584,9 @@ pub fn build_contact_sheet(
         .encode_simple(false, 82.0)
         .map_err(|err| UibeniError::Codec(format!("contact sheet WebP encode failed: {err:?}")))?;
 
-    let sheet_path = rt_dir.join("sheets").join(format!("{slot_id}.webp"));
-    write_atomic(&sheet_path, &encoded)?;
-
     Ok(ContactSheetReport {
         slot_id: slot_id.to_string(),
-        sheet_path: path_to_clean_string(&sheet_path),
+        sheet_path: save_sheet(&runtime_dir(workspace_dir), &encoded)?,
         width: canvas_w,
         height: canvas_h,
         has_ref: prepared.has_ref,
@@ -529,70 +601,38 @@ pub fn build_mega_contact_sheets(
     max_slots_per_sheet: usize,
     include_rejected: bool,
 ) -> Result<MegaContactSheetReport> {
-    let manifest = load_manifest(workspace_dir)?;
-    let plan = resolve_slot_plan(&manifest)?;
-    let store = AtelierStore::open_read_only(workspace_dir)?.ok_or_else(|| {
-        UibeniError::NotFound(
-            "none of the requested slots have candidates to render in mega contact sheet"
-                .to_string(),
-        )
-    })?;
-    let selections = store.list_selections()?;
-
-    let mut needed_slots: Vec<String> = Vec::with_capacity(slot_ids.len() * 2);
-    for id in slot_ids {
-        let slot =
-            plan.slots.iter().find(|s| &s.id == id).ok_or_else(|| {
-                UibeniError::NotFound(format!("slot '{id}' not found in manifest"))
-            })?;
-        needed_slots.push(slot.id.clone());
-        needed_slots.extend(slot.depends_on.iter().cloned());
-    }
-    let scoped_candidates = store.list_candidates_for_slots(&needed_slots, include_rejected)?;
-    let rt_dir = store.runtime_dir();
-
-    let mut profile_cache = HashMap::new();
-    let mut row_plans = Vec::new();
-    let mut skipped_empty_slots = Vec::new();
-
-    for id in slot_ids {
-        let slot = plan
-            .slots
-            .iter()
-            .find(|s| &s.id == id)
-            .expect("validated above");
-        match plan_slot_row(
-            workspace_dir,
-            &rt_dir,
-            &manifest,
-            slot,
-            &selections,
-            &scoped_candidates,
-            &mut profile_cache,
-        ) {
-            Some(rp) => row_plans.push(rp),
-            None => skipped_empty_slots.push(id.clone()),
-        }
-    }
-
-    if row_plans.is_empty() {
+    let report = build_mega_contact_sheet_page(
+        workspace_dir,
+        slot_ids,
+        max_slots_per_sheet,
+        include_rejected,
+    )?;
+    if report.total_slots == 0 {
         return Err(UibeniError::NotFound(
             "none of the requested slots have candidates to render in mega contact sheet"
                 .to_string(),
         ));
     }
+    Ok(report)
+}
 
-    let prepared_rows = materialize_slot_rows_parallel(&rt_dir, row_plans, MEGA_TILE_MAX_SIDE)?;
-
+// Empty pages still carry skipped IDs so a caller can continue through a
+// fixed slot list while some slots are waiting for their first candidates.
+pub(crate) fn build_mega_contact_sheet_page(
+    workspace_dir: &Path,
+    slot_ids: &[String],
+    max_slots_per_sheet: usize,
+    include_rejected: bool,
+) -> Result<MegaContactSheetReport> {
+    let (prepared_rows, skipped_empty_slots) = prepare_sheet_rows(
+        workspace_dir,
+        slot_ids,
+        include_rejected,
+        MEGA_TILE_MAX_SIDE,
+    )?;
+    let rt_dir = runtime_dir(workspace_dir);
     let per_sheet = max_slots_per_sheet.clamp(1, 64);
     let total_slots = prepared_rows.len();
-    let key_concat = prepared_rows
-        .iter()
-        .map(|r| r.slot_id.as_str())
-        .collect::<Vec<_>>()
-        .join(",");
-    let short_hash = sha256_hex(key_concat.as_bytes())[..8].to_string();
-
     let mut page_ranges: Vec<(usize, usize)> = Vec::new();
     let mut start = 0usize;
     while start < total_slots {
@@ -745,15 +785,10 @@ pub fn build_mega_contact_sheets(
             let encoded = encoder.encode_simple(false, 82.0).map_err(|err| {
                 UibeniError::Codec(format!("mega contact sheet WebP encode failed: {err:?}"))
             })?;
-            let sheet_path = rt_dir
-                .join("sheets")
-                .join(format!("mega_{short_hash}_p{}.webp", page_idx + 1));
-            write_atomic(&sheet_path, &encoded)?;
-
             Ok(MegaSheetPage {
                 page: page_idx + 1,
                 total_pages,
-                sheet_path: path_to_clean_string(&sheet_path),
+                sheet_path: save_sheet(&rt_dir, &encoded)?,
                 width: canvas_w,
                 height: canvas_h,
                 rows: row_summaries,

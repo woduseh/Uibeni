@@ -14,7 +14,7 @@ use serde::Serialize;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    path::Path,
+    path::{Path, PathBuf},
 };
 
 fn static_image_hash(ws: &Path, rel: &str) -> Result<String> {
@@ -223,6 +223,52 @@ fn compile_primary(
         return Ok(Some(spec));
     }
     Ok(None)
+}
+
+// Review can run while a profile is being edited. Resolve only the requested
+// slots and keep the manifest dependencies for a slot that fails to compile.
+pub(crate) fn resolve_review_inputs<'a>(
+    ws: &Path,
+    manifest: &StudioManifest,
+    plan: &mut SlotPlanSummary,
+    slot_ids: impl IntoIterator<Item = &'a String>,
+) -> BTreeMap<String, PathBuf> {
+    let selected: BTreeSet<_> = slot_ids.into_iter().collect();
+    if selected.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut cache = WorkspaceCacheEntry::default();
+    let mut profiles = BTreeMap::new();
+    let mut static_refs = BTreeMap::new();
+    for slot in &mut plan.slots {
+        if !selected.contains(&slot.id)
+            || (slot.profile.is_none() && manifest.default_profile.is_none())
+        {
+            continue;
+        }
+        let mut compiled = slot.clone();
+        let image = match compile_primary(ws, manifest, &mut compiled, &mut cache, &mut profiles) {
+            Ok(Some(spec)) => {
+                slot.depends_on = compiled.depends_on;
+                spec.image_sources().into_iter().find_map(|source| {
+                    let ImageBindingRef::ImageFile(rel) = source else {
+                        return None;
+                    };
+                    let path = ws.join(rel);
+                    path.is_file().then_some(path)
+                })
+            }
+            Ok(None) => None,
+            Err(_) => resolve_slot_profile_path(manifest, slot, None)
+                .ok()
+                .and_then(|path| profiles.get(&path))
+                .and_then(|profile| super::first_profile_static_ref_image(ws, profile, slot)),
+        };
+        if let Some(image) = image {
+            static_refs.insert(slot.id.clone(), image);
+        }
+    }
+    static_refs
 }
 
 // A filtered plan must still catch cycles through unrequested ancestors.

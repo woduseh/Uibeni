@@ -13,12 +13,14 @@ use crate::{
     planner::ResolvedSlot,
     store::JobParamsOverride,
 };
-use serde_json::{json, Value};
+use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
     path::Path,
 };
+
+pub(crate) const MAX_BATCH_SIZE: u32 = 256;
 
 pub(super) fn validate_comfyui_profile_structure(comfy: &ComfyUiProfile) -> Result<()> {
     sanitize_workspace_rel_path(&comfy.workflow)?;
@@ -28,9 +30,9 @@ pub(super) fn validate_comfyui_profile_structure(comfy: &ComfyUiProfile) -> Resu
     if let Some(ref batch_path) = comfy.batch_size_binding {
         parse_comfy_binding_path(batch_path)?;
     }
-    if !(1..=256).contains(&comfy.max_batch_size) {
+    if !(1..=MAX_BATCH_SIZE).contains(&comfy.max_batch_size) {
         return Err(UibeniError::Profile(format!(
-            "ComfyUI max_batch_size must be 1..=256, got {}",
+            "ComfyUI max_batch_size must be 1..={MAX_BATCH_SIZE}, got {}",
             comfy.max_batch_size
         )));
     }
@@ -846,62 +848,51 @@ fn resolve_comfy_binding_value_detailed(
 }
 
 pub fn apply_comfy_params_override(workflow: &mut BTreeMap<String, Value>, ov: &JobParamsOverride) {
-    if ov.is_empty() {
-        return;
-    }
-    let effective_cfg = ov.cfg.or(ov.scale);
-    let effective_denoise = ov.denoise.or(ov.strength);
-    for node_val in workflow.values_mut() {
-        let Some(obj) = node_val.as_object_mut() else {
+    apply_comfy_params_with(workflow, ov, |_, _, _| {});
+}
+
+// Apply scalar overrides after bindings, reporting only the inputs actually
+// written. Linked inputs must remain graph edges in both preview and execution.
+pub(crate) fn apply_comfy_params_with(
+    workflow: &mut BTreeMap<String, Value>,
+    ov: &JobParamsOverride,
+    mut applied: impl FnMut(&str, &str, &Value),
+) {
+    let sampler = ov
+        .sampler
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let scheduler = ov
+        .noise_schedule
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    for (id, node) in workflow {
+        let class_type = node["class_type"].as_str().unwrap_or("");
+        let is_sampler = class_type.contains("Sampler");
+        let is_latent = class_type.contains("EmptyLatent") || class_type.contains("LatentImage");
+        let Some(inputs) = node.get_mut("inputs").and_then(Value::as_object_mut) else {
             continue;
         };
-        let class_type = obj.get("class_type").and_then(Value::as_str).unwrap_or("");
-        let is_sampler = class_type.contains("Sampler") || class_type.contains("KSampler");
-        let is_latent = class_type.contains("EmptyLatent") || class_type.contains("LatentImage");
-        let Some(inputs) = obj.get_mut("inputs").and_then(Value::as_object_mut) else {
-            continue;
+        let mut set = |field: &str, value: Option<Value>| {
+            if let (Some(target), Some(value)) = (inputs.get_mut(field), value) {
+                if !target.is_array() {
+                    *target = value;
+                    applied(id, field, target);
+                }
+            }
         };
         if is_sampler {
-            if let Some(cfg) = effective_cfg {
-                if inputs.get("cfg").is_some_and(|v| !v.is_array()) {
-                    inputs.insert("cfg".to_string(), json!(cfg));
-                }
-            }
-            if let Some(denoise) = effective_denoise {
-                if inputs.get("denoise").is_some_and(|v| !v.is_array()) {
-                    inputs.insert("denoise".to_string(), json!(denoise));
-                }
-            }
-            if let Some(steps) = ov.steps {
-                if inputs.get("steps").is_some_and(|v| !v.is_array()) {
-                    inputs.insert("steps".to_string(), json!(steps));
-                }
-            }
-            if let Some(ref sampler) = ov.sampler {
-                let trimmed = sampler.trim();
-                if !trimmed.is_empty() && inputs.get("sampler_name").is_some_and(|v| !v.is_array())
-                {
-                    inputs.insert("sampler_name".to_string(), json!(trimmed));
-                }
-            }
-            if let Some(ref scheduler) = ov.noise_schedule {
-                let trimmed = scheduler.trim();
-                if !trimmed.is_empty() && inputs.get("scheduler").is_some_and(|v| !v.is_array()) {
-                    inputs.insert("scheduler".to_string(), json!(trimmed));
-                }
-            }
+            set("cfg", ov.cfg.or(ov.scale).map(Value::from));
+            set("denoise", ov.denoise.or(ov.strength).map(Value::from));
+            set("steps", ov.steps.map(Value::from));
+            set("sampler_name", sampler.map(Value::from));
+            set("scheduler", scheduler.map(Value::from));
         }
         if is_latent {
-            if let Some(w) = ov.width {
-                if inputs.get("width").is_some_and(|v| !v.is_array()) {
-                    inputs.insert("width".to_string(), json!(w));
-                }
-            }
-            if let Some(h) = ov.height {
-                if inputs.get("height").is_some_and(|v| !v.is_array()) {
-                    inputs.insert("height".to_string(), json!(h));
-                }
-            }
+            set("width", ov.width.map(Value::from));
+            set("height", ov.height.map(Value::from));
         }
     }
 }
