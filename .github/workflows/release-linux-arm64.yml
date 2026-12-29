@@ -1,0 +1,144 @@
+name: Release Linux ARM64 CLI
+
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to build and attach (e.g. v0.10.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-linux-arm64-${{ inputs.tag || github.event.release.tag_name }}
+  cancel-in-progress: false
+
+jobs:
+  release-linux-arm64:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 30
+    steps:
+      - name: Resolve and validate release tag
+        id: meta
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          INPUT_TAG: ${{ inputs.tag }}
+          EVENT_TAG: ${{ github.event.release.tag_name }}
+        run: |
+          set -euo pipefail
+          TAG="${INPUT_TAG:-$EVENT_TAG}"
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "Invalid release tag: '$TAG' (expected vX.Y.Z)" >&2
+            exit 1
+          fi
+          gh release view "$TAG" --repo "$REPO" >/dev/null
+          VERSION="${TAG#v}"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          ref: refs/tags/${{ steps.meta.outputs.tag }}
+          persist-credentials: false
+
+      - name: Verify Cargo workspace version matches tag
+        env:
+          EXPECTED_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os, pathlib, re
+          expected = os.environ["EXPECTED_VERSION"]
+          txt = pathlib.Path("Cargo.toml").read_text(encoding="utf-8")
+          m = re.search(r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', txt)
+          assert m, "Could not find [workspace.package] version in Cargo.toml"
+          actual = m.group(1)
+          assert actual == expected, f"Cargo.toml version '{actual}' != tag version '{expected}'"
+          print(f"[OK] Cargo.toml version matches tag: {actual}")
+          PY
+
+      - name: Ensure Linux build dependencies and stable Rust toolchain
+        run: |
+          set -euo pipefail
+          if ! dpkg -s build-essential libssl-dev pkg-config >/dev/null 2>&1; then
+            sudo apt-get update
+            sudo apt-get install -y --no-install-recommends build-essential pkg-config libssl-dev
+          fi
+          if ! command -v rustup >/dev/null 2>&1; then
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain stable
+          fi
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustup update stable --no-self-update
+          rustup default stable
+          rustc --version
+          cargo --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: linux-arm64-cli
+
+      - name: Test CLI and core crates on Linux ARM64
+        run: cargo test -p uibeni-core -p uibeni-cli
+
+      - name: Build release CLI binary
+        run: cargo build --release -p uibeni-cli
+
+      - name: Smoke-check CLI and MCP stdio protocol
+        env:
+          EXPECTED_VERSION: ${{ steps.meta.outputs.version }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess
+          expected = os.environ["EXPECTED_VERSION"]
+          bin_path = "./target/release/uibeni"
+          ver = subprocess.check_output([bin_path, "--version"], text=True).strip()
+          assert ver == f"uibeni {expected}", f"Unexpected --version: {ver}"
+          init_req = json.dumps({
+              "jsonrpc": "2.0", "id": 1, "method": "initialize",
+              "params": {
+                  "protocolVersion": "2025-06-18",
+                  "capabilities": {},
+                  "clientInfo": {"name": "release-verify", "version": "1.0"},
+              },
+          })
+          list_req = json.dumps({"jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {}})
+          proc = subprocess.run(
+              [bin_path, "mcp"],
+              input=init_req + "\n" + list_req + "\n",
+              capture_output=True, text=True, check=True, timeout=15,
+          )
+          lines = [line for line in proc.stdout.splitlines() if line.strip()]
+          r1 = json.loads(lines[0])
+          r2 = json.loads(lines[1])
+          srv = r1["result"]["serverInfo"]
+          assert srv["version"] == expected, f"Unexpected MCP serverInfo.version: {srv}"
+          assert bool(r1["result"].get("instructions")), "MCP instructions missing"
+          tools = [t["name"] for t in r2["result"]["tools"]]
+          assert tools, "MCP tools/list returned empty"
+          print(f"[OK] Verified {ver} | protocol={r1['result']['protocolVersion']} | tools({len(tools)})={tools}")
+          PY
+
+      - name: Package and upload Linux ARM64 CLI archive
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPO: ${{ github.repository }}
+          TAG: ${{ steps.meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          STAGE="$(mktemp -d)"
+          trap 'rm -rf "$STAGE"' EXIT
+          ARCHIVE="uibeni-${TAG}-linux-arm64.tar.gz"
+          SUMS="uibeni-${TAG}-linux-arm64.sha256"
+          install -m 755 ./target/release/uibeni "$STAGE/uibeni"
+          tar -C "$STAGE" -czf "$STAGE/$ARCHIVE" uibeni
+          (
+            cd "$STAGE"
+            sha256sum "$ARCHIVE" uibeni > "$SUMS"
+          )
+          cat "$STAGE/$SUMS"
+          gh release upload "$TAG" "$STAGE/$ARCHIVE" "$STAGE/$SUMS" --repo "$REPO" --clobber
