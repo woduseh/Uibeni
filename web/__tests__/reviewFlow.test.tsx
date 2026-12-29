@@ -16,7 +16,10 @@ beforeAll(() => {
   };
   Element.prototype.scrollIntoView = () => {};
 });
-afterEach(cleanup);
+afterEach(() => {
+  window.localStorage.clear();
+  cleanup();
+});
 
 const a = makeCandidate('A', '#1');
 const b = makeCandidate('B', '#2');
@@ -55,11 +58,14 @@ async function openBoard(...slots: StudioSlotView[]) {
   }
   const { container } = render(<Workspace />);
   await screen.findByAltText(slots[0].id);
-  const changed = async (next: StudioSlotView[]) => {
+  const setStudio = (next: StudioSlotView[]) => {
     snapshots.studio = makeSnapshot('studio', 'Studio', next);
+  };
+  const changed = async (next: StudioSlotView[]) => {
+    setStudio(next);
     await act(async () => getHandlers().onChanged?.({ workspaceDir: 'studio', changedPaths: [] }));
   };
-  return { container, client, getHandlers, changed };
+  return { container, client, getHandlers, changed, setStudio };
 }
 
 function candidateImage() {
@@ -157,6 +163,7 @@ it('keeps display preferences across workshops but clears previews, filters and 
   fireEvent.click(screen.getByTitle('후보 #2 미리보기'));
   fireEvent.click(screen.getByAltText('hero'));
   fireEvent.click(screen.getByLabelText('잠금 후 다음 미확정 이동'));
+  fireEvent.click(screen.getByLabelText('클릭 시 바로 가승인'));
   fireEvent.keyDown(window, { key: 'Escape' });
   await act(async () => fireEvent.click(screen.getByText('공방 전환')));
   expect(screen.getByRole('tab', { name: '그리드', selected: true })).toBeTruthy();
@@ -168,6 +175,7 @@ it('keeps display preferences across workshops but clears previews, filters and 
   expect((screen.getByLabelText('잠금 후 다음 미확정 이동') as HTMLInputElement).checked).toBe(
     false,
   );
+  expect((screen.getByLabelText('클릭 시 바로 가승인') as HTMLInputElement).checked).toBe(true);
 });
 
 it('tracks CLI picks again after closing the default view, but preserves a deliberate preview', async () => {
@@ -290,11 +298,95 @@ it.each(['inspect', 'reopen'] as const)(
   },
 );
 
+it('previews clicks and 1–9 by default, supports explicit stage/unstage, and persists the click-to-stage toggle', async () => {
+  const { client, setStudio } = await openBoard(pair('hero'));
+  vi.mocked(client.stagePick).mockImplementation(async (_dir, _slotId, cid) => {
+    setStudio([pair('hero', { state: 'staged', candidate_id: cid })]);
+  });
+  vi.mocked(client.unstageSlot).mockImplementation(async () => {
+    setStudio([pair('hero', { state: 'empty' })]);
+  });
+
+  // Board 1–9 previews without staging when click-to-stage is off.
+  fireEvent.keyDown(window, { key: '2' });
+  expect(screen.getByAltText('hero').getAttribute('src')).toBe(b.thumb_path);
+  expect(client.stagePick).not.toHaveBeenCalled();
+
+  // Open lightbox: filmstrip click, 2×2 click, and 1–9 stay preview-only.
+  fireEvent.click(screen.getByAltText('hero'));
+  expect(candidateImage()).toBe(b.abs_path);
+  const toggle = screen.getByLabelText('클릭 시 바로 가승인') as HTMLInputElement;
+  expect(toggle.checked).toBe(false);
+  fireEvent.click(screen.getByTitle('#1 미리보기'));
+  expect(candidateImage()).toBe(a.abs_path);
+  fireEvent.keyDown(window, { key: '2' });
+  expect(candidateImage()).toBe(b.abs_path);
+  fireEvent.click(screen.getByRole('tab', { name: '2×2' }));
+  fireEvent.click(screen.getByAltText('hero 후보 #1'));
+  fireEvent.click(screen.getByRole('tab', { name: '나란히' }));
+  expect(candidateImage()).toBe(a.abs_path);
+  expect(client.stagePick).not.toHaveBeenCalled();
+
+  // Explicit stage with S key, change stage to #2 via button, then unstage with U key.
+  await act(async () => fireEvent.keyDown(window, { key: 's' }));
+  expect(client.stagePick).toHaveBeenLastCalledWith('studio', 'hero', 'A');
+  expect(screen.getByRole('button', { name: /가승인 해제 \(U\)/ })).toBeTruthy();
+
+  fireEvent.click(screen.getByTitle('#2 미리보기'));
+  expect(client.stagePick).toHaveBeenCalledTimes(1);
+  await act(async () =>
+    fireEvent.click(screen.getByRole('button', { name: /#2로 가승인 변경 \(S\)/ })),
+  );
+  expect(client.stagePick).toHaveBeenLastCalledWith('studio', 'hero', 'B');
+
+  await act(async () => fireEvent.keyDown(window, { key: 'u' }));
+  expect(client.unstageSlot).toHaveBeenCalledExactlyOnceWith('studio', 'hero');
+  expect(candidateImage()).toBe(b.abs_path);
+  expect(screen.queryByRole('button', { name: /가승인 해제 \(U\)/ })).toBeNull();
+  expect(screen.getByRole('button', { name: /가승인 \(S\)/ })).toBeTruthy();
+
+  // Turning click-to-stage ON persists to localStorage and makes clicks stage immediately.
+  fireEvent.click(toggle);
+  expect(toggle.checked).toBe(true);
+  expect(window.localStorage.getItem('uibeni.stage_on_click.v1')).toBe('true');
+  await act(async () => fireEvent.click(screen.getByTitle('#1 가승인')));
+  expect(client.stagePick).toHaveBeenLastCalledWith('studio', 'hero', 'A');
+});
+
+it('steps locked -> staged -> empty across two U presses and blocks S/U while flickering REF', async () => {
+  const locked = {
+    ...pair('hero', { state: 'locked', candidate_id: 'A' }),
+    ref_image_path: 'ref.png',
+  };
+  const { client, setStudio } = await openBoard(locked);
+  vi.mocked(client.unlockSlot).mockImplementation(async () => {
+    setStudio([{ ...locked, selection: { state: 'staged', candidate_id: 'A' } }]);
+  });
+  vi.mocked(client.unstageSlot).mockImplementation(async () => {
+    setStudio([{ ...locked, selection: { state: 'empty' } }]);
+  });
+
+  fireEvent.click(screen.getByAltText('hero'));
+  fireEvent.keyDown(window, { key: ' ', code: 'Space' });
+  fireEvent.keyDown(window, { key: 'u' });
+  fireEvent.keyDown(window, { key: 's' });
+  expect(client.unlockSlot).not.toHaveBeenCalled();
+  expect(client.unstageSlot).not.toHaveBeenCalled();
+  fireEvent.keyUp(window, { key: ' ', code: 'Space' });
+
+  await act(async () => fireEvent.keyDown(window, { key: 'u' }));
+  expect(client.unlockSlot).toHaveBeenCalledExactlyOnceWith('studio', 'hero');
+  expect(client.unstageSlot).not.toHaveBeenCalled();
+  await act(async () => fireEvent.keyDown(window, { key: 'u' }));
+  expect(client.unstageSlot).toHaveBeenCalledExactlyOnceWith('studio', 'hero');
+});
+
 it('sends the final A pick after a rapid A → B → A instead of dropping it as a duplicate', async () => {
   const { client } = await openBoard(pair('hero', { state: 'staged', candidate_id: 'A' }));
   const saving = deferred<void>();
   vi.mocked(client.stagePick).mockReturnValueOnce(saving.promise);
   fireEvent.click(screen.getByAltText('hero'));
+  fireEvent.click(screen.getByLabelText('클릭 시 바로 가승인'));
   fireEvent.click(screen.getByTitle('#2 가승인'));
   fireEvent.click(screen.getByTitle('#1 가승인'));
   await act(async () => saving.resolve());
@@ -303,6 +395,20 @@ it('sends the final A pick after a rapid A → B → A instead of dropping it as
     ['studio', 'hero', 'A'],
   ]);
   expect(candidateImage()).toBe(a.abs_path);
+});
+
+it('unstages only selected staged slots from the selection bar and keeps non-targets selected', async () => {
+  const staged = pair('hero', { state: 'staged', candidate_id: 'A' });
+  const other = makeSlot('other', { candidates: [makeCandidate('C', '#1')] });
+  const { client } = await openBoard(staged, other);
+  fireEvent.click(screen.getByLabelText('hero 다중 선택'));
+  fireEvent.click(screen.getByLabelText('other 다중 선택'));
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: '선택 가승인 해제 (1)' }));
+  });
+  expect(client.unstageSlots).toHaveBeenCalledExactlyOnceWith('studio', ['hero']);
+  expect(screen.getByLabelText('hero 다중 선택')).toBeTruthy();
+  expect(screen.getByLabelText('other 선택 해제')).toBeTruthy();
 });
 
 it('keeps non-targets, new selections and failed batches selected', async () => {

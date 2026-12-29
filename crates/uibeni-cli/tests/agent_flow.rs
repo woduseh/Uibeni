@@ -58,6 +58,10 @@ fn cli_discovers_inputs_and_paginates_a_minimal_workspace_without_starting_a_wor
         .as_array()
         .unwrap()
         .contains(&json!("candidate_id")));
+    let unstage_schema = run(root, &["schema", "uibeni_review", "unstage"]);
+    assert!(unstage_schema["inputSchema"]["properties"]
+        .get("require_unlocked")
+        .is_some());
     let init = run(
         root,
         &[
@@ -282,4 +286,62 @@ fn persistent_mcp_releases_the_queue_and_never_shifts_inline_images_to_another_s
             .contains("cannot be null"));
     }
     assert!(child.wait().unwrap().success());
+}
+
+#[test]
+fn cli_unstage_clears_staged_slots_without_touching_locks_or_files() {
+    let temp = tempdir().unwrap();
+    let root = temp.path();
+    run(
+        root,
+        &[
+            "init", "작업", "--slot", "Hero", "--slot", "Side", "--slot", "Locked", "--json",
+        ],
+    );
+    let hero_id = ingest(root, "Hero");
+    let _side_id = ingest(root, "Side");
+    let locked_id = ingest(root, "Locked");
+    run(root, &["lock", "작업", "Locked", "#1"]);
+
+    // Reject conflicting flags and protect locked slots.
+    for args in [
+        &["unstage", "작업", "Hero", "--all-staged"][..],
+        &["unstage", "작업", "Locked"],
+    ] {
+        assert!(
+            !cli(root).args(args).output().unwrap().status.success(),
+            "{args:?}"
+        );
+    }
+
+    // Single slot unstage returns empty selection while keeping candidate file intact.
+    let single = run(root, &["unstage", "작업", "Hero"]);
+    assert_eq!(single["selection"]["state"]["state"], "empty");
+
+    // --all-staged clears remaining staged slots without disturbing locked slots.
+    let batch = run(root, &["unstage", "작업", "--all-staged"]);
+    assert_eq!(batch["unstaged_count"], 1);
+    assert_eq!(batch["selections"][0]["slot_id"], "Side");
+    assert_eq!(batch["selections"][0]["state"]["state"], "empty");
+
+    let status = run(root, &["status", "작업", "--json"]);
+    assert_eq!(status["empty_slots"], 2);
+    assert_eq!(status["staged_slots"], 0);
+    assert_eq!(status["locked_slots"], 1);
+    let hero_slot = status["slots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["slot_id"] == "Hero")
+        .unwrap();
+    assert_eq!(hero_slot["candidate_count"], 1);
+    assert_eq!(hero_slot["latest_candidate_id"], hero_id);
+    let locked_slot = status["slots"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["slot_id"] == "Locked")
+        .unwrap();
+    assert_eq!(locked_slot["selection"]["state"], "locked");
+    assert_eq!(locked_slot["selection"]["candidate_id"], locked_id);
 }

@@ -357,6 +357,7 @@ service_commands! { ReviewCommand, ReviewAction, ReviewRequest, Summary;
     Unstage("unstage") {
         workspace_dir: String,
         all_staged: Option<bool>,
+        require_unlocked: Option<bool>,
         slot_id: Option<String>,
         slot_ids: Option<Vec<String>>,
     },

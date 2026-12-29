@@ -212,6 +212,17 @@ enum Command {
         #[arg(required_unless_present = "all_locked")]
         slot_id: Option<String>,
     },
+    /// 가승인(staged) 슬롯을 미선정(empty) 상태로 되돌립니다(후보 파일은 유지).
+    Unstage {
+        /// 에셋 공방 폴더 경로
+        dir: PathBuf,
+        /// 가승인(staged) 상태인 모든 슬롯을 일괄 해제
+        #[arg(long, conflicts_with = "slot_id")]
+        all_staged: bool,
+        /// 가승인을 해제할 슬롯 ID
+        #[arg(required_unless_present = "all_staged")]
+        slot_id: Option<String>,
+    },
     /// 외부 편집 이미지를 공방 후보로 편입합니다(캔버스 비율 맞춤 지원).
     Ingest {
         /// 에셋 공방 폴더 경로
@@ -799,6 +810,41 @@ fn run(cli: Cli) -> Result<(), String> {
             let slot_id =
                 slot_id.ok_or_else(|| "missing <SLOT_ID> (or pass --all-locked)".to_string())?;
             let selection = store.unlock_slot(&slot_id).map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({ "selection": selection }))
+                    .unwrap_or_default()
+            );
+            Ok(())
+        }
+        Command::Unstage {
+            dir,
+            all_staged,
+            slot_id,
+        } => {
+            let mut store = AtelierStore::open(&dir).map_err(|e| e.to_string())?;
+            if all_staged {
+                let selections = store.unstage_all_staged().map_err(|e| e.to_string())?;
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&serde_json::json!({
+                        "unstaged_count": selections.len(),
+                        "selections": selections,
+                    }))
+                    .unwrap_or_default()
+                );
+                return Ok(());
+            }
+            let slot_id =
+                slot_id.ok_or_else(|| "missing <SLOT_ID> (or pass --all-staged)".to_string())?;
+            let outcome = store
+                .apply_review_decision(&ReviewDecisionTxInput {
+                    unstages: vec![slot_id.clone()],
+                    require_unlocked: true,
+                    ..Default::default()
+                })
+                .map_err(|e| e.to_string())?;
+            let selection = &outcome.selections[&slot_id];
             println!(
                 "{}",
                 serde_json::to_string_pretty(&serde_json::json!({ "selection": selection }))

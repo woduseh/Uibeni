@@ -7,6 +7,7 @@ interface CandidateStripProps {
   slot: StudioSlotView;
   activeCandidate: StudioCandidateView | null;
   busy: boolean;
+  stageOnClick?: boolean;
   onSelectCandidate: (candidateId: string) => void;
   onListRejected: () => Promise<StudioCandidateView[]>;
   onUnreject: (candidateId: string) => Promise<void>;
@@ -22,6 +23,7 @@ export function CandidateStrip({
   slot,
   activeCandidate,
   busy,
+  stageOnClick = false,
   onSelectCandidate,
   onListRejected,
   onUnreject,
@@ -75,7 +77,9 @@ export function CandidateStrip({
                   key={cand.id}
                   type="button"
                   ref={isActive ? revealActiveThumb : undefined}
-                  title={lockedId ? `${cand.badge} 미리보기` : `${cand.badge} 가승인`}
+                  title={
+                    lockedId || !stageOnClick ? `${cand.badge} 미리보기` : `${cand.badge} 가승인`
+                  }
                   aria-pressed={isActive}
                   className={`film-thumb${isActive ? ' active' : ''}${isCandLocked ? ' is-locked' : isCandStaged ? ' is-staged' : ''}`}
                   onClick={() => onSelectCandidate(cand.id)}

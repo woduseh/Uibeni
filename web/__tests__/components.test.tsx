@@ -181,9 +181,13 @@ describe('Studio UI regression suite', () => {
         busy={false}
         maxAnlas={0}
         autoAdvance
+        stageOnClick={false}
         groupSlotCount={2}
         onToggleAutoAdvance={() => {}}
+        onToggleStageOnClick={() => {}}
         onSelectCandidate={() => {}}
+        onStage={() => {}}
+        onUnstage={() => {}}
         onLock={() => {}}
         onUnlock={() => {}}
         onReroll={() => {}}
@@ -215,9 +219,13 @@ describe('Studio UI regression suite', () => {
         busy={false}
         maxAnlas={0}
         autoAdvance
+        stageOnClick={false}
         groupSlotCount={2}
         onToggleAutoAdvance={() => {}}
+        onToggleStageOnClick={() => {}}
         onSelectCandidate={() => {}}
+        onStage={() => {}}
+        onUnstage={() => {}}
         onLock={() => {}}
         onUnlock={() => {}}
         onReroll={() => {}}

@@ -51,16 +51,88 @@ describe('Studio session writes and snapshots', () => {
     });
   });
 
-  it('guards Studio staging against a lock saved by another client', async () => {
-    const rpc = vi.spyOn(api, 'rpc').mockResolvedValue({});
-    await new TauriStudioClient().stagePick('alpha', 'hero', 'B');
-    expect(rpc).toHaveBeenCalledExactlyOnceWith('review', {
-      workspace_dir: 'alpha',
-      action: 'stage_pick',
-      slot_id: 'hero',
-      candidate_id: 'B',
-      require_unlocked: true,
+  it('guards Studio staging and unstaging against a lock saved by another client', async () => {
+    const rpc = vi.spyOn(api, 'rpc').mockResolvedValue({ unstaged_count: 2 });
+    const client = new TauriStudioClient();
+    await client.stagePick('alpha', 'hero', 'B');
+    await client.unstageSlot('alpha', 'hero');
+    await client.unstageSlots('alpha', ['hero', 'other']);
+    expect(rpc.mock.calls).toEqual([
+      [
+        'review',
+        {
+          workspace_dir: 'alpha',
+          action: 'stage_pick',
+          slot_id: 'hero',
+          candidate_id: 'B',
+          require_unlocked: true,
+        },
+      ],
+      [
+        'review',
+        {
+          workspace_dir: 'alpha',
+          action: 'unstage',
+          slot_id: 'hero',
+          require_unlocked: true,
+        },
+      ],
+      [
+        'review',
+        {
+          workspace_dir: 'alpha',
+          action: 'unstage',
+          slot_ids: ['hero', 'other'],
+          require_unlocked: true,
+        },
+      ],
+    ]);
+  });
+
+  it('unstages single and selected staged slots while preserving crops and keeping snapshot intact on error', async () => {
+    const crop = { x: 0.1, y: 0.2, w: 0.7, h: 0.6 };
+    const stagedA = makeSlot('hero', {
+      selection: { state: 'staged', candidate_id: 'c1' },
+      candidates: [makeCandidate('c1', '#1')],
+      crop,
     });
+    const stagedB = makeSlot('side', {
+      selection: { state: 'staged', candidate_id: 'c2' },
+      candidates: [makeCandidate('c2', '#1')],
+    });
+    const locked = makeSlot('locked', {
+      selection: { state: 'locked', candidate_id: 'c3' },
+      candidates: [makeCandidate('c3', '#1')],
+    });
+    const alpha = makeSnapshot('alpha', 'A', [stagedA, stagedB, locked]);
+    const { client } = createMockClient({ alpha });
+    const { result } = renderHook(() => useAtelierSession({ client }));
+    await act(async () => {
+      await result.current.refreshWorkspace('alpha');
+    });
+
+    vi.mocked(client.unstageSlot).mockRejectedValueOnce(new Error('slot locked'));
+    await act(async () => {
+      expect(await result.current.unstageSlot(stagedA)).toBe(false);
+    });
+    expect(result.current.errorMessage).toContain('slot locked');
+    expect(result.current.snapshot?.staged_slots).toBe(2);
+
+    const refresh = deferred<StudioSnapshot>();
+    vi.mocked(client.loadSnapshot).mockReturnValueOnce(refresh.promise);
+    await act(async () => {
+      expect(await result.current.unstageSelectedStaged(['hero', 'locked', 'unknown'])).toBe(true);
+    });
+    expect(client.unstageSlots).toHaveBeenCalledExactlyOnceWith('alpha', ['hero']);
+    expect(result.current.snapshot?.staged_slots).toBe(1);
+    expect(result.current.snapshot?.empty_slots).toBe(1);
+    expect(result.current.snapshot?.slots[0].selection).toEqual({ state: 'empty' });
+    expect(result.current.snapshot?.slots[0].crop).toEqual(crop);
+    expect(result.current.snapshot?.slots[2].selection).toEqual({
+      state: 'locked',
+      candidate_id: 'c3',
+    });
+    await act(async () => refresh.resolve(result.current.snapshot ?? alpha));
   });
 
   it('locks only the selected staged candidates in one call and preserves each crop', async () => {

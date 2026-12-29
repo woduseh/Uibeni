@@ -67,10 +67,10 @@ ComfyUI의 기본 주소는 `http://127.0.0.1:8188`입니다. `%APPDATA%\uibeni\
 
 ### Studio와 MCP에서 같은 후보 고르기
 
-- Studio에서 카드의 미리보기 점을 가리킨 뒤 카드나 제목을 누르면 그 후보가 열립니다. 확대창에서 ← →는 슬롯 이동, ↑ ↓는 후보 미리보기입니다. 비교 기준에서 같은 슬롯의 다른 후보나 원본·파생본을 고를 수 있습니다. 미리보기와 비교는 선정이나 크롭을 저장하지 않습니다.
-- 잠기지 않은 슬롯에서는 후보 클릭과 숫자 1~9가 가승인입니다. 잠긴 슬롯에서는 미리보기만 바뀝니다. 확대창에서 Enter로 표시 중인 후보를 최종 잠금합니다. Ctrl+클릭은 개별 선택, Shift+클릭은 범위 선택입니다. **선택 가승인 잠금**은 선택한 슬롯에만, **전체 가승인 잠금**은 필터와 무관하게 공방 전체에 적용됩니다.
+- Studio에서 카드의 미리보기 점을 가리킨 뒤 카드나 제목을 누르면 그 후보가 열립니다. 확대창에서 ← →는 슬롯 이동, ↑ ↓와 후보 클릭·숫자 1~9는 기본적으로 미리보기만 바꿉니다. 비교 기준에서 같은 슬롯의 다른 후보나 원본·파생본을 고를 수 있습니다. 미리보기와 비교는 선정이나 크롭을 저장하지 않습니다.
+- 확대창에서 `S`(또는 **가승인**)로 현재 후보를 가승인하고, `U`로 한 단계씩 되돌립니다(잠금 → 가승인 → 미선정). 원클릭 빠른 선별이 필요하면 확대창 하단의 **클릭 시 바로 가승인**을 켜세요(잠긴 슬롯에서는 항상 미리보기만 바뀝니다). 확대창에서 Enter로 표시 중인 후보를 최종 잠금합니다. Ctrl+클릭은 개별 선택, Shift+클릭은 범위 선택입니다. **선택 가승인 잠금**과 **선택 가승인 해제**는 선택한 슬롯에만, **전체 가승인 잠금**은 필터와 무관하게 공방 전체에 적용됩니다.
 - `uibeni_review`의 `contact_sheet`에 `limit`·`offset`을 주면 `sheets[].rows[]`와 `next_offset`이 돌아옵니다. 잠그면서 페이지를 넘길 때는 같은 `slot_ids` 목록을 유지하세요. `max_slots_per_sheet`는 시트 한 장의 최대 행 수입니다. `inspect`와 `contact_sheet`는 MCP에서 기본으로 이미지를 함께 반환합니다.
-- 활성 후보는 `#1`, 복원 가능한 폐기본은 `X1`부터 시작합니다. 폐기·복원으로 번호가 바뀔 수 있으니 `inspect`의 `candidate_id`와 `decide`의 `locks`에는 시트에서 받은 후보 ID를 씁니다. `lock`에 `locks` 맵과 `require_staged: true`를 함께 보내면 가승인이 하나라도 달라졌을 때 전체 요청이 취소됩니다. `stage_pick`에서 `require_unlocked: true`로 기존 잠금을 보호할 수 있습니다.
+- 활성 후보는 `#1`, 복원 가능한 폐기본은 `X1`부터 시작합니다. 폐기·복원으로 번호가 바뀔 수 있으니 `inspect`의 `candidate_id`와 `decide`의 `locks`에는 시트에서 받은 후보 ID를 씁니다. `lock`에 `locks` 맵과 `require_staged: true`를 함께 보내면 가승인이 하나라도 달라졌을 때 전체 요청이 취소됩니다. `stage_pick`과 `unstage`에서 `require_unlocked: true`로 기존 잠금을 보호할 수 있습니다.
 - 큰 공방에서는 `uibeni status .\demo --json --compact --limit 50`으로 나눠 보고 `--changed-only`, `--affected-by`로 변경분과 의존 슬롯을 찾습니다. `uibeni_review`의 `summary`에는 `compact`, `limit`, `offset`, `changed_only`, `affected_by`를 씁니다.
 
 ### CLI로 보정본을 넣고 내보내기
@@ -87,7 +87,7 @@ uibeni doctor .\demo --json
 ```
 
 - 기존 이미지를 보정한다면 `uibeni_review`의 `prepare_edit`로 원본과 참조 경로를 찾습니다. `stage_dir`를 지정하면 별도 사본을 만듭니다. `ingest`의 `parent_candidate_id`(CLI `--parent`)로 계보를 잇습니다. 기준 캔버스가 있을 때 `canvas_fit`은 기본 `cover`(중앙 크롭), `contain`(여백), `none`(원본 크기), `stretch`(비율 변형)를 지원합니다.
-- `uibeni lock .\demo --all-staged`는 공방의 가승인 전체를 잠급니다. `uibeni unlock .\demo Portrait`는 잠금을 가승인으로 되돌립니다. 검수 중 앵커를 선정하면 대기하던 생성이 시작될 수 있습니다.
+- `uibeni lock .\demo --all-staged`는 공방의 가승인 전체를 잠급니다. `uibeni unlock .\demo Portrait`는 잠금을 가승인으로, `uibeni unstage .\demo Portrait`(`--all-staged` 지원)는 가승인을 미선정으로 되돌립니다. 검수 중 앵커를 선정하면 대기하던 생성이 시작될 수 있습니다.
 
 ### 백업과 복구
 

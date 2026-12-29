@@ -109,6 +109,15 @@ impl AtelierStore {
                     "slot '{slot_id}' cannot appear in both 'locks' and 'unstages'"
                 )));
             }
+            if input.require_unlocked
+                && !unlock_set.contains(slot_id.as_str())
+                && matches!(
+                    initial_selections.get(slot_id).map(|s| &s.state),
+                    Some(SelectionState::Locked { .. })
+                )
+            {
+                return Err(UibeniError::SlotLocked(slot_id.clone()));
+            }
         }
 
         for rect in input.crops.values().flatten() {
@@ -910,6 +919,42 @@ impl AtelierStore {
 
         let mut updated = Vec::with_capacity(locked_ids.len());
         for slot_id in locked_ids {
+            updated.push(get_selection_in_tx(&tx, &slot_id)?);
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    pub fn unstage_all_staged(&mut self) -> Result<Vec<SelectionRecord>> {
+        let now = now_epoch_ms();
+        let tx = self.write_tx()?;
+        let staged_ids: Vec<String> = {
+            let mut stmt = tx.prepare(
+                "SELECT slot_id FROM selections WHERE state = 'staged' ORDER BY slot_id ASC",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            let mut ids = Vec::new();
+            for row in rows {
+                ids.push(row?);
+            }
+            ids
+        };
+        if staged_ids.is_empty() {
+            tx.commit()?;
+            return Ok(Vec::new());
+        }
+
+        tx.execute(
+            "UPDATE selections
+             SET state = 'empty', candidate_id = NULL, updated_by = 'user', updated_at = ?1
+             WHERE state = 'staged'",
+            params![now],
+        )?;
+        let _ = reconcile_waiting_and_queued_in_tx(&tx, now)?;
+        bump_studio_rev_in_tx(&tx)?;
+
+        let mut updated = Vec::with_capacity(staged_ids.len());
+        for slot_id in staged_ids {
             updated.push(get_selection_in_tx(&tx, &slot_id)?);
         }
         tx.commit()?;

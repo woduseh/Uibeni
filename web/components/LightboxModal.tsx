@@ -1,4 +1,5 @@
 import {
+  Check,
   ChevronLeft,
   ChevronRight,
   Columns2,
@@ -12,6 +13,7 @@ import {
   SlidersHorizontal,
   Square,
   Trash2,
+  Undo2,
   X,
   ZoomIn,
   ZoomOut,
@@ -50,10 +52,14 @@ interface LightboxModalProps {
   busy: boolean;
   maxAnlas: number;
   autoAdvance: boolean;
+  stageOnClick: boolean;
   groupSlotCount: number;
   groupLabel?: string;
   onToggleAutoAdvance: (next: boolean) => void;
+  onToggleStageOnClick: (next: boolean) => void;
   onSelectCandidate: (candidateId: string) => void;
+  onStage: (candidateId: string) => void;
+  onUnstage: () => void;
   onLock: (candidateId: string) => void;
   onUnlock: () => void;
   onReroll: (options?: Partial<RerollOptions>) => void;
@@ -80,10 +86,14 @@ export function LightboxModal({
   busy,
   maxAnlas,
   autoAdvance,
+  stageOnClick,
   groupSlotCount,
   groupLabel,
   onToggleAutoAdvance,
+  onToggleStageOnClick,
   onSelectCandidate,
+  onStage,
+  onUnstage,
   onLock,
   onUnlock,
   onReroll,
@@ -135,9 +145,14 @@ export function LightboxModal({
     slot.active_job_status === 'running' || slot.active_job_status === 'submitting' || isCancelling;
 
   const isLocked = slot.selection.state === 'locked';
+  const isStaged = slot.selection.state === 'staged';
   const lockedId = slot.selection.state === 'locked' ? slot.selection.candidate_id : null;
+  const stagedId = slot.selection.state === 'staged' ? slot.selection.candidate_id : null;
   const isActiveCandLocked = Boolean(
     activeCandidate && isLocked && lockedId === activeCandidate.id,
+  );
+  const isActiveCandStaged = Boolean(
+    activeCandidate && isStaged && stagedId === activeCandidate.id,
   );
 
   function focusDialog() {
@@ -182,15 +197,21 @@ export function LightboxModal({
       event.preventDefault();
       onNavigate(key === 'arrowleft' ? -1 : 1);
       focusDialog();
-    } else if (!busy) {
+    } else if (/^[1-9]$/.test(key)) {
       const candidate = slot.candidates[Number(key) - 1];
-      if (candidate && /^[1-9]$/.test(key)) {
+      if (candidate && (!busy || isLocked || !stageOnClick)) {
         pick(candidate.id);
-      } else if (key === 'enter' && activeCandidate && !isActiveCandLocked) {
+      }
+    } else if (!busy) {
+      if (key === 'enter' && activeCandidate && !isActiveCandLocked) {
         event.preventDefault();
         onLock(activeCandidate.id);
+      } else if (key === 's' && activeCandidate && !isLocked && !isActiveCandStaged) {
+        onStage(activeCandidate.id);
       } else if (key === 'u' && isLocked) {
         onUnlock();
+      } else if (key === 'u' && isStaged) {
+        onUnstage();
       } else if (key === 'r' && !isLocked) {
         onReroll();
       } else if ((key === 'x' || key === 'delete') && activeCandidate && !isActiveCandLocked) {
@@ -491,6 +512,7 @@ export function LightboxModal({
             slot={slot}
             activeCandidate={activeCandidate}
             busy={busy}
+            stageOnClick={stageOnClick}
             onSelectCandidate={pick}
             onListRejected={onListRejected}
             onUnreject={onUnreject}
@@ -498,9 +520,21 @@ export function LightboxModal({
           <div className="lightbox-actions">
             <div className="lightbox-left-meta">
               <span className="shortcut-legend">
-                ← → 슬롯 · ↑ ↓ 미리보기 · {isLocked ? '1~9 전환' : '1~9 가승인'} · Space 비교 · Z/휠
-                줌 · W 와이프 · O 어니언 · I 레시피
+                ← → 슬롯 · ↑ ↓ 미리보기 ·{' '}
+                {isLocked ? '1~9 전환' : stageOnClick ? '1~9 가승인' : '1~9 미리보기'} · Space 비교
+                · Z/휠 줌 · W 와이프 · O 어니언 · I 레시피
               </span>
+              <label
+                className="anchor-toggle"
+                title="켜면 후보 클릭과 숫자 1~9로 바로 가승인하고, 끄면 미리보기만 전환해요"
+              >
+                <input
+                  type="checkbox"
+                  checked={stageOnClick}
+                  onChange={(event) => onToggleStageOnClick(event.target.checked)}
+                />
+                <span>클릭 시 바로 가승인</span>
+              </label>
               <label className="anchor-toggle">
                 <input
                   type="checkbox"
@@ -545,9 +579,40 @@ export function LightboxModal({
               </button>
 
               {isLocked ? (
-                <button type="button" className="btn-secondary" disabled={busy} onClick={onUnlock}>
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={busy || flickerRef}
+                  onClick={onUnlock}
+                >
                   <LockOpen size={15} />
                   잠금 해제 (U)
+                </button>
+              ) : null}
+
+              {isStaged ? (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={busy || flickerRef}
+                  title="가승인을 취소하고 미선정 상태로 되돌립니다 (U)"
+                  onClick={onUnstage}
+                >
+                  <Undo2 size={15} />
+                  가승인 해제 (U)
+                </button>
+              ) : null}
+
+              {activeCandidate && !isLocked && !isActiveCandStaged ? (
+                <button
+                  type="button"
+                  className="btn-secondary"
+                  disabled={busy || flickerRef}
+                  title="현재 후보를 가승인(staged)합니다 (S)"
+                  onClick={() => onStage(activeCandidate.id)}
+                >
+                  <Check size={15} />
+                  {isStaged ? `${activeCandidate.badge}로 가승인 변경 (S)` : '가승인 (S)'}
                 </button>
               ) : null}
 

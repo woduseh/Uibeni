@@ -30,6 +30,10 @@ interface BatchLockResult {
   promoted_waiting_jobs: number;
 }
 
+interface BatchUnstageResult {
+  unstaged_count: number;
+}
+
 export interface StudioClient {
   readonly isDesktop: boolean;
   getInitialWorkspace(): Promise<string | null>;
@@ -46,6 +50,8 @@ export interface StudioClient {
   lockSelectedStaged(workspaceDir: string, locks: Record<string, string>): Promise<BatchLockResult>;
   lockAllStaged(workspaceDir: string): Promise<BatchLockResult>;
   unlockSlot(workspaceDir: string, slotId: string): Promise<void>;
+  unstageSlot(workspaceDir: string, slotId: string): Promise<void>;
+  unstageSlots(workspaceDir: string, slotIds: string[]): Promise<BatchUnstageResult>;
   setSlotCrop(workspaceDir: string, slotId: string, crop: CropRect | null): Promise<void>;
   setCropBatch(
     workspaceDir: string,
@@ -152,6 +158,24 @@ export class TauriStudioClient implements StudioClient {
       action: 'unlock',
       workspace_dir: workspaceDir,
       slot_id: slotId,
+    });
+  }
+
+  async unstageSlot(workspaceDir: string, slotId: string): Promise<void> {
+    await rpc('review', {
+      action: 'unstage',
+      workspace_dir: workspaceDir,
+      slot_id: slotId,
+      require_unlocked: true,
+    });
+  }
+
+  unstageSlots(workspaceDir: string, slotIds: string[]) {
+    return rpc<BatchUnstageResult>('review', {
+      action: 'unstage',
+      workspace_dir: workspaceDir,
+      slot_ids: slotIds,
+      require_unlocked: true,
     });
   }
 
