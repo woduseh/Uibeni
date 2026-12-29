@@ -28,6 +28,10 @@ export function createMockClient(
     })),
     lockAllStaged: vi.fn(async () => ({ locked_count: 0, promoted_waiting_jobs: 0 })),
     unlockSlot: vi.fn(async () => {}),
+    unstageSlot: vi.fn(async () => {}),
+    unstageSlots: vi.fn(async (_dir: string, slotIds: string[]) => ({
+      unstaged_count: slotIds.length,
+    })),
     setSlotCrop: vi.fn(async () => {}),
     setCropBatch: vi.fn(async () => ({ updated_count: 1 })),
     rejectCandidate: vi.fn(async () => {}),

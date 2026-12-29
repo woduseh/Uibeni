@@ -39,10 +39,14 @@ it('compares parent, original and child without writing selection or losing keyb
       busy={false}
       maxAnlas={0}
       autoAdvance
+      stageOnClick={false}
       groupSlotCount={1}
       onToggleAutoAdvance={vi.fn()}
+      onToggleStageOnClick={vi.fn()}
       onInspectCandidate={onInspect}
       onSelectCandidate={onSelect}
+      onStage={vi.fn()}
+      onUnstage={vi.fn()}
       onLock={onLock}
       onUnlock={vi.fn()}
       onReroll={onReroll}

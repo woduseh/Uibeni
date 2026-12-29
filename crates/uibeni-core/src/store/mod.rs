@@ -567,6 +567,7 @@ pub struct ReviewDecisionTxInput {
     pub picks: BTreeMap<String, String>,
     pub locks: BTreeMap<String, String>,
     pub require_staged: bool,
+    pub require_unlocked: bool,
     pub crops: BTreeMap<String, Option<CropRect>>,
     pub reroll_slots: Vec<String>,
     pub reroll_jobs: Vec<NewJobInput>,

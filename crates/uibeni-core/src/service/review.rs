@@ -772,6 +772,7 @@ fn handle_review_release(ws: &Path, req: &ReviewRequest) -> Result<Value> {
         edit.unlocks.extend(targets);
     } else {
         edit.unstages.extend(targets);
+        edit.require_unlocked = req.require_unlocked.unwrap_or(false);
     }
     let prev_studio_rev = store.studio_rev()?;
     let tx_out = store.apply_prepared_review_decision(&edit, expected.as_ref())?;
@@ -924,6 +925,7 @@ fn handle_review_decide(
         picks: req.picks.clone().unwrap_or_default(),
         locks: req.locks.clone().unwrap_or_default(),
         require_staged: false,
+        require_unlocked: false,
         crops: req.crops.clone().unwrap_or_default(),
         reroll_slots: reroll_list,
         reroll_jobs: prepared_reroll

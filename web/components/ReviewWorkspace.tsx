@@ -1,4 +1,14 @@
-import { CheckSquare, Grid, LayoutGrid, Lock, Play, Search, Sparkles, X } from 'lucide-react';
+import {
+  CheckSquare,
+  Grid,
+  LayoutGrid,
+  Lock,
+  Play,
+  Search,
+  Sparkles,
+  Undo2,
+  X,
+} from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import { buildSlotSections, filterSlots } from '../boardLogic';
 import type { AtelierSession } from '../hooks/useAtelierSession';
@@ -22,11 +32,43 @@ interface ReviewWorkspaceProps {
 
 type BatchTrigger = { kind: BatchLaunchKind; anchor: 'toolbar' | 'selection' };
 
+const STAGE_ON_CLICK_STORAGE_KEY = 'uibeni.stage_on_click.v1';
+
+function loadStageOnClick(): boolean {
+  try {
+    return window.localStorage.getItem(STAGE_ON_CLICK_STORAGE_KEY) === 'true';
+  } catch {
+    return false;
+  }
+}
+
+function saveStageOnClick(enabled: boolean): void {
+  try {
+    window.localStorage.setItem(STAGE_ON_CLICK_STORAGE_KEY, String(enabled));
+  } catch {
+    // Ignore storage unavailability.
+  }
+}
+
 function useBoardPreferences() {
   const [viewMode, setViewMode] = useState<BoardViewMode>('matrix');
   const [density, setDensity] = useState<MatrixDensity>('m');
   const [autoAdvance, setAutoAdvance] = useState(true);
-  return { viewMode, setViewMode, density, setDensity, autoAdvance, setAutoAdvance };
+  const [stageOnClick, setStageOnClickState] = useState<boolean>(() => loadStageOnClick());
+  const setStageOnClick = useCallback((next: boolean) => {
+    setStageOnClickState(next);
+    saveStageOnClick(next);
+  }, []);
+  return {
+    viewMode,
+    setViewMode,
+    density,
+    setDensity,
+    autoAdvance,
+    setAutoAdvance,
+    stageOnClick,
+    setStageOnClick,
+  };
 }
 
 export function ReviewWorkspace(props: ReviewWorkspaceProps) {
@@ -46,6 +88,8 @@ function ReviewBoard({
   setDensity,
   autoAdvance,
   setAutoAdvance,
+  stageOnClick,
+  setStageOnClick,
 }: ReviewWorkspaceProps & ReturnType<typeof useBoardPreferences>) {
   const {
     busy,
@@ -61,6 +105,7 @@ function ReviewBoard({
     dismissModalToast,
     lockSelectedStaged,
     unlockSlot,
+    unstageSelectedStaged,
     rerollSlot,
     rejectCandidate,
     unrejectCandidate,
@@ -103,6 +148,8 @@ function ReviewBoard({
     closeLightbox,
     navigate,
     selectCandidate,
+    stageCandidate,
+    unstageCandidate,
     lockCandidate,
   } = useReviewNavigation({
     snapshot,
@@ -110,6 +157,7 @@ function ReviewBoard({
     filteredSlots,
     viewMode,
     autoAdvance,
+    stageOnClick,
     shortcutsEnabled: !otherModalOpen && !batch && !session.switching,
     onEscape() {
       if (queueDrawerOpen) onCloseQueue();
@@ -117,8 +165,14 @@ function ReviewBoard({
     },
   });
   const { rowAxis, colAxis } = boardProps;
-  const { selectedSlotIds, toggle, clearSelection, selectedStagedCount, lockSelection } =
-    useSlotSelection(allSlots, order, lockSelectedStaged);
+  const {
+    selectedSlotIds,
+    toggle,
+    clearSelection,
+    selectedStagedCount,
+    lockSelection,
+    unstageSelection,
+  } = useSlotSelection(allSlots, order, lockSelectedStaged, unstageSelectedStaged);
   const anyModalOpen = lightboxOpen || otherModalOpen;
   const activeSlotGroup = useMemo(() => {
     if (!activeSlot) return { ids: [] as string[], label: undefined as string | undefined };
@@ -325,18 +379,32 @@ function ReviewBoard({
           </div>
           <div className="selection-bar-actions">
             {selectedStagedCount > 0 ? (
-              <button
-                type="button"
-                className="bar-action"
-                disabled={busy}
-                onClick={() => {
-                  setBatch(null);
-                  void lockSelection();
-                }}
-              >
-                <Lock size={14} />
-                <span>선택 가승인 잠금 ({selectedStagedCount})</span>
-              </button>
+              <>
+                <button
+                  type="button"
+                  className="bar-action"
+                  disabled={busy}
+                  onClick={() => {
+                    setBatch(null);
+                    void lockSelection();
+                  }}
+                >
+                  <Lock size={14} />
+                  <span>선택 가승인 잠금 ({selectedStagedCount})</span>
+                </button>
+                <button
+                  type="button"
+                  className="bar-action"
+                  disabled={busy}
+                  onClick={() => {
+                    setBatch(null);
+                    void unstageSelection();
+                  }}
+                >
+                  <Undo2 size={14} />
+                  <span>선택 가승인 해제 ({selectedStagedCount})</span>
+                </button>
+              </>
             ) : null}
             <button
               type="button"
@@ -418,10 +486,14 @@ function ReviewBoard({
           busy={busy}
           maxAnlas={maxAnlas}
           autoAdvance={autoAdvance}
+          stageOnClick={stageOnClick}
           groupSlotCount={activeSlotGroup.ids.length}
           groupLabel={activeSlotGroup.label}
           onToggleAutoAdvance={setAutoAdvance}
+          onToggleStageOnClick={setStageOnClick}
           onSelectCandidate={(cid) => selectCandidate(activeSlot, cid)}
+          onStage={(cid) => stageCandidate(activeSlot, cid)}
+          onUnstage={() => unstageCandidate(activeSlot)}
           onLock={(cid) => void lockCandidate(activeSlot, cid)}
           onUnlock={() => void unlockSlot(activeSlot)}
           onReroll={(opts) => void rerollSlot(activeSlot, opts)}

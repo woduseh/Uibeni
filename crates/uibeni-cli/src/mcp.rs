@@ -599,7 +599,7 @@ pub fn tool_definitions() -> Value {
                     "candidate_ids": { "type": "array", "items": { "type": "string" }, "description": "reject·unreject 전용: 폐기하거나 복원할 후보 ID 또는 배지 목록" },
                     "all_staged": { "type": "boolean", "description": "lock·unstage 전용: true 시 현재 가승인(staged)된 모든 슬롯에 일괄 적용" },
                     "require_staged": { "type": "boolean", "description": "lock에서 지정한 후보가 하나라도 가승인 상태와 다르면 전체 잠금 취소. 기존 선정본을 보호하려면 locks에 후보 ID를 지정하세요." },
-                    "require_unlocked": { "type": "boolean", "description": "stage_pick에서 이미 잠긴 슬롯의 선정을 변경하지 않고 오류로 반환합니다." },
+                    "require_unlocked": { "type": "boolean", "description": "stage_pick·unstage에서 이미 잠긴 슬롯의 선정을 변경하지 않고 오류로 반환합니다." },
                     "all_locked": { "type": "boolean", "description": "unlock 전용: true 시 현재 잠긴(locked) 모든 슬롯을 일괄 가승인(staged)으로 해제" },
                     "dry_run": { "type": "boolean", "description": "gc 전용: true 시 삭제 없이 정리 대상과 절감 용량만 미리 확인" },
                     "compact": {"type":"boolean", "description":"summary에서 후보 배열과 경로 생략. inspect에서는 긴 레시피 생략"},

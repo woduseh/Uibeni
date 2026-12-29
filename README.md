@@ -56,12 +56,12 @@ NovelAI reads `NOVELAI_API_TOKEN` first, then Windows Credential Manager. In Pow
 
 ## Reviewing candidates
 
-Hover over a preview dot, then open the card or press Enter on the focused card. In the lightbox, Left and Right move between slots. Up and Down preview candidates without changing a pick or crop. Compare the displayed candidate with alternatives, originals or edits.
+Hover over a preview dot, then open the card or press Enter on the focused card. In the lightbox, Left and Right move between slots. By default, Up/Down, candidate clicks, and 1–9 only switch the preview without changing a pick or crop. Compare the displayed candidate with alternatives, originals or edits.
 
-On an unlocked slot, click a filmstrip image or use 1–9 to stage a candidate. On a locked slot, these controls only change the preview. Enter in the lightbox locks the displayed candidate. Ctrl-click toggles individual cards and Shift-click extends a range. Lock the staged picks in that selection or use the global button for all staged picks, including filtered-out slots.
+Press `S` (or click **Stage**) to stage the displayed candidate, `U` to step back one level (locked → staged → empty), and Enter to lock it. Enable **Click to stage immediately** in the lightbox footer to make clicks and 1–9 stage unlocked slots immediately (locked slots always stay preview-only). Ctrl-click toggles individual cards and Shift-click extends a range. Lock or unstage the staged picks in that selection, or use the global button to lock all staged picks, including filtered-out slots. On the CLI, `uibeni unstage .\demo <slot>` (or `--all-staged`) clears staged picks back to empty without touching locked slots or candidate files.
 
 - Page through `uibeni_review` contact sheets using `limit` and `next_offset` as the next `offset`. Keep the same explicit `slot_ids` if locking between pages. Active badges start at `#1`, recoverable rejects at `X1`. Use the sheet's stable candidate IDs for `inspect` and `decide`. MCP returns inline images by default for `contact_sheet` and `inspect`.
-- Pass `require_staged: true` with the `locks` map of slot IDs to candidate IDs in `lock`. If any staged pick changed, the entire batch fails. Use `require_unlocked: true` on `stage_pick` to protect existing locks. Both checks are optional.
+- Pass `require_staged: true` with the `locks` map of slot IDs to candidate IDs in `lock`. If any staged pick changed, the entire batch fails. Use `require_unlocked: true` on `stage_pick` or `unstage` to protect existing locks. Both checks are optional.
 - Reference other slots with `@winner(<slot_id>)`. Staging or locking an anchor can start waiting jobs. Slots with `role: reference` are excluded from export by default.
 - Use `prepare_edit` to locate source files or copy them to a `stage_dir`. On `ingest`, pass `parent_candidate_id` to preserve lineage. With a reference canvas, `cover` crops to fit by default, `contain` adds padding, `none` keeps the original size and `stretch` may change the aspect ratio.
 

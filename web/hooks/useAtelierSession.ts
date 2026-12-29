@@ -264,6 +264,53 @@ export function useAtelierSession({ client, onWorkspaceSwitched }: UseAtelierSes
     [client, mutate, pushToast, updateSlots],
   );
 
+  const unstageSlot = useCallback(
+    (slot: StudioSlotView) =>
+      mutate(
+        (dir) => client.unstageSlot(dir, slot.id),
+        () => {
+          updateSlots((s) =>
+            s.id === slot.id && s.selection.state === 'staged'
+              ? { ...s, selection: { state: 'empty' } }
+              : s,
+          );
+          pushToast(`${slot.id} 가승인 해제`);
+        },
+      ),
+    [client, mutate, pushToast, updateSlots],
+  );
+
+  const unstageSelectedStaged = useCallback(
+    async (slotIds: string[]) => {
+      if (!snapshot || slotIds.length === 0) return false;
+      const selected = new Set(slotIds);
+      const targets: string[] = [];
+      for (const slot of snapshot.slots) {
+        if (selected.has(slot.id) && slot.selection.state === 'staged') {
+          targets.push(slot.id);
+        }
+      }
+      if (targets.length === 0) return false;
+      const targetSet = new Set(targets);
+      return mutate(
+        (dir) => client.unstageSlots(dir, targets),
+        ({ unstaged_count }) => {
+          updateSlots((s) =>
+            targetSet.has(s.id) && s.selection.state === 'staged'
+              ? { ...s, selection: { state: 'empty' } }
+              : s,
+          );
+          pushToast(
+            unstaged_count > 0
+              ? `선택한 가승인 ${unstaged_count}개 슬롯을 해제했어요.`
+              : '선택한 슬롯이 이미 미선정 상태예요.',
+          );
+        },
+      );
+    },
+    [client, snapshot, mutate, pushToast, updateSlots],
+  );
+
   const rerollSlot = useCallback(
     async (slot: StudioSlotView, options?: Partial<RerollOptions>) => {
       if (!currentDir()) return;
@@ -567,6 +614,8 @@ export function useAtelierSession({ client, onWorkspaceSwitched }: UseAtelierSes
     lockAllStaged,
     lockSelectedStaged,
     unlockSlot,
+    unstageSlot,
+    unstageSelectedStaged,
     rerollSlot,
     rejectCandidate,
     unrejectCandidate,

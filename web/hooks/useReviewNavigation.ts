@@ -25,6 +25,7 @@ interface NavigationOptions {
   filteredSlots: StudioSlotView[];
   viewMode: BoardViewMode;
   autoAdvance: boolean;
+  stageOnClick: boolean;
   shortcutsEnabled: boolean;
   onEscape: () => void;
 }
@@ -35,10 +36,12 @@ export function useReviewNavigation({
   filteredSlots,
   viewMode,
   autoAdvance,
+  stageOnClick,
   shortcutsEnabled,
   onEscape,
 }: NavigationOptions) {
-  const { busy, pushToast, lockSlotCandidate, stageSlotCandidate, rerollSlot } = session;
+  const { busy, pushToast, lockSlotCandidate, stageSlotCandidate, unstageSlot, rerollSlot } =
+    session;
   const allSlots = snapshot.slots;
   const axes = snapshot.axes ?? NO_AXES;
   const [axisChoice, setAxisChoice] = useState({ rowAxis: '', colAxis: '' });
@@ -130,6 +133,7 @@ export function useReviewNavigation({
   function selectCandidate(slot: StudioSlotView, candidateId: string) {
     pendingAdvance.current = null;
     previewCandidate(slot.id, candidateId);
+    if (!stageOnClick) return;
     if (slot.selection.state === 'locked') {
       pushToast(`${slot.id} 후보 전환 (최종 잠금 변경은 Enter 키)`);
     } else if (
@@ -138,6 +142,24 @@ export function useReviewNavigation({
       slot.selection.candidate_id !== candidateId
     ) {
       void stageSlotCandidate(slot, candidateId);
+    }
+  }
+
+  function stageCandidate(slot: StudioSlotView, candidateId: string) {
+    pendingAdvance.current = null;
+    previewCandidate(slot.id, candidateId);
+    if (
+      slot.selection.state !== 'locked' &&
+      (busy || slot.selection.state !== 'staged' || slot.selection.candidate_id !== candidateId)
+    ) {
+      void stageSlotCandidate(slot, candidateId);
+    }
+  }
+
+  function unstageCandidate(slot: StudioSlotView) {
+    pendingAdvance.current = null;
+    if (slot.selection.state === 'staged') {
+      void unstageSlot(slot);
     }
   }
 
@@ -211,7 +233,7 @@ export function useReviewNavigation({
     if (!current) return;
     if (/^[1-9]$/.test(key)) {
       const candidate = current.candidates[Number(key) - 1];
-      if (candidate && !busy) {
+      if (candidate && (!busy || !stageOnClick || current.selection.state === 'locked')) {
         event.preventDefault();
         setFocusedSlotId(current.id);
         selectCandidate(current, candidate.id);
@@ -249,6 +271,8 @@ export function useReviewNavigation({
     closeLightbox,
     navigate,
     selectCandidate,
+    stageCandidate,
+    unstageCandidate,
     lockCandidate,
     boardProps: {
       slots,

@@ -507,4 +507,52 @@ fn selected_staged_locks_commit_once_preserve_crops_and_roll_back_on_conflict_or
         store.get_selection("Last").unwrap().state.candidate_id(),
         replacement.candidate_id()
     );
+
+    // Guarded unstage protects locked slots atomically while unstaging staged slots and preserving crops.
+    review(json!({
+        "action": "unlock", "workspace_dir": ws, "slot_id": "First"
+    }))
+    .unwrap();
+    let before_guarded_unstage = snapshot();
+    assert!(review(json!({
+        "action": "unstage",
+        "workspace_dir": ws,
+        "slot_ids": ["First", "Last"],
+        "require_unlocked": true,
+    }))
+    .is_err());
+    assert_eq!(snapshot(), before_guarded_unstage);
+
+    let rev = store.studio_rev().unwrap();
+    let unstaged = review(json!({
+        "action": "unstage",
+        "workspace_dir": ws,
+        "slot_ids": ["First", "Excluded"],
+        "require_unlocked": true,
+    }))
+    .unwrap();
+    assert_eq!(unstaged["unstaged_count"], 2);
+    assert_eq!(store.studio_rev().unwrap(), rev + 1);
+    for slot in ["First", "Excluded"] {
+        let sel = store.get_selection(slot).unwrap();
+        assert_eq!(sel.state, SelectionState::Empty);
+        assert_eq!(sel.crop, initial[slot].crop);
+    }
+    assert!(matches!(
+        store.get_selection("Last").unwrap().state,
+        SelectionState::Locked { .. }
+    ));
+
+    // Unstage without require_unlocked preserves backwards-compatible forced reset.
+    let forced = review(json!({
+        "action": "unstage",
+        "workspace_dir": ws,
+        "slot_id": "Last",
+    }))
+    .unwrap();
+    assert_eq!(forced["unstaged_count"], 1);
+    assert_eq!(
+        store.get_selection("Last").unwrap().state,
+        SelectionState::Empty
+    );
 }
