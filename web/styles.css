@@ -2234,6 +2234,84 @@ input[type="range"]:focus-visible,
   min-width: 0;
 }
 
+.filmstrip-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.inline-path-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.inline-path-row input {
+  flex: 1;
+  min-width: 0;
+}
+
+.ingest-tray {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  background: var(--bg-sheet);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  font-size: var(--text-sm);
+}
+
+.ingest-path-input {
+  flex: 1 1 260px;
+  min-width: 220px;
+}
+
+.ingest-tray-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
+.ingest-tray input[type="text"],
+.ingest-tray select {
+  height: 32px;
+  padding: 0 10px;
+  background: var(--bg-page);
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-sm);
+  color: var(--ink-primary);
+  font-size: var(--text-sm);
+}
+
+.queue-gc-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 14px;
+  background: var(--warn-amber-tint);
+  border-bottom: 1px solid var(--hairline);
+  font-size: var(--text-sm);
+}
+
+.queue-gc-confirm-text {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--ink-primary);
+}
+
+.queue-gc-confirm-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
 .rejected-tray {
   display: flex;
   align-items: center;

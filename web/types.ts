@@ -41,6 +41,98 @@ export interface PreflightSummary {
   lint_warnings?: import('./generated/types').PromptLintWarning[];
 }
 
+export interface DoctorReport {
+  slots: number;
+  candidates: number;
+  selections: number;
+  verified_outputs: number;
+  unverified_outputs: number;
+  unscoped_ledger_entries: number;
+  unregistered_originals: string[];
+  errors: string[];
+  warnings: string[];
+}
+
+export interface NovelAiEnvStatus {
+  configured?: boolean;
+  source?: string;
+  reachable?: boolean;
+  skipped?: boolean;
+  account?: {
+    tier?: string | null;
+    active?: boolean;
+    anlas?: {
+      subscription: number;
+      purchased: number;
+    } | null;
+    usage?: {
+      percent: number;
+      seconds_until_next_percent: number;
+    } | null;
+  } | null;
+  error?: string | null;
+}
+
+export interface ComfyUiEnvStatus {
+  url?: string;
+  reachable?: boolean;
+  skipped?: boolean;
+  system?: {
+    os?: string | null;
+    comfyui_version?: string | null;
+    python_version?: string | null;
+    devices?: Array<{
+      name: string;
+      device_type?: string | null;
+      vram_total?: number | null;
+      vram_free?: number | null;
+    }>;
+  } | null;
+  error?: string | null;
+}
+
+export interface EnvStatusReport {
+  novelai: NovelAiEnvStatus;
+  comfyui: ComfyUiEnvStatus;
+}
+
+export type IngestCanvasFit = 'cover' | 'contain' | 'none' | 'stretch';
+
+export interface IngestCandidateOptions {
+  imagePath: string;
+  parentCandidateId?: string | null;
+  canvasFit?: IngestCanvasFit;
+  backend?: string;
+  autoStage?: boolean;
+  autoLock?: boolean;
+}
+
+export interface IngestResultItem {
+  slot_id: string;
+  candidate_id: string;
+  width: number;
+  height: number;
+  staged: boolean;
+  locked: boolean;
+}
+
+export interface IngestReport {
+  ingested_count: number;
+  promoted_waiting_jobs: number;
+  worker_started: boolean;
+  items: IngestResultItem[];
+}
+
+export interface StudioExportOptions {
+  includeStaged: boolean;
+  dryRun: boolean;
+  force: boolean;
+  pruneOrphans: boolean;
+  overwriteExternal?: boolean;
+  target?: string | null;
+  targetDir?: string | null;
+}
+
 export interface CompiledComfyBinding {
   node_id: string;
   field: string;

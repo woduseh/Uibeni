@@ -3,10 +3,15 @@ import { recalcSnapshot } from '../boardLogic';
 import type { StudioClient } from '../client';
 import type {
   CropRect,
+  DoctorReport,
+  EnvStatusReport,
   ExplainedSlotSpec,
   ExportReport,
+  GcReport,
+  IngestCandidateOptions,
   PreflightSummary,
   RerollOptions,
+  StudioExportOptions,
   StudioSlotView,
   ToastItem,
 } from '../types';
@@ -32,12 +37,21 @@ export function useAtelierSession({ client, onWorkspaceSwitched }: UseAtelierSes
   const [exportReport, setExportReport] = useState<ExportReport | null>(null);
   const [preflightLoading, setPreflightLoading] = useState(false);
   const [preflightSummary, setPreflightSummary] = useState<PreflightSummary | null>(null);
+  const [doctorLoading, setDoctorLoading] = useState(false);
+  const [doctorReport, setDoctorReport] = useState<DoctorReport | null>(null);
+  const [envLoading, setEnvLoading] = useState(false);
+  const [envStatus, setEnvStatus] = useState<EnvStatusReport | null>(null);
+  const [gcPreviewLoading, setGcPreviewLoading] = useState(false);
+  const [gcPreview, setGcPreview] = useState<GcReport | null>(null);
 
   const [busy, setBusy] = useState(false);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
   const toastTimersRef = useRef<Map<string, number>>(new Map());
   const lastWrite = useRef<Promise<boolean> | null>(null);
   const preflight = useRef<symbol | null>(null);
+  const doctorCheck = useRef<symbol | null>(null);
+  const envCheck = useRef<symbol | null>(null);
+  const gcCheck = useRef<symbol | null>(null);
 
   const {
     workspaceDir,
@@ -59,12 +73,21 @@ export function useAtelierSession({ client, onWorkspaceSwitched }: UseAtelierSes
     toastTimersRef.current.clear();
     lastWrite.current = null;
     preflight.current = null;
+    doctorCheck.current = null;
+    envCheck.current = null;
+    gcCheck.current = null;
     setToasts([]);
     setMaxAnlas(0);
     setBusy(false);
     setExportReport(null);
     setPreflightSummary(null);
     setPreflightLoading(false);
+    setDoctorReport(null);
+    setDoctorLoading(false);
+    setEnvStatus(null);
+    setEnvLoading(false);
+    setGcPreview(null);
+    setGcPreviewLoading(false);
     onWorkspaceSwitched?.();
   });
 
@@ -264,6 +287,37 @@ export function useAtelierSession({ client, onWorkspaceSwitched }: UseAtelierSes
     [client, mutate, pushToast, updateSlots],
   );
 
+  const unlockSelectedLocked = useCallback(
+    async (slotIds: string[]) => {
+      if (!snapshot || slotIds.length === 0) return false;
+      const selected = new Set(slotIds);
+      const targets: string[] = [];
+      for (const slot of snapshot.slots) {
+        if (selected.has(slot.id) && slot.selection.state === 'locked') {
+          targets.push(slot.id);
+        }
+      }
+      if (targets.length === 0) return false;
+      const targetSet = new Set(targets);
+      return mutate(
+        (dir) => client.unlockSlots(dir, targets),
+        ({ unlocked_count }) => {
+          updateSlots((s) =>
+            targetSet.has(s.id) && s.selection.state === 'locked'
+              ? { ...s, selection: { state: 'staged', candidate_id: s.selection.candidate_id } }
+              : s,
+          );
+          pushToast(
+            unlocked_count > 0
+              ? `선택한 잠금 ${unlocked_count}개 슬롯을 가승인으로 해제했어요.`
+              : '선택한 슬롯이 이미 잠금 해제 상태예요.',
+          );
+        },
+      );
+    },
+    [client, snapshot, mutate, pushToast, updateSlots],
+  );
+
   const unstageSlot = useCallback(
     (slot: StudioSlotView) =>
       mutate(
@@ -355,6 +409,28 @@ export function useAtelierSession({ client, onWorkspaceSwitched }: UseAtelierSes
     },
     [client, mutate, pushToast],
   );
+
+  const ingestSlotCandidate = useCallback(
+    async (slot: StudioSlotView, options: IngestCandidateOptions): Promise<string | null> => {
+      const trimmedPath = options.imagePath.trim();
+      if (!trimmedPath) return null;
+      let createdId: string | null = null;
+      const ok = await mutate(
+        (dir) => client.ingestCandidate(dir, slot.id, { ...options, imagePath: trimmedPath }),
+        (report) => {
+          const item = report.items[0];
+          createdId = item?.candidate_id ?? null;
+          const stageNote = item?.locked ? ' (잠금)' : item?.staged ? ' (가승인)' : '';
+          pushToast(`${slot.id} 외부 이미지 편입 완료${stageNote}`, { tone: 'ok' });
+        },
+      );
+      return ok ? createdId : null;
+    },
+    [client, mutate, pushToast],
+  );
+
+  const pickImageFile = useCallback(() => client.pickImageFile(), [client]);
+  const pickFolder = useCallback(() => client.pickFolder(), [client]);
 
   const listRejected = useCallback(
     (slotId: string) => {
@@ -552,10 +628,92 @@ export function useAtelierSession({ client, onWorkspaceSwitched }: UseAtelierSes
     [client, mutate, pushToast],
   );
 
+  const runDoctor = useCallback(async () => {
+    const dir = currentDir();
+    if (!dir) return;
+    setDoctorLoading(true);
+    setDoctorReport(null);
+    setErrorMessage(null);
+    const check = Symbol();
+    doctorCheck.current = check;
+    try {
+      const result = await client.runDoctor(dir);
+      if (!currentDir() || doctorCheck.current !== check) return;
+      setDoctorReport(result);
+      return true;
+    } catch (err) {
+      if (!currentDir() || doctorCheck.current !== check) return;
+      setErrorMessage(String(err));
+      return false;
+    } finally {
+      if (currentDir() && doctorCheck.current === check) {
+        doctorCheck.current = null;
+        setDoctorLoading(false);
+      }
+    }
+  }, [client, currentDir, setErrorMessage]);
+
+  const runEnvStatus = useCallback(async () => {
+    setEnvLoading(true);
+    setEnvStatus(null);
+    setErrorMessage(null);
+    const check = Symbol();
+    envCheck.current = check;
+    try {
+      const result = await client.checkEnvStatus();
+      if (envCheck.current !== check) return;
+      setEnvStatus(result);
+      return true;
+    } catch (err) {
+      if (envCheck.current !== check) return;
+      setErrorMessage(String(err));
+      return false;
+    } finally {
+      if (envCheck.current === check) {
+        envCheck.current = null;
+        setEnvLoading(false);
+      }
+    }
+  }, [client, setErrorMessage]);
+
+  const previewGc = useCallback(async () => {
+    const dir = currentDir();
+    if (!dir) return;
+    setGcPreviewLoading(true);
+    setErrorMessage(null);
+    const check = Symbol();
+    gcCheck.current = check;
+    try {
+      const report = await client.gcAtelier(dir, true);
+      if (!currentDir() || gcCheck.current !== check) return;
+      const total =
+        report.removed_rejected_files + report.removed_orphan_thumbs + report.removed_temp_sheets;
+      if (total === 0) {
+        setGcPreview(null);
+        pushToast('정리할 임시 파일이나 폐기 후보가 없어요.');
+      } else {
+        setGcPreview(report);
+      }
+    } catch (err) {
+      if (!currentDir() || gcCheck.current !== check) return;
+      setErrorMessage(String(err));
+    } finally {
+      if (currentDir() && gcCheck.current === check) {
+        gcCheck.current = null;
+        setGcPreviewLoading(false);
+      }
+    }
+  }, [client, currentDir, pushToast, setErrorMessage]);
+
+  const clearGcPreview = useCallback(() => {
+    setGcPreview(null);
+  }, []);
+
   const runGc = useCallback(async () => {
     await mutate(
       (dir) => client.gcAtelier(dir, false),
       (res) => {
+        setGcPreview(null);
         const kb = Math.round(res.freed_bytes / 1024);
         pushToast(
           `임시 파일 정리 완료 · 폐기 ${res.removed_rejected_files}, 썸네일 ${res.removed_orphan_thumbs}, 시트 ${res.removed_temp_sheets} (${kb} KB)`,
@@ -566,17 +724,17 @@ export function useAtelierSession({ client, onWorkspaceSwitched }: UseAtelierSes
   }, [client, mutate, pushToast]);
 
   const runExport = useCallback(
-    async (includeStaged: boolean, dryRun: boolean, force: boolean, pruneOrphans: boolean) => {
+    async (opts: StudioExportOptions) => {
       if (!currentDir()) return;
       setExportReport(null);
       await mutate(
-        (dir) => client.exportAtelier(dir, { includeStaged, dryRun, force, pruneOrphans }),
+        (dir) => client.exportAtelier(dir, opts),
         (report) => {
           setExportReport(report);
           const warningCount = report.warnings?.length ?? 0;
           const warning = warningCount ? ` · 경고 ${warningCount}건` : '';
           pushToast(
-            `${dryRun ? '모의 배포' : '배포 완료'} ${report.exported_count}장 (변경 없음 ${report.unchanged_count ?? 0})${warning}`,
+            `${opts.dryRun ? '모의 배포' : '배포 완료'} ${report.exported_count}장 (변경 없음 ${report.unchanged_count ?? 0})${warning}`,
             { tone: warningCount ? 'warn' : 'ok' },
           );
         },
@@ -596,6 +754,12 @@ export function useAtelierSession({ client, onWorkspaceSwitched }: UseAtelierSes
     setExportReport,
     preflightLoading,
     preflightSummary,
+    doctorLoading,
+    doctorReport,
+    envLoading,
+    envStatus,
+    gcPreviewLoading,
+    gcPreview,
     loading,
     switching,
     busy,
@@ -614,8 +778,12 @@ export function useAtelierSession({ client, onWorkspaceSwitched }: UseAtelierSes
     lockAllStaged,
     lockSelectedStaged,
     unlockSlot,
+    unlockSelectedLocked,
     unstageSlot,
     unstageSelectedStaged,
+    ingestSlotCandidate,
+    pickImageFile,
+    pickFolder,
     rerollSlot,
     rejectCandidate,
     unrejectCandidate,
@@ -625,9 +793,13 @@ export function useAtelierSession({ client, onWorkspaceSwitched }: UseAtelierSes
     runBatchEnqueue,
     runBatchRefine,
     runPreflight,
+    runDoctor,
+    runEnvStatus,
     explainSlot,
     cancelSlotJob,
     runQueueAction,
+    previewGc,
+    clearGcPreview,
     runGc,
     runExport,
   };

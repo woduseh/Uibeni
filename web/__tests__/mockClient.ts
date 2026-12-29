@@ -11,6 +11,7 @@ export function createMockClient(
     isDesktop: false,
     getInitialWorkspace: vi.fn(async () => initialWorkspace),
     pickFolder: vi.fn(async () => null),
+    pickImageFile: vi.fn(async () => null),
     loadSnapshot: vi.fn(async (dir: string) => {
       const snap = snapshotsByDir[dir];
       if (!snap) throw new Error(`unknown workspace: ${dir}`);
@@ -28,9 +29,27 @@ export function createMockClient(
     })),
     lockAllStaged: vi.fn(async () => ({ locked_count: 0, promoted_waiting_jobs: 0 })),
     unlockSlot: vi.fn(async () => {}),
+    unlockSlots: vi.fn(async (_dir: string, slotIds: string[]) => ({
+      unlocked_count: slotIds.length,
+    })),
     unstageSlot: vi.fn(async () => {}),
     unstageSlots: vi.fn(async (_dir: string, slotIds: string[]) => ({
       unstaged_count: slotIds.length,
+    })),
+    ingestCandidate: vi.fn(async (_dir: string, slotId: string) => ({
+      ingested_count: 1,
+      promoted_waiting_jobs: 0,
+      worker_started: false,
+      items: [
+        {
+          slot_id: slotId,
+          candidate_id: 'cand_ingested',
+          width: 832,
+          height: 1216,
+          staged: false,
+          locked: false,
+        },
+      ],
     })),
     setSlotCrop: vi.fn(async () => {}),
     setCropBatch: vi.fn(async () => ({ updated_count: 1 })),
@@ -41,6 +60,21 @@ export function createMockClient(
     enqueueBatch: vi.fn<StudioClient['enqueueBatch']>(),
     refineBatch: vi.fn<StudioClient['refineBatch']>(),
     runPreflight: vi.fn<StudioClient['runPreflight']>(),
+    runDoctor: vi.fn(async () => ({
+      slots: 0,
+      candidates: 0,
+      selections: 0,
+      verified_outputs: 0,
+      unverified_outputs: 0,
+      unscoped_ledger_entries: 0,
+      unregistered_originals: [],
+      errors: [],
+      warnings: [],
+    })),
+    checkEnvStatus: vi.fn(async () => ({
+      novelai: { configured: false, source: 'none', reachable: false },
+      comfyui: { url: 'http://127.0.0.1:8188', reachable: false },
+    })),
     explainSlot: vi.fn<StudioClient['explainSlot']>(),
     controlBatch: vi.fn(async () => ({ cancelled_pending: 0, cancelled_running: 0 })),
     exportAtelier: vi.fn<StudioClient['exportAtelier']>(),

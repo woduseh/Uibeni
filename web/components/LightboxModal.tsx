@@ -27,6 +27,7 @@ import { useReviewShortcuts } from '../hooks/useReviewShortcuts';
 import type {
   CropRect,
   ExplainedSlotSpec,
+  IngestCandidateOptions,
   RerollOptions,
   StudioCandidateView,
   StudioSlotView,
@@ -66,6 +67,8 @@ interface LightboxModalProps {
   onReject: (candidateId: string) => void;
   onUnreject: (candidateId: string) => Promise<void>;
   onListRejected: () => Promise<StudioCandidateView[]>;
+  onIngest?: (options: IngestCandidateOptions) => Promise<string | null>;
+  onPickImageFile?: () => Promise<string | null>;
   onExplainSlot?: (slotId: string) => Promise<ExplainedSlotSpec | null>;
   onCancelSlotJob?: () => void;
   onSaveCrop: (crop: CropRect | null) => Promise<boolean>;
@@ -100,6 +103,8 @@ export function LightboxModal({
   onReject,
   onUnreject,
   onListRejected,
+  onIngest,
+  onPickImageFile,
   onExplainSlot,
   onCancelSlotJob,
   onSaveCrop,
@@ -113,6 +118,10 @@ export function LightboxModal({
   const [backdrop, setBackdrop] = useState<CanvasBackdrop>('dark');
   const [flickerRef, setFlickerRef] = useState(false);
   const [inspectorOpen, setInspectorOpen] = useState(false);
+  const [pendingIngestPreview, setPendingIngestPreview] = useState<{
+    slotId: string;
+    candidateId: string;
+  } | null>(null);
   const dialogRef = useRef<HTMLDialogElement | null>(null);
 
   const activeCandidate = displayedCandidate(slot, activeCandidateId);
@@ -139,6 +148,19 @@ export function LightboxModal({
   useEffect(() => {
     if (!activeSrc || ((mode === 'wipe' || mode === 'onion') && !refSrc)) setMode('compare');
   }, [activeSrc, refSrc, mode]);
+
+  useEffect(() => {
+    if (!pendingIngestPreview) return;
+    if (pendingIngestPreview.slotId !== slot.id) {
+      setPendingIngestPreview(null);
+      return;
+    }
+    if (slot.candidates.some((c) => c.id === pendingIngestPreview.candidateId)) {
+      const targetId = pendingIngestPreview.candidateId;
+      setPendingIngestPreview(null);
+      onInspectCandidate?.(slot.id, targetId);
+    }
+  }, [pendingIngestPreview, slot.id, slot.candidates, onInspectCandidate]);
 
   const isCancelling = slot.active_job_status === 'cancelling';
   const isGenerating =
@@ -516,6 +538,23 @@ export function LightboxModal({
             onSelectCandidate={pick}
             onListRejected={onListRejected}
             onUnreject={onUnreject}
+            onIngest={
+              onIngest
+                ? async (opts) => {
+                    const createdId = await onIngest(opts);
+                    if (createdId) {
+                      setPendingIngestPreview({
+                        slotId: slot.id,
+                        candidateId: createdId,
+                      });
+                      focusDialog();
+                      return true;
+                    }
+                    return false;
+                  }
+                : undefined
+            }
+            onPickImageFile={onPickImageFile}
           />
           <div className="lightbox-actions">
             <div className="lightbox-left-meta">

@@ -7,6 +7,7 @@ export function useSlotSelection(
   order: StudioSlotView[],
   lockSelectedStaged: AtelierSession['lockSelectedStaged'],
   unstageSelectedStaged: AtelierSession['unstageSelectedStaged'],
+  unlockSelectedLocked: AtelierSession['unlockSelectedLocked'],
 ) {
   const [selectedSlotIds, setSelectedSlotIds] = useState<Set<string>>(() => new Set());
   const lastSelected = useRef<string | null>(null);
@@ -54,6 +55,16 @@ export function useSlotSelection(
     [allSlots, selectedSlotIds],
   );
 
+  const lockedIds = useMemo(
+    () =>
+      selectedSlotIds.size
+        ? allSlots
+            .filter((s) => selectedSlotIds.has(s.id) && s.selection.state === 'locked')
+            .map((s) => s.id)
+        : [],
+    [allSlots, selectedSlotIds],
+  );
+
   async function lockSelection() {
     if (!(await lockSelectedStaged(stagedIds))) return;
     setSelectedSlotIds((prev) => {
@@ -72,12 +83,23 @@ export function useSlotSelection(
     });
   }
 
+  async function unlockSelection() {
+    if (!(await unlockSelectedLocked(lockedIds))) return;
+    setSelectedSlotIds((prev) => {
+      const next = new Set(prev);
+      for (const id of lockedIds) next.delete(id);
+      return next;
+    });
+  }
+
   return {
     selectedSlotIds,
     toggle,
     clearSelection,
     selectedStagedCount: stagedIds.length,
+    selectedLockedCount: lockedIds.length,
     lockSelection,
     unstageSelection,
+    unlockSelection,
   };
 }

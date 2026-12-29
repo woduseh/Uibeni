@@ -544,6 +544,16 @@ async fn pick_folder_cmd(window: WebviewWindow) -> Option<String> {
 }
 
 #[tauri::command]
+async fn pick_image_file_cmd(window: WebviewWindow) -> Option<String> {
+    rfd::AsyncFileDialog::new()
+        .set_parent(&window)
+        .add_filter("Images", &["png", "webp", "jpg", "jpeg"])
+        .pick_file()
+        .await
+        .map(|handle| handle.path().to_string_lossy().to_string())
+}
+
+#[tauri::command]
 fn get_initial_workspace_cmd(state: State<'_, StudioState>) -> Option<String> {
     state
         .initial_workspace
@@ -562,6 +572,7 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             rpc_dispatch,
             pick_folder_cmd,
+            pick_image_file_cmd,
             get_initial_workspace_cmd,
         ])
         .run(tauri::generate_context!())

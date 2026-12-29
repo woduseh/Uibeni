@@ -8,12 +8,17 @@ import {
 } from './api';
 import type {
   CropRect,
+  DoctorReport,
+  EnvStatusReport,
   ExplainPlanReport,
   ExportReport,
   GcReport,
+  IngestCandidateOptions,
+  IngestReport,
   PreflightSummary,
   RerollOptions,
   StudioCandidateView,
+  StudioExportOptions,
   StudioSnapshot,
   ThumbsReadyItem,
 } from './types';
@@ -34,10 +39,15 @@ interface BatchUnstageResult {
   unstaged_count: number;
 }
 
+interface BatchUnlockResult {
+  unlocked_count: number;
+}
+
 export interface StudioClient {
   readonly isDesktop: boolean;
   getInitialWorkspace(): Promise<string | null>;
   pickFolder(): Promise<string | null>;
+  pickImageFile(): Promise<string | null>;
   loadSnapshot(workspaceDir: string): Promise<StudioSnapshot>;
   initWorkspace(
     dir: string,
@@ -50,8 +60,14 @@ export interface StudioClient {
   lockSelectedStaged(workspaceDir: string, locks: Record<string, string>): Promise<BatchLockResult>;
   lockAllStaged(workspaceDir: string): Promise<BatchLockResult>;
   unlockSlot(workspaceDir: string, slotId: string): Promise<void>;
+  unlockSlots(workspaceDir: string, slotIds: string[]): Promise<BatchUnlockResult>;
   unstageSlot(workspaceDir: string, slotId: string): Promise<void>;
   unstageSlots(workspaceDir: string, slotIds: string[]): Promise<BatchUnstageResult>;
+  ingestCandidate(
+    workspaceDir: string,
+    slotId: string,
+    options: IngestCandidateOptions,
+  ): Promise<IngestReport>;
   setSlotCrop(workspaceDir: string, slotId: string, crop: CropRect | null): Promise<void>;
   setCropBatch(
     workspaceDir: string,
@@ -75,16 +91,15 @@ export interface StudioClient {
     options: { slotIds?: string[]; samplesPerSlot?: number; maxAnlas: number; maxImages?: number },
   ): Promise<{ enqueued: number; message?: string }>;
   runPreflight(workspaceDir: string, refreshCache?: boolean): Promise<PreflightSummary>;
+  runDoctor(workspaceDir: string): Promise<DoctorReport>;
+  checkEnvStatus(): Promise<EnvStatusReport>;
   explainSlot(workspaceDir: string, slotId: string): Promise<ExplainPlanReport>;
   controlBatch(
     workspaceDir: string,
     action: 'pause' | 'resume' | 'cancel' | 'recover',
     opts?: { acknowledgeDiscard?: boolean; slotIds?: string[] },
   ): Promise<Record<string, unknown>>;
-  exportAtelier(
-    workspaceDir: string,
-    opts: { includeStaged: boolean; dryRun: boolean; force: boolean; pruneOrphans: boolean },
-  ): Promise<ExportReport>;
+  exportAtelier(workspaceDir: string, opts: StudioExportOptions): Promise<ExportReport>;
   gcAtelier(workspaceDir: string, dryRun?: boolean): Promise<GcReport>;
   subscribeEvents(handlers: StudioEventHandlers): Promise<(() => void) | null>;
 }
@@ -100,6 +115,11 @@ export class TauriStudioClient implements StudioClient {
   async pickFolder(): Promise<string | null> {
     if (!isTauriRuntime()) return null;
     return invokeTauri<string | null>('pick_folder_cmd');
+  }
+
+  async pickImageFile(): Promise<string | null> {
+    if (!isTauriRuntime()) return null;
+    return invokeTauri<string | null>('pick_image_file_cmd');
   }
 
   loadSnapshot(workspaceDir: string): Promise<StudioSnapshot> {
@@ -161,6 +181,14 @@ export class TauriStudioClient implements StudioClient {
     });
   }
 
+  unlockSlots(workspaceDir: string, slotIds: string[]) {
+    return rpc<BatchUnlockResult>('review', {
+      action: 'unlock',
+      workspace_dir: workspaceDir,
+      slot_ids: slotIds,
+    });
+  }
+
   async unstageSlot(workspaceDir: string, slotId: string): Promise<void> {
     await rpc('review', {
       action: 'unstage',
@@ -176,6 +204,20 @@ export class TauriStudioClient implements StudioClient {
       workspace_dir: workspaceDir,
       slot_ids: slotIds,
       require_unlocked: true,
+    });
+  }
+
+  ingestCandidate(workspaceDir: string, slotId: string, options: IngestCandidateOptions) {
+    return rpc<IngestReport>('review', {
+      action: 'ingest',
+      workspace_dir: workspaceDir,
+      slot_id: slotId,
+      image_path: options.imagePath,
+      ...(options.parentCandidateId ? { parent_candidate_id: options.parentCandidateId } : {}),
+      ...(options.canvasFit ? { canvas_fit: options.canvasFit } : {}),
+      ...(options.backend ? { backend: options.backend } : {}),
+      ...(options.autoStage !== undefined ? { auto_stage: options.autoStage } : {}),
+      ...(options.autoLock !== undefined ? { auto_lock: options.autoLock } : {}),
     });
   }
 
@@ -274,6 +316,19 @@ export class TauriStudioClient implements StudioClient {
     });
   }
 
+  runDoctor(workspaceDir: string) {
+    return rpc<DoctorReport>('plan', {
+      action: 'doctor',
+      workspace_dir: workspaceDir,
+    });
+  }
+
+  checkEnvStatus() {
+    return rpc<EnvStatusReport>('env', {
+      action: 'status',
+    });
+  }
+
   explainSlot(workspaceDir: string, slotId: string) {
     return rpc<ExplainPlanReport>('plan', {
       action: 'explain',
@@ -298,16 +353,18 @@ export class TauriStudioClient implements StudioClient {
     });
   }
 
-  exportAtelier(
-    workspaceDir: string,
-    opts: { includeStaged: boolean; dryRun: boolean; force: boolean; pruneOrphans: boolean },
-  ) {
+  exportAtelier(workspaceDir: string, opts: StudioExportOptions) {
+    const target = opts.target?.trim() || undefined;
+    const targetDir = opts.targetDir?.trim() || undefined;
     return rpc<ExportReport>('export', {
       workspace_dir: workspaceDir,
       include_staged: opts.includeStaged,
       dry_run: opts.dryRun,
       force: opts.force,
       prune_orphans: opts.pruneOrphans,
+      ...(opts.overwriteExternal ? { overwrite_external: true } : {}),
+      ...(target ? { target } : {}),
+      ...(targetDir ? { target_dir: targetDir } : {}),
     });
   }
 

@@ -3,6 +3,7 @@ import {
   Grid,
   LayoutGrid,
   Lock,
+  LockOpen,
   Play,
   Search,
   Sparkles,
@@ -105,7 +106,10 @@ function ReviewBoard({
     dismissModalToast,
     lockSelectedStaged,
     unlockSlot,
+    unlockSelectedLocked,
     unstageSelectedStaged,
+    ingestSlotCandidate,
+    pickImageFile,
     rerollSlot,
     rejectCandidate,
     unrejectCandidate,
@@ -116,6 +120,10 @@ function ReviewBoard({
     explainSlot,
     cancelSlotJob,
     runQueueAction,
+    gcPreview,
+    gcPreviewLoading,
+    previewGc,
+    clearGcPreview,
     runGc,
   } = session;
   const allSlots = snapshot.slots;
@@ -170,9 +178,17 @@ function ReviewBoard({
     toggle,
     clearSelection,
     selectedStagedCount,
+    selectedLockedCount,
     lockSelection,
     unstageSelection,
-  } = useSlotSelection(allSlots, order, lockSelectedStaged, unstageSelectedStaged);
+    unlockSelection,
+  } = useSlotSelection(
+    allSlots,
+    order,
+    lockSelectedStaged,
+    unstageSelectedStaged,
+    unlockSelectedLocked,
+  );
   const anyModalOpen = lightboxOpen || otherModalOpen;
   const activeSlotGroup = useMemo(() => {
     if (!activeSlot) return { ids: [] as string[], label: undefined as string | undefined };
@@ -406,6 +422,20 @@ function ReviewBoard({
                 </button>
               </>
             ) : null}
+            {selectedLockedCount > 0 ? (
+              <button
+                type="button"
+                className="bar-action"
+                disabled={busy}
+                onClick={() => {
+                  setBatch(null);
+                  void unlockSelection();
+                }}
+              >
+                <LockOpen size={14} />
+                <span>선택 잠금 해제 ({selectedLockedCount})</span>
+              </button>
+            ) : null}
             <button
               type="button"
               className="bar-action"
@@ -469,7 +499,11 @@ function ReviewBoard({
         queue={snapshot.queue}
         busy={busy}
         statusMessage={statusMessage}
+        gcPreview={gcPreview}
+        gcPreviewLoading={gcPreviewLoading}
         onQueueAction={(action, discard) => void runQueueAction(action, discard)}
+        onPreviewGc={() => void previewGc()}
+        onCancelGc={clearGcPreview}
         onRunGc={() => void runGc()}
         onSelectSlot={openSlotById}
         onClose={onCloseQueue}
@@ -500,6 +534,8 @@ function ReviewBoard({
           onReject={(cid) => void rejectCandidate(activeSlot, cid)}
           onUnreject={(cid) => unrejectCandidate(activeSlot.id, cid)}
           onListRejected={listRejected}
+          onIngest={(opts) => ingestSlotCandidate(activeSlot, opts)}
+          onPickImageFile={pickImageFile}
           onExplainSlot={explainSlot}
           onCancelSlotJob={() => void cancelSlotJob(activeSlot.id)}
           onSaveCrop={(crop) => saveCrop(activeSlot, crop)}

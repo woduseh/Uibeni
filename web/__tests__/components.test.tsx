@@ -3,6 +3,7 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import { BatchLaunchPopover } from '../components/BatchLaunchPopover';
 import { CropEditor } from '../components/CropEditor';
+import { ExportModal } from '../components/ExportModal';
 import { LightboxModal } from '../components/LightboxModal';
 import { PreflightModal } from '../components/PreflightModal';
 import { SlotBoard } from '../components/SlotBoard';
@@ -288,6 +289,128 @@ describe('Studio UI regression suite', () => {
         /모든 프로필·정적 참조 파일·ComfyUI 노드\/모델·프롬프트 태그 점검을 통과했어요/,
       ),
     ).toBeNull();
+  });
+
+  it('switches PreflightModal between preflight, doctor integrity, and backend env status tabs', () => {
+    const onRerun = vi.fn();
+    const onRunDoctor = vi.fn();
+    const onRunEnvStatus = vi.fn();
+    const { rerender } = render(
+      <PreflightModal
+        workspaceName="DiagCheck"
+        loading={false}
+        summary={{ total_slots: 2, estimated_anlas_total: 0, preflight_issues: [] }}
+        doctorLoading={false}
+        doctorReport={null}
+        envLoading={false}
+        envStatus={null}
+        onRerun={onRerun}
+        onRunDoctor={onRunDoctor}
+        onRunEnvStatus={onRunEnvStatus}
+        onClose={() => {}}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('tab', { name: '무결성 점검' }));
+    expect(onRunDoctor).toHaveBeenCalledTimes(1);
+
+    rerender(
+      <PreflightModal
+        workspaceName="DiagCheck"
+        loading={false}
+        summary={{ total_slots: 2, estimated_anlas_total: 0, preflight_issues: [] }}
+        doctorLoading={false}
+        doctorReport={{
+          slots: 2,
+          candidates: 3,
+          selections: 1,
+          verified_outputs: 1,
+          unverified_outputs: 0,
+          unscoped_ledger_entries: 0,
+          unregistered_originals: ['candidates/Hero/extra.png'],
+          errors: [],
+          warnings: ['배포본 1건 미확인'],
+        }}
+        envLoading={false}
+        envStatus={{
+          novelai: {
+            configured: true,
+            source: 'wincred',
+            reachable: true,
+            account: {
+              tier: 'Opus',
+              active: true,
+              anlas: { subscription: 10000, purchased: 500 },
+              usage: { percent: 12, seconds_until_next_percent: 30 },
+            },
+          },
+          comfyui: {
+            url: 'http://127.0.0.1:8188',
+            reachable: true,
+            system: {
+              comfyui_version: '0.3.20',
+              python_version: '3.12',
+              devices: [{ name: 'RTX 4090', vram_total: 24 * 1024 ** 3 }],
+            },
+          },
+        }}
+        onRerun={onRerun}
+        onRunDoctor={onRunDoctor}
+        onRunEnvStatus={onRunEnvStatus}
+        onClose={() => {}}
+      />,
+    );
+
+    expect(screen.getByText(/candidates\/Hero\/extra\.png/)).toBeTruthy();
+    expect(screen.getByText(/배포본 1건 미확인/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /다시 점검/ }));
+    expect(onRunDoctor).toHaveBeenCalledTimes(2);
+
+    fireEvent.click(screen.getByRole('tab', { name: '백엔드 상태' }));
+    expect(screen.getByText(/잔여 10500 Anlas/)).toBeTruthy();
+    expect(screen.getByText(/RTX 4090/)).toBeTruthy();
+    fireEvent.click(screen.getByRole('button', { name: /다시 점검/ }));
+    expect(onRunEnvStatus).toHaveBeenCalledTimes(1);
+    expect(onRerun).not.toHaveBeenCalled();
+  });
+
+  it('passes target, targetDir override, and overwriteExternal options from ExportModal', async () => {
+    const onRunExport = vi.fn(async () => {});
+    const onClearReport = vi.fn();
+    render(
+      <ExportModal
+        workspaceName="MultiTarget"
+        targetBotDir="../bot"
+        availableTargets={['bot', 'showcase']}
+        lockedSlots={2}
+        stagedSlots={1}
+        busy={false}
+        report={null}
+        onClearReport={onClearReport}
+        onPickFolder={async () => 'D:/custom-export'}
+        onRunExport={onRunExport}
+        onClose={() => {}}
+      />,
+    );
+
+    fireEvent.change(screen.getByLabelText('배포 타겟 선택'), { target: { value: 'showcase' } });
+    fireEvent.click(screen.getByRole('button', { name: '폴더' }));
+    await waitFor(() => {
+      expect((screen.getByLabelText('배포 대상 폴더 오버라이드') as HTMLInputElement).value).toBe(
+        'D:/custom-export',
+      );
+    });
+    fireEvent.click(screen.getByLabelText('외부에서 수정·미추적된 파일도 덮어쓰기'));
+    fireEvent.click(screen.getByRole('button', { name: '타겟 폴더로 배포' }));
+    expect(onRunExport).toHaveBeenCalledWith({
+      includeStaged: false,
+      dryRun: false,
+      force: false,
+      pruneOrphans: false,
+      overwriteExternal: true,
+      target: 'showcase',
+      targetDir: 'D:/custom-export',
+    });
   });
 
   it('confirms batch enqueue scope, samples, and Anlas budget inside BatchLaunchPopover', () => {

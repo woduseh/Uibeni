@@ -1,12 +1,16 @@
 import { AlertTriangle, Pause, Play, RotateCw, Trash2, X, XCircle } from 'lucide-react';
-import type { JobRecord, StudioQueueSummary } from '../types';
+import type { GcReport, JobRecord, StudioQueueSummary } from '../types';
 
 interface QueueDrawerProps {
   open: boolean;
   queue: StudioQueueSummary;
   busy: boolean;
   statusMessage: string;
+  gcPreview?: GcReport | null;
+  gcPreviewLoading?: boolean;
   onQueueAction: (action: 'pause' | 'resume' | 'cancel' | 'recover', discard?: boolean) => void;
+  onPreviewGc?: () => void;
+  onCancelGc?: () => void;
   onRunGc: () => void;
   onSelectSlot: (slotId: string) => void;
   onClose: () => void;
@@ -57,7 +61,11 @@ export function QueueDrawer({
   queue,
   busy,
   statusMessage,
+  gcPreview = null,
+  gcPreviewLoading = false,
   onQueueAction,
+  onPreviewGc,
+  onCancelGc,
   onRunGc,
   onSelectSlot,
   onClose,
@@ -132,12 +140,12 @@ export function QueueDrawer({
           <button
             type="button"
             className="btn-secondary"
-            disabled={busy}
-            onClick={onRunGc}
-            title="폐기된 후보 이미지, 고아 썸네일, 임시 컨택트 시트를 정리합니다"
+            disabled={busy || gcPreviewLoading}
+            onClick={onPreviewGc ?? onRunGc}
+            title="폐기된 후보 이미지, 고아 썸네일, 임시 컨택트 시트 정리 대상을 먼저 확인합니다"
           >
             <Trash2 size={15} />
-            <span>임시 파일 정리</span>
+            <span>{gcPreviewLoading ? '대상 확인 중...' : '임시 파일 정리'}</span>
           </button>
 
           <button type="button" className="icon-btn" aria-label="큐 드로어 닫기" onClick={onClose}>
@@ -159,6 +167,40 @@ export function QueueDrawer({
           <span className="tone-warn">확인 필요 {counts.uncertain}</span>
         ) : null}
       </div>
+
+      {gcPreview ? (
+        <section className="queue-gc-confirm" aria-label="임시 파일 정리 확인">
+          <div className="queue-gc-confirm-text num">
+            <AlertTriangle size={14} className="tone-warn" />
+            <span>
+              정리 예정 · 폐기 후보 {gcPreview.removed_rejected_files}건, 썸네일{' '}
+              {gcPreview.removed_orphan_thumbs}건, 시트 {gcPreview.removed_temp_sheets}건 (
+              {Math.max(1, Math.round(gcPreview.freed_bytes / 1024))} KB) — 삭제된 폐기 후보는
+              복원할 수 없어요.
+            </span>
+          </div>
+          <div className="queue-gc-confirm-actions">
+            {onCancelGc ? (
+              <button
+                type="button"
+                className="btn-secondary btn-compact"
+                disabled={busy}
+                onClick={onCancelGc}
+              >
+                취소
+              </button>
+            ) : null}
+            <button
+              type="button"
+              className="btn-secondary btn-danger btn-compact"
+              disabled={busy}
+              onClick={onRunGc}
+            >
+              정리 실행
+            </button>
+          </div>
+        </section>
+      ) : null}
 
       <div className="queue-jobs-wrap">
         {recent_jobs.length === 0 ? (

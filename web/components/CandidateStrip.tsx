@@ -1,7 +1,12 @@
-import { History, RotateCcw } from 'lucide-react';
+import { FolderOpen, History, ImagePlus, RotateCcw } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { resolveThumbSrc } from '../client';
-import type { StudioCandidateView, StudioSlotView } from '../types';
+import type {
+  IngestCandidateOptions,
+  IngestCanvasFit,
+  StudioCandidateView,
+  StudioSlotView,
+} from '../types';
 
 interface CandidateStripProps {
   slot: StudioSlotView;
@@ -11,6 +16,8 @@ interface CandidateStripProps {
   onSelectCandidate: (candidateId: string) => void;
   onListRejected: () => Promise<StudioCandidateView[]>;
   onUnreject: (candidateId: string) => Promise<void>;
+  onIngest?: (options: IngestCandidateOptions) => Promise<boolean>;
+  onPickImageFile?: () => Promise<string | null>;
 }
 
 function revealActiveThumb(thumb: HTMLButtonElement | null) {
@@ -27,11 +34,18 @@ export function CandidateStrip({
   onSelectCandidate,
   onListRejected,
   onUnreject,
+  onIngest,
+  onPickImageFile,
 }: CandidateStripProps) {
   const [rejectedOpen, setRejectedOpen] = useState(false);
   const [rejectedItems, setRejectedItems] = useState<StudioCandidateView[]>([]);
   const [loadingRejected, setLoadingRejected] = useState(false);
   const [rejectedError, setRejectedError] = useState<string | null>(null);
+  const [ingestOpen, setIngestOpen] = useState(false);
+  const [ingestPath, setIngestPath] = useState('');
+  const [canvasFit, setCanvasFit] = useState<IngestCanvasFit>('cover');
+  const [linkParent, setLinkParent] = useState(true);
+  const [autoStageIngest, setAutoStageIngest] = useState(false);
   const lockedId = slot.selection.state === 'locked' ? slot.selection.candidate_id : null;
   const stagedId = slot.selection.state === 'staged' ? slot.selection.candidate_id : null;
   useEffect(() => {
@@ -58,6 +72,22 @@ export function CandidateStrip({
       alive = false;
     };
   }, [rejectedOpen, slot.rejected_count, onListRejected]);
+
+  async function handleSubmitIngest(event: React.FormEvent) {
+    event.preventDefault();
+    if (!onIngest || !ingestPath.trim()) return;
+    const ok = await onIngest({
+      imagePath: ingestPath.trim(),
+      parentCandidateId: linkParent && activeCandidate ? activeCandidate.id : null,
+      canvasFit,
+      backend: 'external',
+      autoStage: autoStageIngest,
+    });
+    if (ok) {
+      setIngestPath('');
+      setIngestOpen(false);
+    }
+  }
 
   return (
     <>
@@ -101,17 +131,120 @@ export function CandidateStrip({
           )}
         </div>
 
-        {slot.rejected_count > 0 ? (
-          <button
-            type="button"
-            className={`btn-secondary rejected-toggle-btn${rejectedOpen ? ' is-active' : ''}`}
-            onClick={() => setRejectedOpen((prev) => !prev)}
-          >
-            <History size={14} />
-            <span className="num">폐기됨 {slot.rejected_count}</span>
-          </button>
-        ) : null}
+        <div className="filmstrip-bar-actions">
+          {onIngest ? (
+            <button
+              type="button"
+              className={`btn-secondary rejected-toggle-btn${ingestOpen ? ' is-active' : ''}`}
+              title="외부에서 보정·제작한 이미지를 이 슬롯의 후보로 편입합니다"
+              onClick={() => {
+                setIngestOpen((prev) => {
+                  const next = !prev;
+                  if (next) setRejectedOpen(false);
+                  return next;
+                });
+              }}
+            >
+              <ImagePlus size={14} />
+              <span>이미지 가져오기</span>
+            </button>
+          ) : null}
+
+          {slot.rejected_count > 0 ? (
+            <button
+              type="button"
+              className={`btn-secondary rejected-toggle-btn${rejectedOpen ? ' is-active' : ''}`}
+              onClick={() => {
+                setRejectedOpen((prev) => {
+                  const next = !prev;
+                  if (next) setIngestOpen(false);
+                  return next;
+                });
+              }}
+            >
+              <History size={14} />
+              <span className="num">폐기됨 {slot.rejected_count}</span>
+            </button>
+          ) : null}
+        </div>
       </div>
+
+      {ingestOpen && onIngest ? (
+        <form
+          className="ingest-tray"
+          aria-label="외부 이미지 후보 편입"
+          onSubmit={(e) => void handleSubmitIngest(e)}
+        >
+          <div className="inline-path-row ingest-path-input">
+            <input
+              type="text"
+              aria-label="편입할 외부 이미지 경로"
+              placeholder="편입할 PNG·WebP·JPEG 파일 경로"
+              disabled={busy}
+              value={ingestPath}
+              onChange={(event) => setIngestPath(event.target.value)}
+            />
+            {onPickImageFile ? (
+              <button
+                type="button"
+                className="bar-action"
+                disabled={busy}
+                onClick={async () => {
+                  const picked = await onPickImageFile();
+                  if (picked) setIngestPath(picked);
+                }}
+              >
+                <FolderOpen size={13} />
+                <span>파일 선택</span>
+              </button>
+            ) : null}
+          </div>
+
+          <div className="ingest-tray-controls">
+            <select
+              aria-label="캔버스 맞춤 정책"
+              disabled={busy}
+              value={canvasFit}
+              onChange={(event) => setCanvasFit(event.target.value as IngestCanvasFit)}
+            >
+              <option value="cover">기준 캔버스 채움 (cover)</option>
+              <option value="contain">여백 맞춤 (contain)</option>
+              <option value="none">원본 크기 유지 (none)</option>
+              <option value="stretch">강제 비율 맞춤 (stretch)</option>
+            </select>
+
+            {activeCandidate ? (
+              <label className="anchor-toggle">
+                <input
+                  type="checkbox"
+                  disabled={busy}
+                  checked={linkParent}
+                  onChange={(event) => setLinkParent(event.target.checked)}
+                />
+                <span>{activeCandidate.badge}를 원본 부모로 연결</span>
+              </label>
+            ) : null}
+
+            <label className="anchor-toggle">
+              <input
+                type="checkbox"
+                disabled={busy || Boolean(lockedId)}
+                checked={autoStageIngest && !lockedId}
+                onChange={(event) => setAutoStageIngest(event.target.checked)}
+              />
+              <span>편입 후 가승인</span>
+            </label>
+
+            <button
+              type="submit"
+              className="btn-primary btn-compact"
+              disabled={busy || !ingestPath.trim()}
+            >
+              후보로 편입
+            </button>
+          </div>
+        </form>
+      ) : null}
 
       {rejectedOpen && slot.rejected_count > 0 ? (
         <div className="rejected-tray" aria-label="폐기된 후보 복원 트레이">
