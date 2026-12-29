@@ -1,22 +1,19 @@
-import { Check, Copy, Download, FileCheck2, X } from 'lucide-react';
+import { Check, Copy, Download, FileCheck2, FolderOpen, X } from 'lucide-react';
 import { useEffect, useRef, useState } from 'react';
-import type { ExportReport, ToastItem } from '../types';
+import type { ExportReport, StudioExportOptions, ToastItem } from '../types';
 import { ToastStack } from './ToastStack';
 
 interface ExportModalProps {
   workspaceName: string;
   targetBotDir: string | null;
+  availableTargets?: string[];
   lockedSlots: number;
   stagedSlots: number;
   busy: boolean;
   report: ExportReport | null;
   onClearReport: () => void;
-  onRunExport: (
-    includeStaged: boolean,
-    dryRun: boolean,
-    force: boolean,
-    pruneOrphans: boolean,
-  ) => Promise<void>;
+  onPickFolder?: () => Promise<string | null>;
+  onRunExport: (opts: StudioExportOptions) => Promise<void>;
   onClose: () => void;
   toasts?: ToastItem[];
   onDismissToast?: (id: string) => void;
@@ -38,11 +35,13 @@ function statusLabel(status?: string): string {
 export function ExportModal({
   workspaceName,
   targetBotDir,
+  availableTargets = [],
   lockedSlots,
   stagedSlots,
   busy,
   report,
   onClearReport,
+  onPickFolder,
   onRunExport,
   onClose,
   toasts = [],
@@ -51,6 +50,9 @@ export function ExportModal({
   const [includeStaged, setIncludeStaged] = useState(false);
   const [force, setForce] = useState(false);
   const [pruneOrphans, setPruneOrphans] = useState(false);
+  const [overwriteExternal, setOverwriteExternal] = useState(false);
+  const [selectedTarget, setSelectedTarget] = useState('');
+  const [targetDirOverride, setTargetDirOverride] = useState('');
   const [copiedJson, setCopiedJson] = useState(false);
   const dialogRef = useRef<HTMLDialogElement | null>(null);
 
@@ -72,6 +74,18 @@ export function ExportModal({
     await navigator.clipboard.writeText(text);
     setCopiedJson(true);
     window.setTimeout(() => setCopiedJson(false), 1800);
+  }
+
+  function buildOptions(dryRun: boolean): StudioExportOptions {
+    return {
+      includeStaged,
+      dryRun,
+      force,
+      pruneOrphans,
+      overwriteExternal,
+      target: selectedTarget || null,
+      targetDir: targetDirOverride.trim() || null,
+    };
   }
 
   return (
@@ -109,6 +123,56 @@ export function ExportModal({
           </div>
 
           <div className="export-options" onChange={onClearReport}>
+            {availableTargets.length > 0 ? (
+              <label className="field-stack">
+                <span>배포 타겟</span>
+                <select
+                  aria-label="배포 타겟 선택"
+                  disabled={busy}
+                  value={selectedTarget}
+                  onChange={(event) => setSelectedTarget(event.target.value)}
+                >
+                  <option value="">전체 타겟 ({availableTargets.length})</option>
+                  {availableTargets.map((name) => (
+                    <option key={name} value={name}>
+                      {name}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
+
+            <label className="field-stack">
+              <span>대상 폴더 변경 (선택)</span>
+              <div className="inline-path-row">
+                <input
+                  type="text"
+                  aria-label="배포 대상 폴더 오버라이드"
+                  disabled={busy}
+                  value={targetDirOverride}
+                  placeholder={targetBotDir ?? '공방 기본 대상 폴더 사용'}
+                  onChange={(event) => setTargetDirOverride(event.target.value)}
+                />
+                {onPickFolder ? (
+                  <button
+                    type="button"
+                    className="bar-action"
+                    disabled={busy}
+                    onClick={async () => {
+                      const picked = await onPickFolder();
+                      if (picked) {
+                        setTargetDirOverride(picked);
+                        onClearReport();
+                      }
+                    }}
+                  >
+                    <FolderOpen size={14} />
+                    <span>폴더</span>
+                  </button>
+                ) : null}
+              </div>
+            </label>
+
             <label className="switch-row">
               <input
                 type="checkbox"
@@ -136,11 +200,21 @@ export function ExportModal({
               />
               <span>매니페스트에서 빠진 이전 배포 파일 정리</span>
             </label>
+            <label className="switch-row">
+              <input
+                type="checkbox"
+                disabled={busy}
+                checked={overwriteExternal}
+                onChange={(event) => setOverwriteExternal(event.target.checked)}
+              />
+              <span>외부에서 수정·미추적된 파일도 덮어쓰기</span>
+            </label>
           </div>
 
-          <p className="export-note">
-            기본적으로 새 이미지와 변경된 슬롯만 처리해요. 다시 인코딩하거나 정리할 때도 외부에서
-            수정한 파일은 보호해요.
+          <p className={`export-note${overwriteExternal ? ' tone-warn' : ''}`}>
+            {overwriteExternal
+              ? '주의: 외부에서 수정했거나 배포 기록에 없는 기존 파일도 새 출력으로 덮어씁니다.'
+              : '기본적으로 새 이미지와 변경된 슬롯만 처리해요. 다시 인코딩하거나 정리할 때도 외부에서 수정한 파일은 보호해요.'}
           </p>
 
           <div className="export-actions">
@@ -148,7 +222,7 @@ export function ExportModal({
               type="button"
               className="btn-secondary"
               disabled={busy}
-              onClick={() => void onRunExport(includeStaged, true, force, pruneOrphans)}
+              onClick={() => void onRunExport(buildOptions(true))}
             >
               <FileCheck2 size={15} />
               모의 실행
@@ -157,7 +231,7 @@ export function ExportModal({
               type="button"
               className="btn-primary"
               disabled={busy}
-              onClick={() => void onRunExport(includeStaged, false, force, pruneOrphans)}
+              onClick={() => void onRunExport(buildOptions(false))}
             >
               <Download size={15} />
               {busy ? '배포 처리 중...' : '타겟 폴더로 배포'}

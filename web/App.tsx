@@ -69,6 +69,10 @@ export function App({ client: injectedClient }: AppProps = {}) {
     setExportReport,
     preflightLoading,
     preflightSummary,
+    doctorLoading,
+    doctorReport,
+    envLoading,
+    envStatus,
     loading,
     busy,
     createWorkspace,
@@ -76,11 +80,22 @@ export function App({ client: injectedClient }: AppProps = {}) {
     setErrorMessage,
     refreshWorkspace,
     lockAllStaged,
+    pickFolder,
     runPreflight,
+    runDoctor,
+    runEnvStatus,
     runExport,
     modalToasts,
     dismissModalToast,
   } = session;
+  const availableTargets = useMemo(() => {
+    if (!snapshot) return [];
+    const set = new Set<string>();
+    for (const slot of snapshot.slots) {
+      if (slot.target?.trim()) set.add(slot.target.trim());
+    }
+    return Array.from(set).sort();
+  }, [snapshot]);
   const handlePickFolder = useCallback(async () => {
     const picked = await client.pickFolder();
     if (picked) {
@@ -176,7 +191,7 @@ export function App({ client: injectedClient }: AppProps = {}) {
               className="btn-secondary"
               disabled={busy}
               onClick={() => void handleRunPreflight()}
-              title="프로필·정적 참조·ComfyUI 노드/모델·프롬프트 태그 사전 점검"
+              title="프로필·정적 참조·린트·무결성(Doctor)·백엔드 연결 상태 점검"
             >
               <ShieldCheck size={15} />
               <span>사전 점검</span>
@@ -342,11 +357,13 @@ export function App({ client: injectedClient }: AppProps = {}) {
         <ExportModal
           workspaceName={snapshot.workspace_name}
           targetBotDir={snapshot.target_bot_dir}
+          availableTargets={availableTargets}
           lockedSlots={snapshot.locked_slots}
           stagedSlots={snapshot.staged_slots}
           busy={busy}
           report={exportReport}
           onClearReport={() => setExportReport(null)}
+          onPickFolder={pickFolder}
           onRunExport={runExport}
           onClose={() => setExportOpen(false)}
           toasts={modalToasts}
@@ -359,7 +376,13 @@ export function App({ client: injectedClient }: AppProps = {}) {
           workspaceName={snapshot.workspace_name}
           loading={preflightLoading}
           summary={preflightSummary}
+          doctorLoading={doctorLoading}
+          doctorReport={doctorReport}
+          envLoading={envLoading}
+          envStatus={envStatus}
           onRerun={() => void handleRunPreflight()}
+          onRunDoctor={() => void runDoctor()}
+          onRunEnvStatus={() => void runEnvStatus()}
           onClose={() => setPreflightOpen(false)}
           toasts={modalToasts}
           onDismissToast={dismissModalToast}

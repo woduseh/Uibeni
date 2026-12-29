@@ -29,7 +29,10 @@ function pair(id: string, selection: StudioSlotView['selection'] = { state: 'emp
   return makeSlot(id, { candidates: [a, b], selection, crop });
 }
 
-async function openBoard(...slots: StudioSlotView[]) {
+async function openBoardWithOptions(
+  slots: StudioSlotView[],
+  opts: { queueDrawerOpen?: boolean } = {},
+) {
   const snapshots = {
     studio: makeSnapshot('studio', 'Studio', slots),
     other: makeSnapshot('other', 'Other', structuredClone(slots)),
@@ -50,7 +53,7 @@ async function openBoard(...slots: StudioSlotView[]) {
           session={session}
           snapshot={session.snapshot}
           otherModalOpen={false}
-          queueDrawerOpen={false}
+          queueDrawerOpen={opts.queueDrawerOpen ?? false}
           onCloseQueue={() => {}}
         />
       </>
@@ -66,6 +69,10 @@ async function openBoard(...slots: StudioSlotView[]) {
     await act(async () => getHandlers().onChanged?.({ workspaceDir: 'studio', changedPaths: [] }));
   };
   return { container, client, getHandlers, changed, setStudio };
+}
+
+function openBoard(...slots: StudioSlotView[]) {
+  return openBoardWithOptions(slots);
 }
 
 function candidateImage() {
@@ -409,6 +416,108 @@ it('unstages only selected staged slots from the selection bar and keeps non-tar
   expect(client.unstageSlots).toHaveBeenCalledExactlyOnceWith('studio', ['hero']);
   expect(screen.getByLabelText('hero 다중 선택')).toBeTruthy();
   expect(screen.getByLabelText('other 선택 해제')).toBeTruthy();
+});
+
+it('unlocks only selected locked slots from the selection bar and keeps non-targets selected', async () => {
+  const locked = pair('hero', { state: 'locked', candidate_id: 'A' });
+  const other = makeSlot('other', { candidates: [makeCandidate('C', '#1')] });
+  const { client } = await openBoard(locked, other);
+  fireEvent.click(screen.getByLabelText('hero 다중 선택'));
+  fireEvent.click(screen.getByLabelText('other 다중 선택'));
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: '선택 잠금 해제 (1)' }));
+  });
+  expect(client.unlockSlots).toHaveBeenCalledExactlyOnceWith('studio', ['hero']);
+  expect(screen.getByLabelText('hero 다중 선택')).toBeTruthy();
+  expect(screen.getByLabelText('other 선택 해제')).toBeTruthy();
+});
+
+it('previews GC before deleting in QueueDrawer', async () => {
+  const { client } = await openBoardWithOptions([pair('hero')], { queueDrawerOpen: true });
+  vi.mocked(client.gcAtelier)
+    .mockResolvedValueOnce({
+      dry_run: true,
+      removed_rejected_files: 3,
+      removed_orphan_thumbs: 2,
+      removed_temp_sheets: 1,
+      freed_bytes: 40960,
+    })
+    .mockResolvedValueOnce({
+      dry_run: false,
+      removed_rejected_files: 3,
+      removed_orphan_thumbs: 2,
+      removed_temp_sheets: 1,
+      freed_bytes: 40960,
+    });
+
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: '임시 파일 정리' }));
+  });
+  expect(client.gcAtelier).toHaveBeenCalledExactlyOnceWith('studio', true);
+  expect(screen.getByRole('region', { name: '임시 파일 정리 확인' }).textContent).toContain(
+    '폐기 후보 3건',
+  );
+
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: '정리 실행' }));
+  });
+  expect(vi.mocked(client.gcAtelier).mock.calls).toEqual([
+    ['studio', true],
+    ['studio', false],
+  ]);
+  expect(screen.queryByRole('region', { name: '임시 파일 정리 확인' })).toBeNull();
+});
+
+it('ingests an external image from the lightbox and previews the imported candidate after reload', async () => {
+  const imported = makeCandidate('cand_ext', '#3', { stage: 'ingest', backend: 'external' });
+  const initialSlot = pair('hero');
+  const { client, setStudio } = await openBoard(initialSlot);
+  vi.mocked(client.pickImageFile).mockResolvedValueOnce('C:/edits/hero_edit.png');
+  vi.mocked(client.ingestCandidate).mockImplementationOnce(async () => {
+    setStudio([
+      {
+        ...initialSlot,
+        candidates: [a, b, imported],
+        selection: { state: 'staged', candidate_id: imported.id },
+      },
+    ]);
+    return {
+      ingested_count: 1,
+      promoted_waiting_jobs: 0,
+      worker_started: false,
+      items: [
+        {
+          slot_id: 'hero',
+          candidate_id: imported.id,
+          width: 832,
+          height: 1216,
+          staged: true,
+          locked: false,
+        },
+      ],
+    };
+  });
+
+  fireEvent.click(screen.getByAltText('hero'));
+  fireEvent.click(screen.getByRole('button', { name: '이미지 가져오기' }));
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: '파일 선택' }));
+  });
+  fireEvent.change(screen.getByLabelText('캔버스 맞춤 정책'), { target: { value: 'contain' } });
+  fireEvent.click(screen.getByLabelText('편입 후 가승인'));
+  await act(async () => {
+    fireEvent.click(screen.getByRole('button', { name: '후보로 편입' }));
+  });
+
+  expect(client.ingestCandidate).toHaveBeenCalledExactlyOnceWith('studio', 'hero', {
+    imagePath: 'C:/edits/hero_edit.png',
+    parentCandidateId: 'A',
+    canvasFit: 'contain',
+    backend: 'external',
+    autoStage: true,
+  });
+  expect(candidateImage()).toBe(imported.abs_path);
+  expect(screen.queryByRole('form', { name: '외부 이미지 후보 편입' })).toBeNull();
 });
 
 it('keeps non-targets, new selections and failed batches selected', async () => {

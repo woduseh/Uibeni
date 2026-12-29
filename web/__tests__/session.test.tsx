@@ -51,6 +51,127 @@ describe('Studio session writes and snapshots', () => {
     });
   });
 
+  it('sends batch unlock, ingest, doctor, env status, and extended export options over canonical RPC', async () => {
+    const rpc = vi.spyOn(api, 'rpc').mockResolvedValue({});
+    const client = new TauriStudioClient();
+    await client.unlockSlots('alpha', ['hero', 'side']);
+    await client.ingestCandidate('alpha', 'hero', {
+      imagePath: 'C:/edits/hero.png',
+      parentCandidateId: 'c1',
+      canvasFit: 'contain',
+      backend: 'external',
+      autoStage: true,
+    });
+    await client.runDoctor('alpha');
+    await client.checkEnvStatus();
+    await client.exportAtelier('alpha', {
+      includeStaged: true,
+      dryRun: false,
+      force: true,
+      pruneOrphans: true,
+      overwriteExternal: true,
+      target: 'bot',
+      targetDir: 'D:/out',
+    });
+    expect(rpc.mock.calls).toEqual([
+      ['review', { action: 'unlock', workspace_dir: 'alpha', slot_ids: ['hero', 'side'] }],
+      [
+        'review',
+        {
+          action: 'ingest',
+          workspace_dir: 'alpha',
+          slot_id: 'hero',
+          image_path: 'C:/edits/hero.png',
+          parent_candidate_id: 'c1',
+          canvas_fit: 'contain',
+          backend: 'external',
+          auto_stage: true,
+        },
+      ],
+      ['plan', { action: 'doctor', workspace_dir: 'alpha' }],
+      ['env', { action: 'status' }],
+      [
+        'export',
+        {
+          workspace_dir: 'alpha',
+          include_staged: true,
+          dry_run: false,
+          force: true,
+          prune_orphans: true,
+          overwrite_external: true,
+          target: 'bot',
+          target_dir: 'D:/out',
+        },
+      ],
+    ]);
+  });
+
+  it('unlocks selected locked slots in one batch and previews GC before deleting', async () => {
+    const locked = makeSlot('locked', {
+      selection: { state: 'locked', candidate_id: 'c1' },
+      candidates: [makeCandidate('c1', '#1')],
+    });
+    const staged = makeSlot('staged', {
+      selection: { state: 'staged', candidate_id: 'c2' },
+      candidates: [makeCandidate('c2', '#1')],
+    });
+    const alpha = makeSnapshot('alpha', 'A', [locked, staged]);
+    const { client } = createMockClient({ alpha });
+    vi.mocked(client.gcAtelier)
+      .mockResolvedValueOnce({
+        dry_run: true,
+        removed_rejected_files: 0,
+        removed_orphan_thumbs: 0,
+        removed_temp_sheets: 0,
+        freed_bytes: 0,
+      })
+      .mockResolvedValueOnce({
+        dry_run: true,
+        removed_rejected_files: 2,
+        removed_orphan_thumbs: 1,
+        removed_temp_sheets: 0,
+        freed_bytes: 20480,
+      })
+      .mockResolvedValueOnce({
+        dry_run: false,
+        removed_rejected_files: 2,
+        removed_orphan_thumbs: 1,
+        removed_temp_sheets: 0,
+        freed_bytes: 20480,
+      });
+
+    const { result } = renderHook(() => useAtelierSession({ client }));
+    await act(async () => {
+      await result.current.refreshWorkspace('alpha');
+    });
+
+    await act(async () => {
+      expect(await result.current.unlockSelectedLocked(['locked', 'staged'])).toBe(true);
+    });
+    expect(client.unlockSlots).toHaveBeenCalledExactlyOnceWith('alpha', ['locked']);
+
+    await act(async () => {
+      await result.current.previewGc();
+    });
+    expect(result.current.gcPreview).toBeNull();
+    expect(result.current.toasts.at(-1)?.message).toContain('정리할 임시 파일');
+
+    await act(async () => {
+      await result.current.previewGc();
+    });
+    expect(result.current.gcPreview?.removed_rejected_files).toBe(2);
+
+    await act(async () => {
+      await result.current.runGc();
+    });
+    expect(result.current.gcPreview).toBeNull();
+    expect(vi.mocked(client.gcAtelier).mock.calls).toEqual([
+      ['alpha', true],
+      ['alpha', true],
+      ['alpha', false],
+    ]);
+  });
+
   it('guards Studio staging and unstaging against a lock saved by another client', async () => {
     const rpc = vi.spyOn(api, 'rpc').mockResolvedValue({ unstaged_count: 2 });
     const client = new TauriStudioClient();
@@ -287,7 +408,12 @@ describe('Studio session writes and snapshots', () => {
     const exportResult = deferred<ExportReport>();
     vi.mocked(client.exportAtelier).mockReturnValueOnce(exportResult.promise);
     await act(async () => {
-      void result.current.runExport(false, false, false, false);
+      void result.current.runExport({
+        includeStaged: false,
+        dryRun: false,
+        force: false,
+        pruneOrphans: false,
+      });
     });
     await act(async () => {
       await result.current.refreshWorkspace('alpha');
