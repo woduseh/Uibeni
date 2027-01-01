@@ -113,7 +113,7 @@ uibeni doctor .\demo --json
 
 ### Uimori
 
-실제 배포 결과의 `items[]`에는 `slot_id`, `abs_path`, `output_rel_path`, `asset_stem`, `has_alpha`, `mime` 등이 있습니다. 모의 실행은 파일을 쓰지 않고 `abs_path`도 생략합니다. [Uimori MCP](https://github.com/woduseh/Uimori/blob/main/docs/HELPER-TOOLS.md)의 `resource_save`에는 한 장이면 `action: "asset_upload"`, 여러 장이면 `action: "asset_upload_batch"`와 `items`(1~64개)를 보냅니다.
+실제 배포 결과의 `items[]`에는 `slot_id`, `abs_path`, `output_rel_path`, `asset_stem`, `has_alpha`, `mime` 등이 있습니다. 모의 실행은 파일을 쓰지 않고 `abs_path`도 생략합니다. [Uimori MCP](https://github.com/woduseh/Uimori/blob/main/docs/HELPER-TOOLS.md)의 `resource_save`에는 한 장이든 여러 장이든 `action: "asset_upload_batch"`와 `items`(1~64개)를 보냅니다.
 
 - **이미지 원본**은 항목마다 `filePath`, `uploadId`, `base64` 중 하나만 지정합니다. `filePath`는 **Uimori 서버가 읽는 경로**입니다. 같은 경로에서 읽을 수 있는 일반 파일이면 `abs_path`를 그대로 씁니다. 원격 서버나 컨테이너가 PC 경로를 읽을 수 없다면 `POST /api/uploads`(`application/octet-stream`)의 `uploadId`나 이미지의 `base64`를 사용합니다.
 - **작품·페르소나·모듈**에는 `assetKind: "work-image"`와 `contentId`를 지정합니다. 같은 슬롯의 이미지를 교체하려면 항목의 `assetId`에 기존 이미지 ID를 씁니다. 응답의 `imageId`를 [작품](https://github.com/woduseh/Uimori/blob/main/docs/NARRATIVE.md)의 대표 이미지, 첫 장면 표지, 삽화 외형 참조 등에 연결합니다. WebP는 재인코딩 없이 저장되고 PNG·JPEG는 WebP로 변환됩니다.
